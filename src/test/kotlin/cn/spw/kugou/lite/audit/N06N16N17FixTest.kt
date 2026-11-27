@@ -115,29 +115,36 @@ class N06N16N17FixTest {
     @Test
     fun n17ConcurrentWritesLoseNothing(@TempDir dir: File) {
         WelfareApi.configure(dir)
-        val threads = 12
-        val start = CountDownLatch(1)
-        val done = CountDownLatch(threads)
-        val pool = Executors.newFixedThreadPool(threads)
-        repeat(threads) { i ->
-            pool.submit {
-                start.await()
-                WelfareApi.markSigned("user" + i, "2026-01-01")
-                done.countDown()
+        try {
+            val threads = 12
+            val start = CountDownLatch(1)
+            val done = CountDownLatch(threads)
+            val pool = Executors.newFixedThreadPool(threads)
+            repeat(threads) { i ->
+                pool.submit {
+                    start.await()
+                    WelfareApi.markSigned("user" + i, "2026-01-01")
+                    done.countDown()
+                }
             }
-        }
-        start.countDown()
-        assertTrue(done.await(20, TimeUnit.SECONDS), "并发写入应在限时内完成")
-        pool.shutdown()
+            start.countDown()
+            assertTrue(done.await(20, TimeUnit.SECONDS), "并发写入应在限时内完成")
+            pool.shutdown()
 
-        // 重新 configure 强制从文件重读（而不是信内存缓存）
-        WelfareApi.configure(dir)
-        val file = File(dir, "welfare.properties")
-        assertTrue(file.isFile, "welfare.properties 应已落盘")
-        val text = file.readText()
-        repeat(threads) { i ->
-            assertTrue(text.contains("signed_user" + i + "_2026-01-01"), "user" + i + " 的签到记录丢失")
+            // 重新 configure 强制从文件重读（而不是信内存缓存）
+            WelfareApi.configure(dir)
+            val file = File(dir, "welfare.properties")
+            assertTrue(file.isFile, "welfare.properties 应已落盘")
+            val text = file.readText()
+            repeat(threads) { i ->
+                assertTrue(text.contains("signed_user" + i + "_2026-01-01"), "user" + i + " 的签到记录丢失")
+            }
+        } finally {
+            // L3 全局清态：WelfareApi 没有 reset 先例，按审计裁决 configure 指回
+            // 现存的临时目录。原先指向 dir 下不存在的 unused-after-test 子目录——
+            // 断言失败时这行收尾根本不会执行，且后续任何测试触发 WelfareApi
+            // 写盘时，mkdirs 会复活整个已删除的临时目录树。
+            WelfareApi.configure(dir)
         }
-        WelfareApi.configure(File(dir, "unused-after-test"))
     }
 }

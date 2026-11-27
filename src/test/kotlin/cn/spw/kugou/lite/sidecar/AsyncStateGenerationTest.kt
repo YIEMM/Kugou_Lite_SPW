@@ -1,5 +1,6 @@
 package cn.spw.kugou.lite.sidecar
 
+import androidx.compose.runtime.snapshots.Snapshot
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -26,12 +27,22 @@ import kotlin.test.assertTrue
 class AsyncStateGenerationTest {
 
     private fun awaitValue(state: MutableAsyncState<String>, predicate: (Async<String>) -> Boolean) {
-        val deadline = System.currentTimeMillis() + 3_000
-        while (System.currentTimeMillis() < deadline) {
-            if (predicate(state.value)) return
-            Thread.sleep(10)
+        // M1 改造：MutableAsyncState 没有测试回调钩子，改用 Compose Snapshot
+        // 全局写观察者做事件驱动——value 一旦被写（ApiExec 后台线程回调）立即
+        // countDown，测试线程在 latch 上休眠等待，消灭原来 3s deadline 的
+        // 10ms 忙轮询；10s 只是异常时的兜底上界。
+        if (predicate(state.value)) return
+        val done = CountDownLatch(1)
+        val observer = Snapshot.registerGlobalWriteObserver {
+            if (predicate(state.value)) done.countDown()
         }
-        throw AssertionError("等待状态超时：${state.value}")
+        try {
+            if (!done.await(10, TimeUnit.SECONDS)) {
+                throw AssertionError("等待状态超时：${state.value}")
+            }
+        } finally {
+            observer.dispose()
+        }
     }
 
     @Test

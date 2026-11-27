@@ -1,5 +1,6 @@
 package cn.spw.kugou.lite.sidecar
 
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import java.io.File
@@ -17,6 +18,12 @@ import java.nio.file.Files
  */
 class SettingsCharsetTest {
 
+    /** L2 全局清态：configure 过的 file 指向的临时目录测试后被删，必须复位单例。 */
+    @AfterTest
+    fun 归还Settings单例状态() {
+        Settings.resetForTest()
+    }
+
     /** 手写 UTF-8 配置文件里的中文 cacheDirOverride 必须原样读回。 */
     @Test
     fun utf8手填中文路径原样读回() {
@@ -29,7 +36,9 @@ class SettingsCharsetTest {
             Settings.configure(dir)
             assertEquals("D:/音乐缓存/封面", Settings.cacheDirOverride)
         } finally {
-            Settings.setCacheDirOverride("") // 恢复全局态，避免污染其他测试
+            // 替代原先手工逐字段还原：file 也要清，否则 save 仍指向已删除的
+            // %TEMP% 目录，后续 set* 会 mkdirs 复活它并真实落盘（L2 审计项）
+            Settings.resetForTest()
             dir.deleteRecursively()
         }
     }
@@ -48,8 +57,7 @@ class SettingsCharsetTest {
             assertEquals("D:/中文目录", Settings.cacheDirOverride)
             assertEquals("search", Settings.startupTab)
         } finally {
-            Settings.setCacheDirOverride("") // 恢复全局态
-            Settings.setStartupTab("home")
+            Settings.resetForTest() // 替代手工逐字段还原（同上，file 一并清空）
             dir.deleteRecursively()
         }
     }

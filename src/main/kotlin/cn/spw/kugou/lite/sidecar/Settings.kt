@@ -137,6 +137,33 @@ object Settings {
         load()
     }
 
+    /**
+     * 仅供测试：把单例恢复到「未 configure」的出厂状态，禁止生产代码调用。
+     *
+     * ## 为什么生产文件里要有测试辅助
+     *
+     * Settings 是进程级单例，而 JVM 测试进程共用同一份实例。某个测试 configure
+     * 到 %TEMP% 临时目录后，file 会永久指向该目录——目录测试结束被删除，之后
+     * 任何测试调用 set* 触发的 save() 都会 mkdirs 复活那个已删除的目录并把设置
+     * 真实写进去（测试顺序依赖 + 意外落盘）。所以动过 Settings 的测试类必须在
+     * @AfterTest 里调用本方法归还干净状态：reset 后 file=null，测试里的 set*
+     * 只是内存态，既不写盘也不复活死目录。与 ui 包 CoverRateLimiter.resetForTest、
+     * host 包 ObfClassResolver.clearCacheForTest 等既有 ForTest 先例同风格。
+     */
+    fun resetForTest() {
+        // 字段默认值必须与上方各属性声明的初始值保持一致，新增设置字段时同步维护
+        file = null
+        quality = Quality.AUTO
+        cacheLimitGb = 1
+        cacheDirOverride = ""
+        coverRateVisible = 6
+        coverRateInvisible = 2
+        startupTab = DEFAULT_STARTUP_TAB
+        logDebug = false
+        // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
+        Diag.debugEnabled = false
+    }
+
     private fun load() {
         val f = file ?: return
         if (!f.isFile) {

@@ -222,9 +222,18 @@ class BugProbeTest {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
         )
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val serverHits = AtomicInteger(0)
+        // H1 抗抖动改造：首个响应由 latch 放行——测试线程把两次 load 都提交完
+        // 之后才可能响应。原实现是服务端固定 Thread.sleep(400) 与测试线程赛跑，
+        // 两次 load 之间一旦停顿超 400ms，第二次 load 落在首次完成之后，
+        // 否定式断言 assertFalse(second.await(2s)) 必红。
+        val bothLoadsSubmitted = CountDownLatch(1)
         server.createContext("/cover.png") { exchange ->
-            // 故意拖慢，确保第二次 load 在第一次完成前进入
-            Thread.sleep(400)
+            serverHits.incrementAndGet()
+            bothLoadsSubmitted.await(5, TimeUnit.SECONDS)
+            // 200ms 到达窗口：假如第二次 load 曾被接受为独立请求，它的 HTTP 请求
+            // 在响应放行前就已提交，必然落进这个窗口（正常去重路径根本没有第二个请求）
+            Thread.sleep(200)
             exchange.sendResponseHeaders(200, png.size.toLong())
             exchange.responseBody.use { it.write(png) }
         }
@@ -234,16 +243,20 @@ class BugProbeTest {
         val url = "http://127.0.0.1:${server.address.port}/cover.png"
 
         val first = CountDownLatch(1)
-        val second = CountDownLatch(1)
         val callbacks = AtomicInteger(0)
         try {
             CoverLoader.load(url) { callbacks.incrementAndGet(); first.countDown() }
-            CoverLoader.load(url) { callbacks.incrementAndGet(); second.countDown() }
+            CoverLoader.load(url) { callbacks.incrementAndGet() }
+            // 两次 load 都已提交，放行首个响应：第二次 load 必然发生在首次完成之前
+            bothLoadsSubmitted.countDown()
 
             assertTrue(first.await(3, TimeUnit.SECONDS), "首个加载应完成")
-            // 期望两个调用者都拿到结果；实际 inFlight 去重直接 return，第二个回调永不触发
-            assertFalse(second.await(2, TimeUnit.SECONDS), "第二个订阅者没有收到任何回调")
-            assertEquals(1, callbacks.get())
+            // 锁定的缺陷语义不变（期望两个调用者都拿到结果；实际 inFlight 去重直接
+            // return，第二个订阅者收不到回调）。原来的否定式超时等待改为正向计数
+            // 断言：服务器只可能收到 1 个请求、回调只可能触发 1 次；若有人把去重
+            // 改成订阅者广播，这两条断言会先红。
+            assertEquals(1, serverHits.get(), "第二次 load 应被 inFlight 去重挡下，不得发出第二个 HTTP 请求")
+            assertEquals(1, callbacks.get(), "去重命中的第二个订阅者没有收到任何回调")
         } finally {
             server.stop(0)
         }

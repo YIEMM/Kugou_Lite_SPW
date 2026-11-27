@@ -1,6 +1,7 @@
 package cn.spw.kugou.lite.ui
 
 import cn.spw.kugou.lite.sidecar.Settings
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -13,6 +14,12 @@ import kotlin.test.assertTrue
  * （字符串 → KugouLiteTab）与应用行为（打开页面时导航到目标子页）。
  */
 class StartupTabTest {
+
+    /** L2 全局清态：setStartupTab 会触发 save()，若 file 指向已删除的临时目录会 mkdirs 复活它。 */
+    @AfterTest
+    fun 归还Settings单例状态() {
+        Settings.resetForTest()
+    }
 
     /** 映射：合法枚举名（小写）→ 对应子页。 */
     @Test
