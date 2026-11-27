@@ -5,6 +5,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import cn.spw.kugou.lite.diag.Diag
+import com.xuncorp.spw.workshop.api.WorkshopApi
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier as JavaModifier
 
@@ -142,7 +143,14 @@ internal object HostSalt {
      * 解析失败抛 IllegalStateException，由 validate/isAvailable 捕获降级（R22）。
      */
     private fun obf(originalFullName: String, functionName: String, packagePrefix: String): String {
-        val idx = HostTargets.index(HostTargets::class.java)
+        // R15：归档锚点必须由**宿主 ClassLoader** 加载 —— 与 PageInjection.install 一致传
+        // WorkshopApi。曾经传 HostTargets::class.java（插件自己的类）：它的 codeSource 指向
+        // 插件目录，插件包一旦超过 locateArchive 的 1MB 体积门槛，就会被误认成宿主归档，
+        // 扫出一份「插件索引」并写入 HostTargets 全局缓存投毒；PluginActions.writeSelfCheck
+        // （配置页按钮）能独立触发这条链路（validate → obf → index）。
+        // WorkshopApi 由宿主提供，codeSource 必然落在宿主归档上（见 locateArchive 契约注释，
+        // 该契约另有 HostArchiveAnchorTest 用源码扫描锁死）。
+        val idx = HostTargets.index(WorkshopApi::class.java)
         val resolved = ObfClassResolver.resolve(idx, originalFullName, functionName)
             ?: throw IllegalStateException(
                 "混淆类名解析失败：$originalFullName。诊断：" + HostTargets.explain(idx, originalFullName, functionName)

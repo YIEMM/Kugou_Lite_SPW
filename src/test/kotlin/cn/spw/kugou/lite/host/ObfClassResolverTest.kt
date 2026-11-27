@@ -51,13 +51,27 @@ class ObfClassResolverTest {
         }
     }
 
-    /** 缓存：同 Index 二次查询直接命中（covered indirectly——用计数器验证只扫一次）。 */
+    /**
+     * 缓存（R21）：首次查询写入一条缓存项，重复查询必须命中缓存（缓存条目数不增长）；
+     * 不同 Index 实例是不同的缓存键，互不串用（同一原始名两次扫描可能解析到不同混淆名）。
+     * 用缓存条目计数断言，而不是只看返回值——返回值相同无法区分「走了缓存」与「重算了」。
+     */
     @Test
     fun cachesPerIndex() {
-        val i = idx("com.a.C.C" to "obfC")
-        assertEquals("obfC", ObfClassResolver.resolve(i, "com.a.C.C", "C"))
-        assertEquals("obfC", ObfClassResolver.resolve(i, "com.a.C.C", "C"))
-        assertEquals("obfC", ObfClassResolver.resolve(i, "com.a.C.C", "C"))
+        ObfClassResolver.clearCacheForTest()
+        val i1 = idx("com.a.C.C" to "obfC")
+        assertEquals("obfC", ObfClassResolver.resolve(i1, "com.a.C.C", "C"))
+        assertEquals(1, ObfClassResolver.cacheEntryCountForTest(), "首次查询应写入一条缓存")
+        assertEquals("obfC", ObfClassResolver.resolve(i1, "com.a.C.C", "C"))
+        assertEquals("obfC", ObfClassResolver.resolve(i1, "com.a.C.C", "C"))
+        assertEquals(1, ObfClassResolver.cacheEntryCountForTest(), "重复查询必须命中缓存，不得新增缓存项")
+        // 负查找也按「确认不存在」缓存（空串哨兵），同样只写一条
+        assertNull(ObfClassResolver.resolve(i1, "com.a.Nope", "Nope"))
+        assertEquals(2, ObfClassResolver.cacheEntryCountForTest(), "负查找缓存 1 条，不随重复查询增长")
+        // 不同 Index 实例互不串缓存
+        val i2 = idx("com.a.C.C" to "obfC2")
+        assertEquals("obfC2", ObfClassResolver.resolve(i2, "com.a.C.C", "C"))
+        assertEquals(3, ObfClassResolver.cacheEntryCountForTest(), "不同 Index 的缓存各自独立")
     }
 
     /** 回退：键形态为 包.类.函数 时，用 包.类 + 函数名 也能命中。 */

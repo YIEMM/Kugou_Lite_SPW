@@ -69,4 +69,7 @@ object ObfClassResolver {
 
     /** 测试用：清空缓存（生产不调用）。 */
     internal fun clearCacheForTest() = cache.clear()
+
+    /** 测试用：全部 Index 的缓存条目总数（锁缓存行为的计数断言）。 */
+    internal fun cacheEntryCountForTest(): Int = cache.values.sumOf { it.size }
 }

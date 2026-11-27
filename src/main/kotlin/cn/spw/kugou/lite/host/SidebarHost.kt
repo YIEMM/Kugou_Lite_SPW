@@ -4,6 +4,8 @@ import androidx.compose.runtime.Composer
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import cn.spw.kugou.lite.diag.Diag
+import com.xuncorp.spw.workshop.api.WorkshopApi
+import org.objectweb.asm.Type
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier as JavaModifier
 
@@ -18,15 +20,22 @@ import java.lang.reflect.Modifier as JavaModifier
  * 这样的合成类，**每画一行就被调一次** —— 所以把 `afterComposable` 挂在这个
  * 逐行 composable 的调用点上，就能精确地在「某一行的后面」追加内容。
  *
- * ## 为什么这些混淆名可以写死
+ * ## 混淆类名如何定位（R18/R19/R20）
  *
  * 宿主把 `com.xuncorp.voxzen.ui.*` 混淆成 `androidx.compose.ui.<单字符>`，
- * 而且**每次发版都可能重排**。本插件对其它宿主组件的做法是「运行时扫 LDC 源码标记」，
- * 但侧栏这几处**没有源码标记**（`Sidebar.kt` 只有 7 个方法带标记，恰好不是我们要的三个），
- * 因此只能像 [HostSalt] 那样：**把实测到的码位写成常量，并在安装期做严格签名校验**。
+ * 而且**每次发版都可能重排**，所以这里绝不写死混淆码点（R18）——早期版本把
+ * 五个码点写成常量，宿主一重混淆侧栏入口就整体失效。四个类目标全部从
+ * 编译后不变特征动态反查（1.19.3 归档实证，`tools/resolve_markers.py` 可复核）：
  *
- * 校验失败的后果是「侧栏入口不出现」，页面仍可从标题栏按钮进入 —— 不会崩。
- * 这是本项目一贯的降级策略。
+ * | 目标 | 不变特征 |
+ * |---|---|
+ * | `SidebarKt` | LDC 源码标记 `...sidebar.Sidebar (Sidebar.kt:88)` |
+ * | `SidebarItemLayoutKt` | LDC 源码标记 `...sidebar.SidebarItemLayout (SidebarItemLayout.kt:291)` |
+ * | 条目包装类 | 逐行入口声明描述符的第 0 个参数类型（自举，不依赖接口名） |
+ * | 逐行 lambda 类 | 逐行入口在归档内的**唯一嵌套调用方**（Methodref 调用点证据） |
+ *
+ * 类名反查走 [ObfClassResolver]（结果按 Index 缓存，R21）；失败降级为
+ * 「侧栏入口不出现」，页面仍可从标题栏按钮进入 —— 这是本项目一贯的降级策略（R22）。
  *
  * ## 唯一的硬约束：默认参数掩码
  *
@@ -55,31 +64,19 @@ internal object SidebarHost {
     /** 宿主所有顶层 `@Composable` 被 R8 后的统一入口名（U+037F）。 */
     private val ENTRY = cp(0x037F)
 
-    /** `com.xuncorp.voxzen.ui.main.sidebar.SidebarKt`（`Sidebar.kt`）。 */
-    private val SIDEBAR_CLASS = "androidx.compose.ui." + cp(0x0B1A)
+    // ------------------------------------------------------------------
+    // 反查依据：编译后不变特征（R18/R19/R20）。混淆名一律动态反查，
+    // 写死码点等于把插件钉死在某一个宿主版本上。
+    // ------------------------------------------------------------------
 
-    /**
-     * `SidebarKt$items$4` —— `LazyListScope.items()` 的内容 lambda
-     * （`Function4<LazyItemScope, Integer, Composer, Integer, Unit>`）。
-     *
-     * 它持有 `List` + `SidebarViewModel`，循环里对每个条目调用 [ENTRY]。
-     * `afterComposable` 的 `inClass` 必须是这个**调用方**，而不是 `SidebarKt`。
-     */
-    private val ITEM_LAMBDA_CLASS = SIDEBAR_CLASS + "$" + cp(0x052E)
+    /** `Sidebar.kt` 顶层入口的原始全名（LDC 标记 `Sidebar.kt:88`）。 */
+    private const val ORIGINAL_SIDEBAR = "com.xuncorp.voxzen.ui.main.sidebar.Sidebar"
 
-    /** 侧栏条目接口 `androidx.compose.ui.063A`（`SidebarRoute` 密封接口）。 */
-    private val ROUTE_INTERFACE = "androidx.compose.ui." + cp(0x063A)
+    /** 逐行入口的原始全名（LDC 标记 `Sidebar.kt:176`，声明描述符第 0 参即条目包装类）。 */
+    private const val ORIGINAL_ROW_ENTRY = "com.xuncorp.voxzen.ui.main.sidebar.SidebarRouteItem"
 
-    /**
-     * `SidebarRoute.ScreenRouteItem` —— 把宿主 `ScreenRoute` 包成侧栏条目。
-     *
-     * 它有一个接受 `ScreenRoute` 的构造器和一个 `ScreenRoute` getter，
-     * 后者正是宿主算选中态用的那个方法（混淆名 U+0528，因此按**返回类型**定位）。
-     */
-    private val ROUTE_ITEM_CLASS = ROUTE_INTERFACE + "$" + cp(0x052A)
-
-    /** `com.xuncorp.voxzen.ui.main.sidebar.SidebarItemLayoutKt`（`SidebarItemLayout.kt`）。 */
-    private val ROW_CLASS = "androidx.compose.ui." + cp(0x04CC)
+    /** 行渲染器的原始全名（LDC 标记 `SidebarItemLayout.kt:291`）。 */
+    private const val ORIGINAL_ROW = "com.xuncorp.voxzen.ui.main.sidebar.SidebarItemLayout"
 
     /**
      * 宿主「音乐库」行对应的路由类。
@@ -117,33 +114,60 @@ internal object SidebarHost {
     @Volatile
     private var cached: Abi? = null
 
+    /** 缓存对应的 Index（按实例判等：换 Index 就重解析，测试 fixture 与生产互不串用）。 */
+    @Volatile
+    private var cachedFor: HostTargets.Index? = null
+
     /** 最近一次解析失败的原因（诊断用）。 */
     @Volatile
     var lastError: String? = null
         private set
 
-    /** 进程内缓存的 ABI；解析失败返回 null，绝不抛异常。 */
-    fun resolve(loader: ClassLoader = SidebarHost::class.java.classLoader): Abi? {
-        cached?.let { return it }
+    /**
+     * 生产入口：进程内缓存；解析失败返回 null，绝不抛异常（R22）。
+     *
+     * 归档锚点用 [WorkshopApi] —— 它由宿主 ClassLoader 加载，codeSource 必然指向
+     * 宿主归档（与 `PageInjection.install` 一致）。**绝不能传插件自己的类**：
+     * 插件包一旦超过 `locateArchive` 的 1MB 体积门槛，会被误认成宿主归档并写入
+     * `HostTargets` 全局缓存（`PluginActions.writeSelfCheck` 就能独立触发这条链路）。
+     */
+    fun resolve(loader: ClassLoader = SidebarHost::class.java.classLoader): Abi? = try {
+        resolve(loader, HostTargets.index(WorkshopApi::class.java))
+    } catch (t: Throwable) {
+        // HostTargets.index 可能因「找不到宿主归档」抛错：与解析失败走同一降级路径。
+        lastError = describe(t)
+        Diag.warn("[$TAG] 侧栏 ABI 解析失败：$lastError")
+        null
+    }
+
+    /** 显式 Index 入口（测试 / 离线解析用）。结果按 Index 实例缓存（R21）。 */
+    fun resolve(loader: ClassLoader, idx: HostTargets.Index): Abi? {
+        if (cached != null && cachedFor === idx) return cached
         synchronized(this) {
-            cached?.let { return it }
-            return runCatching { resolveUncached(loader) }
-                .onFailure {
-                    lastError = describe(it)
-                    Diag.warn("[$TAG] 侧栏 ABI 解析失败：$lastError")
-                }
-                .getOrNull()
-                ?.also {
-                    cached = it
-                    Diag.info(
-                        "[$TAG] 侧栏 ABI：row=${it.rowMethod.declaringClass.name}.${it.rowMethod.name} " +
-                            "item=${it.routeItemClass} lambda=${it.itemLambdaClass} mask=$ROW_DEFAULTS_MASK"
-                    )
-                }
+            if (cached != null && cachedFor === idx) return cached
+            return resolveUncached(loader, idx)?.also {
+                cached = it
+                cachedFor = idx
+            }
         }
     }
 
     fun isAvailable(): Boolean = resolve() != null
+
+    /** 绕过缓存解析一次：失败路径测试用（不受 warm cache 影响）。 */
+    internal fun resolveUncached(loader: ClassLoader, idx: HostTargets.Index): Abi? =
+        runCatching { resolveOrThrow(loader, idx) }
+            .onFailure {
+                lastError = describe(it)
+                Diag.warn("[$TAG] 侧栏 ABI 解析失败：$lastError")
+            }
+            .getOrNull()
+            ?.also {
+                Diag.info(
+                    "[$TAG] 侧栏 ABI：row=${it.rowMethod.declaringClass.name}.${it.rowMethod.name} " +
+                        "item=${it.routeItemClass} lambda=${it.itemLambdaClass} mask=$ROW_DEFAULTS_MASK"
+                )
+            }
 
     /** 把异常链压成一行可读原因（`InvocationTargetException` 只带外壳没用）。 */
     private fun describe(t: Throwable): String {
@@ -156,17 +180,39 @@ internal object SidebarHost {
         return text
     }
 
-    private fun resolveUncached(loader: ClassLoader): Abi {
-        val sidebar = Class.forName(SIDEBAR_CLASS, false, loader)
-        val lambda = Class.forName(ITEM_LAMBDA_CLASS, false, loader)
-        val routeItem = Class.forName(ROUTE_ITEM_CLASS, false, loader)
-        val row = Class.forName(ROW_CLASS, false, loader)
+    /**
+     * 解析侧栏 ABI；任何一步失败抛出可读异常，由 [resolveUncached] 降级（R22）。
+     *
+     * 混淆类名的反查全部基于编译后不变特征（R19/R20）：
+     * 1. [ObfClassResolver] 按 LDC 源码标记反查 `SidebarKt` / `SidebarItemLayoutKt`；
+     * 2. 从逐行入口声明描述符的第 0 参自举条目包装类（接口名参与混淆也没关系）；
+     * 3. 逐行 lambda = 逐行入口在归档内的唯一嵌套调用方（Methodref 证据，
+     *    顺带锁死「lambda 真的调用了逐行入口」——否则 afterComposable 注册不上）。
+     */
+    private fun resolveOrThrow(loader: ClassLoader, idx: HostTargets.Index): Abi {
+        // 1) 源码标记反查两个类名（resolver 内部按 Index 缓存，重复调用零开销）
+        val sidebarName = target(idx, ORIGINAL_SIDEBAR, "Sidebar")
+        val rowName = target(idx, ORIGINAL_ROW, "SidebarItemLayout")
 
-        // 1) 行渲染器：签名在全宿主唯一 —— String, Z, Modifier, Z, Modifier, Color, ?, Function3, Composer, I, I
+        // 2) 条目包装类：逐行入口声明描述符的第 0 个参数类型
+        val entryDecls = idx.byOriginal[ORIGINAL_ROW_ENTRY]?.filter { it.originalName == "SidebarRouteItem" }
+        val entryDecl = entryDecls?.singleOrNull()
+            ?: error("宿主逐行入口声明缺失或不唯一：$ORIGINAL_ROW_ENTRY（${entryDecls?.size ?: 0} 条）")
+        val argTypes = Type.getArgumentTypes(entryDecl.descriptor)
+        if (argTypes.isEmpty()) {
+            error("宿主逐行入口声明没有参数，无法自举条目包装类：${entryDecl.descriptor}")
+        }
+        val routeItemName = argTypes[0].className
+
+        val sidebar = Class.forName(sidebarName, false, loader)
+        val routeItem = Class.forName(routeItemName, false, loader)
+        val row = Class.forName(rowName, false, loader)
+
+        // 3) 行渲染器：签名在全宿主唯一 —— String, Z, Modifier, Z, Modifier, Color, ?, Function3, Composer, I, I
         val rowMethod = row.declaredMethods.singleOrNull { m -> isRowRenderer(m) }
             ?: error("宿主 SidebarItemLayout 的 11 参入口不唯一或签名不符")
 
-        // 2) 逐行 composable：唯一接受「条目包装类」的 1 参静态 @Composable
+        // 4) 逐行 composable：唯一接受「条目包装类」的 1 参静态 @Composable
         val rowEntry = sidebar.declaredMethods.singleOrNull { m ->
             if (!JavaModifier.isStatic(m.modifiers)) return@singleOrNull false
             if (m.name != ENTRY || m.parameterCount != 3) return@singleOrNull false
@@ -176,23 +222,46 @@ internal object SidebarHost {
                 p[2] == java.lang.Integer.TYPE
         } ?: error("宿主 SidebarKt 的逐行入口不唯一或签名不符")
 
-        // 3) 条目包装类上的 ScreenRoute getter：按返回类型找，避免依赖混淆方法名
+        // 5) 逐行 lambda：唯一嵌套调用方。必须不是声明类自己（排除自引用），
+        //    也必须嵌套在 SidebarKt 下（lambda 类一定是 SidebarKt$xxx 形态）。
+        val rowEntryDesc = Type.getMethodDescriptor(
+            Type.VOID_TYPE,
+            *rowEntry.parameterTypes.map { Type.getType(it) }.toTypedArray(),
+        )
+        val lambdaName = idx.calls
+            .filter {
+                it.calleeOwner == sidebarName && it.calleeMethod == rowEntry.name &&
+                    it.calleeDesc == rowEntryDesc && it.callerClass != sidebarName
+            }
+            .map { it.callerClass }
+            .filter { it.startsWith(sidebarName + "$") }
+            .distinct()
+            .singleOrNull()
+            ?: error("逐行入口的调用方 lambda 不唯一或缺失（afterComposable 的 inClass 无法确定）")
+
+        // 6) 条目包装类上的 ScreenRoute getter：按返回类型找，避免依赖混淆方法名
         val routeGetter = routeItem.declaredMethods.singleOrNull { m ->
             m.parameterCount == 0 && m.returnType.name == SCREEN_ROUTE_CLASS
         } ?: error("宿主侧栏条目包装类上找不到 ScreenRoute getter")
 
-        // 4) 调用方 lambda 必须真的调用那个逐行入口，否则 afterComposable 注册不上
+        // lambda 类必须能从宿主 ClassLoader 取到（顺带做一次可见性校验）
+        val lambda = Class.forName(lambdaName, false, loader)
         Diag.info("[$TAG] 逐行入口=${rowEntry.declaringClass.name}.${rowEntry.name}；调用方 lambda=${lambda.name}")
 
         return Abi(
-            sidebarClass = SIDEBAR_CLASS,
-            itemLambdaClass = ITEM_LAMBDA_CLASS,
-            routeItemClass = ROUTE_ITEM_CLASS,
+            sidebarClass = sidebarName,
+            itemLambdaClass = lambdaName,
+            routeItemClass = routeItemName,
             entryName = ENTRY,
             rowMethod = rowMethod,
             routeGetter = routeGetter,
         )
     }
+
+    /** 反查单个混淆类名；失败抛可读异常（含 resolver 诊断），由上层降级（R22）。 */
+    private fun target(idx: HostTargets.Index, original: String, function: String): String =
+        ObfClassResolver.resolve(idx, original, function)
+            ?: error("宿主侧栏目标反查失败：$original#$function（诊断：${HostTargets.explain(idx, original, function)}）")
 
     /**
      * 行渲染器的签名判定。

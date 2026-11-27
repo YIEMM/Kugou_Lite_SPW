@@ -549,12 +549,21 @@ object TrackWatcher {
         val item = playback.javaClass.getMethod("getCurrentMediaItem").apply { isAccessible = true }.invoke(playback) ?: return null
         item.javaClass.getMethod("getId").apply { isAccessible = true }.invoke(item) as? String
     } catch (t: Throwable) {
+        // 曾经失败静默返回 null：路径 1（队列状态）与路径 2 同时坏时，曲目监听
+        // 整个失效却一条日志都没有，排查只能靠猜。记一次原因（只报一次防刷屏），
+        // 与 readFromQueueState 的失败日志同一风格。
+        val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        if (!reportedWorkshopApiFailure) {
+            reportedWorkshopApiFailure = true
+            Diag.warn(TAG, "读官方 API 兜底失败：${cause.javaClass.simpleName}: ${cause.message}")
+        }
         null
     }
 
     // 只报一次，避免每 700ms 刷屏
     @Volatile private var reportedQueueFailure = false
     @Volatile private var reportedQueueShape = false
+    @Volatile private var reportedWorkshopApiFailure = false
 
     private fun trackIdOf(song: Song): String =
         "$ID_PREFIX${song.hash.ifBlank { song.albumAudioId }}"

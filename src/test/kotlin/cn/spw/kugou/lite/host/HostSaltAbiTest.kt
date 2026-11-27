@@ -23,9 +23,14 @@ import kotlin.test.assertTrue
  * 看起来像「宿主版本不支持」，实际只是漏了基本类型映射。
  * 有这个测试就能立刻定位。</p>
  *
- * <p>3. **`ANY` 通配位置必须真的通配**。`Item` 第 12 个参数、`BasicScreen` 第 7 个参数
+ * <p>3. **`ANY` 通配位置必须真的通配**。`Item` 第 12 个参数、`BasicScreenColumn` 第 6 个参数
  * 是混淆类型，插件从不使用（传 null 走默认），所以按「非基本类型」通配。
  * 这里验证通配不会误匹配到别的重载。</p>
+ *
+ * <p>4. **混淆类名一律动态反查**（R18）。早期版本把期望混淆码点写死在测试里，
+ * 宿主重混淆后防线整体失效；现在测试与生产走同一条
+ * `ObfClassResolver`（LDC 源码标记反查）路径，宿主重混淆时解析结果自动跟随，
+ * 签名形状断言才是真正被测的东西。</p>
  *
  * <p>归档不存在时**跳过**，这样没装 SPW 的机器上 `gradle build` 也不会失败。</p>
  */
@@ -53,6 +58,27 @@ class HostSaltAbiTest {
             HostSaltAbiTest::class.java.classLoader,
         )
     }
+
+    /** 宿主归档的扫描 Index；归档不存在时跳过（与 [hostLoader] 同一策略）。 */
+    private fun indexOrSkip(): HostTargets.Index? {
+        if (archive == null) {
+            println("[skip] 找不到宿主归档，跳过（设置 -Dspw.host.archive）")
+            return null
+        }
+        return HostTargets.indexOf(archive!!)
+    }
+
+    /**
+     * 按 LDC 源码标记反查混淆类名。
+     *
+     * 与生产 [HostSalt] 用同一份「原始全名 + 原始函数名」；测试自己绝不写死
+     * 混淆码点，否则宿主一重混淆这些用例就集体转红，把真防线淹没在假阳性里。
+     */
+    private fun obfOwner(idx: HostTargets.Index, original: String, function: String): String =
+        assertNotNull(
+            ObfClassResolver.resolve(idx, original, function),
+            "混淆类名反查失败：$original#$function",
+        )
 
     /** 复刻 [HostSalt] 的解析逻辑，但用测试自己的 ClassLoader。 */
     private fun component(loader: ClassLoader, owner: String, vararg parameters: String): Method {
@@ -82,9 +108,10 @@ class HostSaltAbiTest {
 
     @Test
     fun `SaltUI Text 签名可解析`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         val m = component(
-            loader, "androidx.compose.ui." + 0x0622.toChar(),
+            loader, obfOwner(idx, "com.moriafly.salt.ui.Text", "Text"),
             "java.lang.String", "androidx.compose.ui.Modifier", "long", "long",
             "androidx.compose.ui.text.font.FontStyle", "androidx.compose.ui.text.font.FontWeight",
             "androidx.compose.ui.text.font.FontFamily", "long",
@@ -97,9 +124,10 @@ class HostSaltAbiTest {
 
     @Test
     fun `SaltUI Card 的 Shape 在 color 之前`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         val m = component(
-            loader, "androidx.compose.ui." + 0x1080.toChar(),
+            loader, obfOwner(idx, "com.moriafly.salt.ui.Card", "Card"),
             "androidx.compose.ui.Modifier", "androidx.compose.ui.graphics.Shape", "long",
             "androidx.compose.foundation.BorderStroke", "kotlin.jvm.functions.Function3",
             "androidx.compose.runtime.Composer", "int", "int",
@@ -111,9 +139,10 @@ class HostSaltAbiTest {
 
     @Test
     fun `SaltUI Item 混淆位置可用通配匹配`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         val m = component(
-            loader, "androidx.compose.ui." + 0x0824.toChar(),
+            loader, obfOwner(idx, "com.moriafly.salt.ui.Item", "Item"),
             "kotlin.jvm.functions.Function0", "java.lang.String", "androidx.compose.ui.Modifier",
             "boolean", "androidx.compose.ui.graphics.painter.Painter",
             "androidx.compose.foundation.layout.PaddingValues", "androidx.compose.ui.graphics.Color",
@@ -124,31 +153,43 @@ class HostSaltAbiTest {
         assertEquals(17, m.parameterCount)
         // 第 6 个参数是 Color（不是 long）—— 这里极易写错成 long
         assertEquals("androidx.compose.ui.graphics.Color", m.parameterTypes[6].name)
-        // 第 12 个是通配位置，必须是引用类型且不是插件已知的任何具体类
+        // 第 12 个是通配位置，必须是引用类型
         assertTrue(!m.parameterTypes[12].isPrimitive, "通配位置应为引用类型")
     }
 
+    /**
+     * 生产 `HostSalt.screen` 用的是 **`Function3` 重载**（带滚动容器的那条路径，
+     * 真机教训：切到 `Function4` 路径页面就滚不动了）。
+     *
+     * 与生产 `component(...)` 声明逐位一致：
+     * `(Modifier, onBack, title, subtitle, actions, tools, 混淆参数, content, Composer, changed, mask)`。
+     */
     @Test
-    fun `SaltUI BasicScreen 首参是 onBack 而非 Modifier`() {
+    fun `SaltUI BasicScreenColumn 走 Function3 重载且首参是 Modifier`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         val m = component(
-            loader, "androidx.compose.ui." + 0x09BD.toChar(),
-            "kotlin.jvm.functions.Function2", "androidx.compose.ui.Modifier", "java.lang.String",
+            loader, obfOwner(idx, "com.xuncorp.voxzen.ui.screen.BasicScreenColumn", "BasicScreenColumn"),
+            "androidx.compose.ui.Modifier", "kotlin.jvm.functions.Function2", "java.lang.String",
             "java.lang.String", "kotlin.jvm.functions.Function2",
-            "androidx.compose.foundation.layout.PaddingValues", "kotlin.jvm.functions.Function4",
-            "?", "kotlin.jvm.functions.Function4", "androidx.compose.runtime.Composer", "int", "int",
+            "kotlin.jvm.functions.Function4", "?", "kotlin.jvm.functions.Function3",
+            "androidx.compose.runtime.Composer", "int", "int",
         )
-        assertEquals(12, m.parameterCount)
-        // 第 0 个是 onBack（Function2），第 1 个才是 Modifier —— 与直觉相反，锁住。
-        assertEquals("kotlin.jvm.functions.Function2", m.parameterTypes[0].name)
-        assertEquals("androidx.compose.ui.Modifier", m.parameterTypes[1].name)
+        assertEquals(11, m.parameterCount)
+        // 第 0 位是 Modifier（生产 drawScreen 显式传），第 1 位才是 onBack 槽位 —— 与直觉相反，锁住。
+        assertEquals("androidx.compose.ui.Modifier", m.parameterTypes[0].name)
+        assertEquals("kotlin.jvm.functions.Function2", m.parameterTypes[1].name)
+        // content 是 Function3（ColumnScope）—— Function4 那条路径没有滚动容器，绝不能换。
+        assertEquals("kotlin.jvm.functions.Function3", m.parameterTypes[7].name)
+        assertTrue(!m.parameterTypes[6].isPrimitive, "第 6 位是宿主混淆类型，按引用类型通配")
     }
 
     @Test
     fun `SaltUI ItemOuterTitle 按入口名解析`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         val entry = 0x037F.toChar().toString()
-        val type = Class.forName("androidx.compose.ui." + 0x02BD.toChar(), false, loader)
+        val type = Class.forName(obfOwner(idx, "com.moriafly.salt.ui.ItemOuterTitle", "ItemOuterTitle"), false, loader)
         // ItemOuterTitle 与 ItemOuterTip 签名完全相同，所以不能靠签名唯一匹配。
         val sameShape = type.declaredMethods.filter {
             JavaModifier.isStatic(it.modifiers) && it.parameterCount == 5 &&
@@ -163,9 +204,10 @@ class HostSaltAbiTest {
 
     @Test
     fun `宿主 BasicCaptionButton 十参重载可解析`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         val m = component(
-            loader, "com.xuncorp.voxzen.ui.component." + 0x0529.toChar(),
+            loader, obfOwner(idx, "com.xuncorp.voxzen.ui.component.BasicCaptionButton", "BasicCaptionButton"),
             "kotlin.jvm.functions.Function0", "java.lang.String", "androidx.compose.ui.Modifier",
             "boolean", "java.lang.String", "float", "kotlin.jvm.functions.Function3",
             "androidx.compose.runtime.Composer", "int", "int",
@@ -176,11 +218,28 @@ class HostSaltAbiTest {
     }
 
     @Test
-    fun `全部六个组件在真实宿主上都可用`() {
+    fun `宿主 BasicScreenBackButton 三参签名可解析`() {
+        val idx = indexOrSkip() ?: return
+        val loader = hostLoader() ?: return
+        // javap 实测 (Function0 onClick, Composer, int changed) —— 无 Modifier、无 enabled。
+        val m = component(
+            loader, obfOwner(idx, "com.xuncorp.voxzen.ui.screen.BasicScreenBackButton", "BasicScreenBackButton"),
+            "kotlin.jvm.functions.Function0", "androidx.compose.runtime.Composer", "int",
+        )
+        assertEquals(3, m.parameterCount)
+    }
+
+    /**
+     * 与生产 `HostSalt.validate()` 完全同构的七组件预检：
+     * 类名全部动态反查，签名全部与生产 `component(...)` 声明一致。
+     */
+    @Test
+    fun `全部七个组件在真实宿主上都可用`() {
+        val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
         // 逐个跑一遍，任一失败都会在这里暴露，而不是等真机组合期才崩。
         component(
-            loader, "androidx.compose.ui." + 0x0622.toChar(),
+            loader, obfOwner(idx, "com.moriafly.salt.ui.Text", "Text"),
             "java.lang.String", "androidx.compose.ui.Modifier", "long", "long",
             "androidx.compose.ui.text.font.FontStyle", "androidx.compose.ui.text.font.FontWeight",
             "androidx.compose.ui.text.font.FontFamily", "long",
@@ -189,13 +248,13 @@ class HostSaltAbiTest {
             "androidx.compose.ui.text.TextStyle", "androidx.compose.runtime.Composer", "int", "int", "int",
         )
         component(
-            loader, "androidx.compose.ui." + 0x1080.toChar(),
+            loader, obfOwner(idx, "com.moriafly.salt.ui.Card", "Card"),
             "androidx.compose.ui.Modifier", "androidx.compose.ui.graphics.Shape", "long",
             "androidx.compose.foundation.BorderStroke", "kotlin.jvm.functions.Function3",
             "androidx.compose.runtime.Composer", "int", "int",
         )
         component(
-            loader, "androidx.compose.ui." + 0x0824.toChar(),
+            loader, obfOwner(idx, "com.moriafly.salt.ui.Item", "Item"),
             "kotlin.jvm.functions.Function0", "java.lang.String", "androidx.compose.ui.Modifier",
             "boolean", "androidx.compose.ui.graphics.painter.Painter",
             "androidx.compose.foundation.layout.PaddingValues", "androidx.compose.ui.graphics.Color",
@@ -203,18 +262,22 @@ class HostSaltAbiTest {
             "java.lang.String", "?", "androidx.compose.runtime.Composer", "int", "int", "int",
         )
         component(
-            loader, "androidx.compose.ui." + 0x09BD.toChar(),
-            "kotlin.jvm.functions.Function2", "androidx.compose.ui.Modifier", "java.lang.String",
+            loader, obfOwner(idx, "com.xuncorp.voxzen.ui.screen.BasicScreenColumn", "BasicScreenColumn"),
+            "androidx.compose.ui.Modifier", "kotlin.jvm.functions.Function2", "java.lang.String",
             "java.lang.String", "kotlin.jvm.functions.Function2",
-            "androidx.compose.foundation.layout.PaddingValues", "kotlin.jvm.functions.Function4",
-            "?", "kotlin.jvm.functions.Function4", "androidx.compose.runtime.Composer", "int", "int",
+            "kotlin.jvm.functions.Function4", "?", "kotlin.jvm.functions.Function3",
+            "androidx.compose.runtime.Composer", "int", "int",
         )
         component(
-            loader, "com.xuncorp.voxzen.ui.component." + 0x0529.toChar(),
+            loader, obfOwner(idx, "com.xuncorp.voxzen.ui.screen.BasicScreenBackButton", "BasicScreenBackButton"),
+            "kotlin.jvm.functions.Function0", "androidx.compose.runtime.Composer", "int",
+        )
+        component(
+            loader, obfOwner(idx, "com.xuncorp.voxzen.ui.component.BasicCaptionButton", "BasicCaptionButton"),
             "kotlin.jvm.functions.Function0", "java.lang.String", "androidx.compose.ui.Modifier",
             "boolean", "java.lang.String", "float", "kotlin.jvm.functions.Function3",
             "androidx.compose.runtime.Composer", "int", "int",
         )
-        println("[ok] 六个宿主原生组件全部解析成功")
+        println("[ok] 七个宿主原生组件全部动态解析成功")
     }
 }

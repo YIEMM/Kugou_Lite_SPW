@@ -190,19 +190,33 @@ class SidebarAbiTest {
     // ------------------------------------------------------------------
 
     @Test
-    fun `真实宿主里能解析出侧栏三个目标`() {
+    fun `真实宿主里能动态解析出侧栏 ABI`() {
         val loader = hostLoader()
         if (loader == null) {
             println("[skip] 找不到宿主归档，跳过（设置 -Dspw.host.archive 或环境变量 SPW_HOST_ARCHIVE）")
             return
         }
-        val abi = SidebarHost.resolve(loader)
+        // R18：测试自身不点名混淆码点（写死码点宿主重混淆必挂）——
+        // 类名经 SidebarHost 的动态反查获得，这里只断言解析结果互相自洽。
+        val idx = HostTargets.indexOf(archive!!)
+        val abi = SidebarHost.resolve(loader, idx)
 
         assertNotNull(abi, "侧栏 ABI 解析失败：" + SidebarHost.lastError)
-        assertEquals("androidx.compose.ui.\u0B1A", abi.sidebarClass, "SidebarKt 的混淆名")
-        assertEquals("androidx.compose.ui.\u0B1A\$\u052E", abi.itemLambdaClass, "逐行 lambda 类")
-        assertEquals("androidx.compose.ui.\u063A\$\u052A", abi.routeItemClass, "侧栏条目包装类")
         assertEquals("\u037F", abi.entryName, "宿主顶层 @Composable 被 R8 后的统一入口名")
+        assertTrue(
+            abi.itemLambdaClass.startsWith(abi.sidebarClass + "$"),
+            "逐行 lambda 必须是 SidebarKt 的嵌套类（混淆重排保持嵌套关系），" +
+                "实际 sidebar=${abi.sidebarClass} lambda=${abi.itemLambdaClass}",
+        )
+        assertTrue(
+            idx.declsByClass.containsKey(abi.sidebarClass),
+            "SidebarKt 类名必须来自归档标记反查（declsByClass 里存在），而不是写死常量",
+        )
+        assertEquals(
+            "com.xuncorp.voxzen.ui.navigation.ScreenRoute",
+            abi.routeGetter.returnType.name,
+            "条目包装类上的 ScreenRoute getter（宿主算选中态用的那个方法）",
+        )
 
         // 行渲染器的签名必须与 javap 一致
         val row = abi.rowMethod
