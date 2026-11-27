@@ -17,8 +17,19 @@ import java.util.Properties
  * 3. `/youth/day/vip/upgrade` 升级「概念版 VIP」（POST）
  * 4. 可选：`/youth/vip` 广告上报领 VIP 小时数（一天有次数上限 30002）
  *
- * 错误码：131001/20033 今日已领取、20030 已升级过、20018 登录过期、
- * 20028 需二次验证/风控、20002 上游风控（本账号实测稳定返回）。
+ * 错误码（与 md3 逐分支对齐）：131001 今日已领取（claim 已领态，继续升级）、
+ * 20030/131001/上游中文提示 已升级过（upgrade 已领态）、20018 登录过期、
+ * 20028+ssaCode 需二次安全验证（走 [verifyInfo]→滑块→[submitVerifyCode] 后重试）、
+ * 20033 文案同为「今日已签到」但 md3 口径里 claim 不放行、
+ * 20002 上游风控（本账号实测稳定返回）。
+ *
+ * ## 响应读取口径（2026-11-28 修复「签到无法正常签到」）
+ *
+ * rust 边车把上游业务错误包成 **HTTP 502 + 原始 JSON body**（与 md3 本地
+ * 服务器一致）。md3 的 dio 在 DioException catch 里返回 body，所以能读到
+ * error_code；插件早期用 `postRaw`（非 2xx 返回 null），131001/30002/20028
+ * 全被吞成「请求无响应」。现在福利四接口全部走
+ * [KugouApi.postJsonAllowBizError]：非 2xx 的 JSON body 照常解析。
  *
  * ## 「自动 + 失败提示」
  *
@@ -77,47 +88,61 @@ object WelfareApi {
     }
 
     /** 领畅听 VIP（基础签到）。@return (是否成功或已领, 文案) */
-    fun claimDayVip(day: String): Pair<Boolean, String> {
-        val json = KugouApi.postRaw(
-            "/youth/day/vip",
-            mapOf("receive_day" to day),
-        ) ?: return false to "签到请求无响应，请稍后重试"
-        val code = JsonLite.asInt(JsonLite.dig(json, "error_code"))
-        val status = JsonLite.asInt(JsonLite.dig(json, "status"))
-        Diag.info(TAG, "领畅听VIP day=$day status=$status code=$code")
-        return when {
-            status == 1 || code == 0 -> true to "畅听 VIP 领取成功"
-            code == 131001 || code == 20033 -> true to "今日已签到，无需重复领取"
-            else -> false to welfareMessage(code)
+    fun claimDayVip(day: String): Pair<Boolean, String> =
+        claimDayVipFull(day).let { it.ok to it.msg }
+
+    /**
+     * 领畅听 VIP（结构化版，[signIn] 用它拿 ssaCode）。
+     *
+     * 必须走 [KugouApi.postJsonAllowBizError]：上游「今日已领取」（131001）等
+     * 业务响应被 rust 边车包成 HTTP 502 + JSON body，走 [KugouApi.postRaw] 会
+     * 拿到 null（真机日志：`返回 502：{"status":0,"error_code":131001}` →
+     * `sign → ✗ 签到请求无响应`）——这正是「签到无法正常签到」的根因。
+     */
+    internal fun claimDayVipFull(day: String): StepResult {
+        val raw = KugouApi.postJsonAllowBizError("/youth/day/vip", mapOf("receive_day" to day))
+            ?: return StepResult(false, "签到请求无响应，请稍后重试")
+        val resp = parseYouthResp(raw.body)
+        Diag.info(TAG, "领畅听VIP day=$day status=${resp.status} code=${resp.errorCode} http=${raw.httpStatus}")
+        return when (classifyClaim(resp)) {
+            ClaimVerdict.SUCCESS -> StepResult(true, "畅听 VIP 领取成功")
+            // 131001 = 今日已领取（MD3 claimAlreadyDone）：不阻断第二步升级
+            ClaimVerdict.ALREADY -> StepResult(true, "今日已签到，无需重复领取")
+            ClaimVerdict.NEED_VERIFY -> StepResult(false, verifyNeededMsg(resp.ssaCode), resp.ssaCode)
+            else -> StepResult(false, friendlyWelfareMsg(resp))
         }
     }
 
     /** 升级概念版 VIP（签到第二步）。 */
-    fun upgradeDayVip(): Pair<Boolean, String> {
-        val json = KugouApi.postRaw("/youth/day/vip/upgrade", emptyMap())
-            ?: return false to "升级请求无响应"
-        val code = JsonLite.asInt(JsonLite.dig(json, "error_code"))
-        val status = JsonLite.asInt(JsonLite.dig(json, "status"))
-        Diag.info(TAG, "升级概念版 status=$status code=$code")
-        return when {
-            status == 1 || code == 0 -> true to "概念版 VIP 升级成功"
-            code == 20030 || code == 131001 -> true to "已升级过概念版，无需重复领取"
-            else -> false to welfareMessage(code)
+    fun upgradeDayVip(): Pair<Boolean, String> =
+        upgradeDayVipFull().let { it.ok to it.msg }
+
+    /** 升级概念版 VIP（结构化版，[signIn] 用）。判定对齐 MD3 upgrade 分支。 */
+    internal fun upgradeDayVipFull(): StepResult {
+        val raw = KugouApi.postJsonAllowBizError("/youth/day/vip/upgrade")
+            ?: return StepResult(false, "升级请求无响应")
+        val resp = parseYouthResp(raw.body)
+        Diag.info(TAG, "升级概念版 status=${resp.status} code=${resp.errorCode} http=${raw.httpStatus}")
+        return when (classifyUpgrade(resp)) {
+            ClaimVerdict.UPGRADE_OK -> StepResult(true, "概念版 VIP 升级成功")
+            ClaimVerdict.UPGRADE_ALREADY -> StepResult(true, "已升级过概念版，无需重复领取")
+            ClaimVerdict.NEED_VERIFY -> StepResult(false, verifyNeededMsg(resp.ssaCode), resp.ssaCode)
+            else -> StepResult(false, friendlyWelfareMsg(resp))
         }
     }
 
     /** 广告上报领 VIP 小时数（独立福利，有每日次数上限）。 */
     fun claimAdVip(): Pair<Boolean, String> {
-        val json = KugouApi.postRaw("/youth/vip", emptyMap())
+        val raw = KugouApi.postJsonAllowBizError("/youth/vip")
             ?: return false to "广告领取请求无响应"
-        val code = JsonLite.asInt(JsonLite.dig(json, "error_code"))
-        val status = JsonLite.asInt(JsonLite.dig(json, "status"))
-        val hours = JsonLite.asInt(JsonLite.dig(json, "data", "award_vip_hour"))
-        Diag.info(TAG, "广告领取 status=$status code=$code hours=$hours")
+        val resp = parseYouthResp(raw.body)
+        val hours = JsonLite.asInt(JsonLite.dig(raw.body, "data", "award_vip_hour"))
+        Diag.info(TAG, "广告领取 status=${resp.status} code=${resp.errorCode} hours=$hours http=${raw.httpStatus}")
+        // MD3 parseAdClaimOutcome 口径：status==1 成功；30002 = 次数用光（已完成态）
         return when {
-            status == 1 -> true to if (hours > 0) "领取成功，获得 $hours 小时 VIP" else "领取成功"
-            code == 30002 -> true to "今日领取次数已用光"
-            else -> false to welfareMessage(code)
+            resp.status == 1 -> true to if (hours > 0) "领取成功，获得 $hours 小时 VIP" else "领取成功"
+            resp.errorCode == 30002 -> true to "今日领取次数已用光"
+            else -> false to friendlyWelfareMsg(resp)
         }
     }
 
@@ -128,15 +153,14 @@ object WelfareApi {
      * `130012` = 今日已领取，视为成功。
      */
     fun claimListenSong(): Pair<Boolean, String> {
-        val json = KugouApi.postRaw("/youth/listen/song", emptyMap())
+        val raw = KugouApi.postJsonAllowBizError("/youth/listen/song")
             ?: return false to "听歌领取请求无响应"
-        val code = JsonLite.asInt(JsonLite.dig(json, "error_code"))
-        val status = JsonLite.asInt(JsonLite.dig(json, "status"))
-        Diag.info(TAG, "听歌领取 status=$status code=$code")
+        val resp = parseYouthResp(raw.body)
+        Diag.info(TAG, "听歌领取 status=${resp.status} code=${resp.errorCode} http=${raw.httpStatus}")
         return when {
-            status == 1 -> true to "听歌领取成功"
-            code == 130012 -> true to "今日已领取"
-            else -> false to welfareMessage(code)
+            resp.status == 1 -> true to "听歌领取成功"
+            resp.errorCode == 130012 -> true to "今日已领取"
+            else -> false to friendlyWelfareMsg(resp)
         }
     }
 
@@ -170,17 +194,69 @@ object WelfareApi {
 
     /** 完整签到：领畅听 → 升级概念版。第一步失败（非已领）就不做第二步。 */
     fun signIn(day: String): Pair<Boolean, String> {
-        val (claimOk, claimMsg) = claimDayVip(day)
-        if (!claimOk) return false to claimMsg
-        val (upgradeOk, upgradeMsg) = upgradeDayVip()
-        return if (upgradeOk) {
+        val claim = claimDayVipFull(day)
+        if (!claim.ok) return false to claim.msg
+        val upgrade = upgradeDayVipFull()
+        return if (upgrade.ok) {
             // 成功才在日历打勾；失败只算「已尝试」
             markSigned(AuthStore.userId.orEmpty(), day)
             true to "签到成功（概念版会员）"
         } else {
-            false to "畅听 VIP 已领取，但升级概念版失败：$upgradeMsg"
+            false to "畅听 VIP 已领取，但升级概念版失败：${upgrade.msg}"
         }
     }
+
+    // ------------------------------------------------------------ 20028 二次验证桥接
+    //
+    // MD3 链路：签到响应 error_code=20028 且带 ssaCode（rust 边车注入的
+    // eventid）→ getVerifyInfo 查验证类型 → 前端弹腾讯滑块 → verifyUserInfo
+    // 提交 verifycode → 重试 signIn（重试会命中 131001 已领取，不阻断）。
+    // 这里提供前两步的 Kotlin→rust 桥接；滑块 UI 与重试编排由设置页接入
+    // （verifyInfo → 弹滑块 → submitVerifyCode → 再调一次 signIn）。
+
+    /** /get/verify/info 的验证格式：v_type=23 腾讯滑块 / 32 短信。 */
+    data class VerifyInfo(val vType: Int, val txappid: String)
+
+    /**
+     * 20028 二次验证第一步：查询验证码格式（MD3 getVerifyInfo）。
+     * noCache=true 绕过边车 apicache——验证状态绝不能吃 120s 旧缓存。
+     * @return null = 查询失败或缺 txappid（MD3 同款判定：txappid 为空不可验证）
+     */
+    fun verifyInfo(eventid: String): VerifyInfo? {
+        val raw = KugouApi.getJsonAllowBizError(
+            "/get/verify/info",
+            mapOf("eventid" to eventid),
+            noCache = true,
+        ) ?: return null
+        val vType = JsonLite.asInt(JsonLite.dig(raw.body, "data", "v_type"), 23)
+        val txappid = JsonLite.asString(JsonLite.dig(raw.body, "data", "txappid")).orEmpty()
+        if (txappid.isEmpty()) return null
+        return VerifyInfo(vType, txappid)
+    }
+
+    /**
+     * 20028 二次验证第二步：提交滑块 verifycode（MD3 verifyUserInfo）。
+     * sid/edt 由 rust 侧行为指纹模拟自动生成（verify.rs 的 gen_sid_edt），无需传。
+     */
+    fun submitVerifyCode(eventid: String, vType: Int, verifycode: String): Boolean {
+        val raw = KugouApi.getJsonAllowBizError(
+            "/verify/user/info",
+            mapOf(
+                "eventid" to eventid,
+                "v_type" to vType.toString(),
+                "verifycode" to verifycode,
+            ),
+            noCache = true,
+        ) ?: return false
+        val resp = parseYouthResp(raw.body)
+        // MD3：result['status'] == 1 || result['error_code'] == 0 视为验证通过
+        return resp.status == 1 || resp.errorCode == 0
+    }
+
+    /** 20028 文案：带 eventid 供验证流程接力（verifyInfo → 滑块 → submitVerifyCode → 重试 signIn）。 */
+    private fun verifyNeededMsg(ssaCode: String): String =
+        if (ssaCode.isEmpty()) welfareMessage(20028)
+        else "签到需要安全验证：请完成滑块验证后重试（eventid=$ssaCode）"
 
     // ------------------------------------------------------------ 存储
 
@@ -236,6 +312,98 @@ object WelfareApi {
 }
 
 // ---------------------------------------------------------------- 纯逻辑（单测）
+
+/**
+ * youth 福利接口响应四要素。
+ *
+ * rust 边车把上游业务响应（含 HTTP 502 包装的失败/已领取/需验证）原样透传，
+ * 业务错误时还会在 body 注入 `edt/sid/ssaCode`（等价参考实现 request.js），
+ * 所以四要素都从同一棵 JSON 树里取。
+ */
+internal class YouthResp(
+    val status: Int,
+    val errorCode: Int,
+    val errorMsg: String,
+    val ssaCode: String,
+)
+
+/** 解析 youth 响应（error_msg 缺失时回退 msg，与 MD3 `error_msg ?? msg` 同序）。 */
+internal fun parseYouthResp(body: Any?): YouthResp = YouthResp(
+    status = JsonLite.asInt(JsonLite.dig(body, "status")),
+    errorCode = JsonLite.asInt(JsonLite.dig(body, "error_code")),
+    errorMsg = (JsonLite.asString(JsonLite.dig(body, "error_msg"))
+        ?: JsonLite.asString(JsonLite.dig(body, "msg"))).orEmpty(),
+    ssaCode = JsonLite.asString(JsonLite.dig(body, "ssaCode")).orEmpty(),
+)
+
+/**
+ * 单步判定结果。
+ * @param ok 本步是否放行（「今日已领取」也是 ok=true：不阻断第二步）
+ * @param msg 展示文案
+ * @param ssaCode 20028 时 rust 注入的验证事件 id（NEED_VERIFY 分支才有）
+ */
+internal data class StepResult(val ok: Boolean, val msg: String, val ssaCode: String = "")
+
+/**
+ * 福利单步判定（对齐 MD3 `_signInOnce` / `parseAdClaimOutcome` 的分支口径）。
+ *
+ * claim 用：SUCCESS / ALREADY / NEED_VERIFY / FAILURE；
+ * upgrade 用：UPGRADE_OK / UPGRADE_ALREADY / NEED_VERIFY / FAILURE。
+ */
+internal enum class ClaimVerdict {
+    /** claim 成功：status==1 或 error_code==0（MD3 claimOk） */
+    SUCCESS,
+    /** 今日已领取（131001）——MD3 claimAlreadyDone，不阻断 upgrade */
+    ALREADY,
+    /** upgrade 成功：status==1 或 error_code==0（MD3 upgradeOk） */
+    UPGRADE_OK,
+    /** 已升级过概念版（20030/131001/上游中文提示）——MD3 upgradeAlreadyDone */
+    UPGRADE_ALREADY,
+    /** 20028 且响应带 ssaCode——需二次安全验证（腾讯滑块/短信） */
+    NEED_VERIFY,
+    /** 其余失败 */
+    FAILURE,
+}
+
+/**
+ * claim（领畅听 VIP）判定。
+ *
+ * ## 为什么 20033 不在「已领取」白名单里
+ *
+ * 与 MD3 逐分支对齐：`claimAlreadyDone` **只有 131001**；20033 走失败分支，
+ * 只是 `_mapYouthVipError` 给它的文案恰好也是「今日已签到，无需重复领取」。
+ * 旧实现把 20033 当成功继续升级，属于口径漂移（好在 [welfareMessage] 文案
+ * 一致，用户无感；此处修正为与上游完全一致）。
+ */
+internal fun classifyClaim(resp: YouthResp): ClaimVerdict = when {
+    resp.status == 1 || resp.errorCode == 0 -> ClaimVerdict.SUCCESS
+    resp.errorCode == 131001 -> ClaimVerdict.ALREADY
+    resp.errorCode == 20028 && resp.ssaCode.isNotEmpty() -> ClaimVerdict.NEED_VERIFY
+    else -> ClaimVerdict.FAILURE
+}
+
+/** upgrade（升级概念版）判定。msg 提示兜底是 MD3 `_containsUpgradeDoneHint` 的移植。 */
+internal fun classifyUpgrade(resp: YouthResp): ClaimVerdict = when {
+    resp.status == 1 || resp.errorCode == 0 -> ClaimVerdict.UPGRADE_OK
+    resp.errorCode == 20030 || resp.errorCode == 131001 || containsUpgradeDoneHint(resp.errorMsg) ->
+        ClaimVerdict.UPGRADE_ALREADY
+    resp.errorCode == 20028 && resp.ssaCode.isNotEmpty() -> ClaimVerdict.NEED_VERIFY
+    else -> ClaimVerdict.FAILURE
+}
+
+/** MD3 `_containsUpgradeDoneHint`：识别上游「已升级/已领取过」类中文/英文提示。 */
+internal fun containsUpgradeDoneHint(msg: String): Boolean =
+    msg.contains("已升级") || msg.contains("已领取") || msg.contains("已签到") ||
+        msg.contains("升级过") || msg.contains("已领取过") || msg.contains("已是") ||
+        msg.lowercase().contains("already")
+
+/**
+ * MD3 `_ensureChineseOrFallback`：上游给的中文 error_msg 优先展示（上游最懂
+ * 具体原因），空文案/英文文案视为不可友好展示，落回本地码表。
+ */
+internal fun friendlyWelfareMsg(resp: YouthResp): String =
+    resp.errorMsg.takeIf { it.isNotEmpty() && it.contains(Regex("[\\u4e00-\\u9fa5]")) }
+        ?: welfareMessage(resp.errorCode)
 
 /** 本地已签记录的键（按账号隔离，与 md3 的 `settings_signed_days_$userid` 同思路）。 */
 fun signedDaysKey(userId: String): String = "welfare_signed_$userId"

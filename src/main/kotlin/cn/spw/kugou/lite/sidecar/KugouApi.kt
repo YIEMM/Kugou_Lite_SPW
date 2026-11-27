@@ -1494,6 +1494,164 @@ object KugouApi {
     internal fun getRaw(path: String, params: Map<String, String> = emptyMap()): Any? =
         get(path, params)
 
+    /**
+     * 福利模块专用：**非 2xx 也保留解析后的 JSON body**。
+     *
+     * ## 为什么要有这个入口（签到「请求无响应」的根因）
+     *
+     * rust 边车复刻了参考实现（MD3Music 本地服务器 / KuGouMusicApi）的错误封装：
+     * 上游业务错误（`status=0` 或 `error_code!=0`，例如 131001 今日已领取、
+     * 30002 广告次数用光、130012 听歌已领、20028 需二次验证）会被包装成
+     * **HTTP 502 + 原始 JSON body** 返回（见 `request.rs::create_request` 的
+     * `body_is_error` → `answer.status = 502` 分支）。真机日志铁证：
+     * ```
+     * [api] /youth/day/vip 返回 502：{"status":0,"error_code":131001}
+     * [welfare] sign → ✗ 签到请求无响应，请稍后重试
+     * ```
+     * MD3 的 dio `_post` 在 DioException catch 里返回 `e.response.data`，
+     * 所以 MD3 仍能读到 error_code 判「今日已领取 → 继续 upgrade → 签到成功」；
+     * 而 [post]/[get] 对非 2xx 一律 return null，error_code 全部丢失。
+     * 本入口与 MD3 的 `_getAllowNonOk`/`_post` catch 语义对齐：
+     * 只要有可解析的 JSON 就返回，HTTP 状态码一并带上。
+     *
+     * 注意与 [get]/[post] 的两个刻意差异：
+     * 1. 不做 20017/20018「需要登录」拦截——福利模块要自己看到 20018
+     *    才能给用户「登录已过期」文案（与 MD3 一致）。
+     * 2. body 不可解析/无响应仍返回 null 并写 [lastError]，网络异常同样兜底。
+     */
+    internal class UpstreamBody(val httpStatus: Int, val body: Any?) {
+        /**
+         * 20028 二次验证事件 id：rust 边车在业务错误的 502 body 里注入
+         * `edt/sid/ssaCode`（等价参考实现 request.js 的行为），MD3 前端读的
+         * 就是这个 `ssaCode` 字段。
+         */
+        val ssaCode: String
+            get() = JsonLite.asString(JsonLite.dig(body, "ssaCode")).orEmpty()
+    }
+
+    /** POST 版 [UpstreamBody]（福利签到两步全走它）。参数拼 query，与 [post] 同构。 */
+    internal fun postJsonAllowBizError(
+        path: String,
+        params: Map<String, String> = emptyMap(),
+    ): UpstreamBody? {
+        val http = SidecarManager.baseUrl
+        if (http == null) {
+            lastError = "在线服务未启动"
+            Diag.warn(TAG, "边车未就绪，跳过 $path")
+            return null
+        }
+        val query = buildString {
+            append(params.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" })
+            AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
+            AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
+        }
+        val full = "$http$path" + if (query.isBlank()) "" else "?$query"
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("User-Agent", "KugouLite-SPW")
+                setRequestProperty("Content-Length", "0")
+                val cookie = buildString {
+                    AuthStore.token?.let { append("token=$it; ") }
+                    AuthStore.userId?.let { append("userid=$it; ") }
+                }
+                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+            }
+            conn.outputStream.use { }
+            parseUpstreamBody(conn, path)
+        } catch (e: IOException) {
+            lastError = "网络错误：${e.message}"
+            Diag.warn(TAG, "$path 网络错误：${e.message}")
+            null
+        } catch (e: RuntimeException) {
+            lastError = "请求处理失败：${e.javaClass.simpleName}"
+            Diag.warn(TAG, "$path 运行时异常：${e.javaClass.simpleName}: ${e.message}")
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /**
+     * GET 版 [UpstreamBody]。[noCache]=true 时带 `x-apicache-bypass` + `t=` 戳
+     * （对齐 MD3 `getVerifyInfo`/`verifyUserInfo` 的 noCache=true：验证码状态
+     * 决不能吃边车 120s apicache 的旧响应）。
+     */
+    internal fun getJsonAllowBizError(
+        path: String,
+        params: Map<String, String> = emptyMap(),
+        noCache: Boolean = false,
+    ): UpstreamBody? {
+        val http = SidecarManager.baseUrl
+        if (http == null) {
+            lastError = "在线服务未启动"
+            Diag.warn(TAG, "边车未就绪，跳过 $path")
+            return null
+        }
+        val query = buildString {
+            append(params.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" })
+            AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
+            AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
+            if (noCache) append("&t=${System.currentTimeMillis()}")
+        }
+        val full = "$http$path" + if (query.isBlank()) "" else "?$query"
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "KugouLite-SPW")
+                if (noCache) {
+                    setRequestProperty("x-apicache-bypass", "1")
+                    setRequestProperty("Cache-Control", "no-cache")
+                }
+                val cookie = buildString {
+                    AuthStore.token?.let { append("token=$it; ") }
+                    AuthStore.userId?.let { append("userid=$it; ") }
+                }
+                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+            }
+            parseUpstreamBody(conn, path)
+        } catch (e: IOException) {
+            lastError = "网络错误：${e.message}"
+            Diag.warn(TAG, "$path 网络错误：${e.message}")
+            null
+        } catch (e: RuntimeException) {
+            lastError = "请求处理失败：${e.javaClass.simpleName}"
+            Diag.warn(TAG, "$path 运行时异常：${e.javaClass.simpleName}: ${e.message}")
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /** 读取并解析响应体（2xx 用输入流，其余用错误流），非 2xx 不再丢弃。 */
+    private fun parseUpstreamBody(conn: HttpURLConnection, path: String): UpstreamBody? {
+        val code = conn.responseCode
+        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.use { it.readText() } ?: ""
+        if (text.isBlank()) {
+            lastError = "空响应"
+            Diag.warn(TAG, "$path 返回 $code（空响应体）")
+            return null
+        }
+        val json = try {
+            JsonLite.parse(text)
+        } catch (e: JsonLite.Malformed) {
+            lastError = "响应不是有效 JSON：${e.message}"
+            Diag.warn(TAG, "$path 响应解析失败：${e.message}")
+            return null
+        }
+        return UpstreamBody(code, json)
+    }
+
     private fun get(path: String, params: Map<String, String>): Any? {
         val http = SidecarManager.baseUrl
         if (http == null) {
