@@ -49,6 +49,8 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             // 音频下载缓存：宿主要用本地文件路径才能可靠播放（见 AudioCache 类文档）。
             // 缓存根目录可被设置覆盖（用户需求：存储位置灵活变更）；启动时按容量上限 LRU 淘汰。
             val cacheRoot = Settings.cacheDirOverride.takeIf { it.isNotBlank() }?.let(::File) ?: dir
+            // cacheRoot 必须落日志：override 失效/乱码时缓存会静默写到错误位置且无从发现（F36 审计 R9）
+            Diag.info("缓存根目录=${cacheRoot.absolutePath}${if (Settings.cacheDirOverride.isBlank()) "（默认）" else "（override）"}")
             AudioCache.configure(cacheRoot)
             CoverLoader.configure(cacheRoot)
             // 封面限流配额应用设置值（用户需求：限流参数可在设置中调整）

@@ -145,7 +145,10 @@ object Settings {
         }
         try {
             val props = Properties()
-            f.inputStream().use { props.load(it) }
+            // 必须显式 UTF-8 读：Properties.load(InputStream) 规范固定 ISO-8859-1，
+            // 用户手填的中文缓存路径会变 mojibake，缓存静默写到错误位置（F36 审计 R2）。
+            // 插件自写的 Properties.store Unicode 转义由 load(Reader) 原生解析，往返不受影响。
+            f.reader(Charsets.UTF_8).use { props.load(it) }
             quality = Quality.from(props.getProperty(KEY_QUALITY))
             cacheLimitGb = props.getProperty(KEY_CACHE_LIMIT_GB)?.toIntOrNull()?.coerceIn(1, 100) ?: 1
             cacheDirOverride = props.getProperty(KEY_CACHE_DIR_OVERRIDE).orEmpty()
