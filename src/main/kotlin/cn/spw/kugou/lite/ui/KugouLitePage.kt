@@ -28,6 +28,7 @@ import cn.spw.kugou.lite.sidecar.Async
 import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.Id3CoverWriter
 import cn.spw.kugou.lite.sidecar.KugouApi
+import cn.spw.kugou.lite.sidecar.Settings
 
 /**
  * 酷狗 Lite 页面 —— 渲染在**宿主导航内部**，不是浮层。
@@ -52,12 +53,57 @@ import cn.spw.kugou.lite.sidecar.KugouApi
  */
 @Composable
 fun KugouLitePage() {
+    // 启动页：页面（重新）组合时进入设置指定的子页（用户需求 startupTab）。
+    // remember 只在组合创建时执行一次 —— 页内返回 Home 不会再次跳转；
+    // 路由切走组合销毁，再进插件页面时重新应用。
+    remember { applyStartupTab() }
     // 主题：跟随宿主的深色设置（含「跟随系统」的情形），每秒刷新一次。
     // 所有子页面从 LocalKugouColors 取色，不再硬编码。
     val dark = rememberHostDark()
     KugouLiteTheme(dark) {
         KugouLiteBody()
     }
+}
+
+/**
+ * 设置存储的启动页字符串 → 导航枚举。
+ *
+ * 与 [Settings][cn.spw.kugou.lite.sidecar.Settings] 的合法集合是两处手写清单
+ * （sidecar 禁止反向 import ui，只能镜像枚举名），**新增/改名 KugouLiteTab
+ * 枚举值时两边必须同步**——StartupTabTest 的穷举守护测试会先红。
+ *
+ * `discover` 是历史别名：Home 渲染的就是发现页（DiscoverPage），等同处理；
+ * 未知值兜底回 Home（存储层已归一化，这里是第二道防线）。
+ */
+internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().lowercase()) {
+    "search" -> KugouLiteTab.Search
+    "playlists" -> KugouLiteTab.Playlists
+    "ranks" -> KugouLiteTab.Ranks
+    "daily" -> KugouLiteTab.Daily
+    "songlist" -> KugouLiteTab.SongList
+    "login" -> KugouLiteTab.Login
+    "artist" -> KugouLiteTab.Artist
+    "album" -> KugouLiteTab.Album
+    "settings" -> KugouLiteTab.Settings
+    "cachemanage" -> KugouLiteTab.CacheManage
+    "square" -> KugouLiteTab.Square
+    "history" -> KugouLiteTab.History
+    "welfare" -> KugouLiteTab.Welfare
+    "discoverdetail" -> KugouLiteTab.DiscoverDetail
+    "discovereditor" -> KugouLiteTab.DiscoverEditor
+    else -> KugouLiteTab.Home // home / discover 别名 / 未知值
+}
+
+/**
+ * 应用启动页：非 Home 时 [PageNav.go] 直达目标子页（清栈），返回是否跳转。
+ * 独立成非 composable 函数是为了可单测（StartupTabTest）。
+ */
+internal fun applyStartupTab(): Boolean {
+    val target = startupTabFromRaw(Settings.startupTab)
+    if (target == KugouLiteTab.Home) return false
+    Diag.info("启动页：进入 $target（设置 startupTab=${Settings.startupTab}）")
+    PageNav.go(target)
+    return true
 }
 
 /** 主题包装（供宿主注入点直接调用时保持一层）。 */

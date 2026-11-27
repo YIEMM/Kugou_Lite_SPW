@@ -35,6 +35,8 @@ object Settings {
     private const val KEY_CACHE_DIR_OVERRIDE = "cacheDirOverride"
     private const val KEY_COVER_RATE_VISIBLE = "coverRateVisible"
     private const val KEY_COVER_RATE_INVISIBLE = "coverRateInvisible"
+    private const val KEY_STARTUP_TAB = "startupTab"
+    private const val KEY_LOG_DEBUG = "logDebug"
 
     /**
      * 封面请求限流（次/秒，用户需求 2026-11-21：视图内 5~8、视图外 2）。
@@ -47,6 +49,51 @@ object Settings {
     @Volatile
     var coverRateInvisible: Int = 2
         private set
+
+    /**
+     * 合法启动页取值 = `cn.spw.kugou.lite.ui.KugouLiteTab` 枚举名的小写。
+     *
+     * 为什么存字符串集合而不是直接引用枚举：依赖方向是 ui → sidecar，
+     * 存储层（sidecar）禁止反向 import ui 包，所以只能在此镜像枚举名。
+     * 新增/改名 KugouLiteTab 枚举值时必须同步维护这个集合（UI 层的映射在
+     * KugouLitePage.kt 的启动页接入处）。
+     *
+     * 另接受 "discover" 别名：Home 页渲染的就是发现页（DiscoverPage），
+     * 配置里允许写 discover，由 ui 层把它等同 Home 处理。
+     */
+    private val LEGAL_STARTUP_TABS: Set<String> = setOf(
+        "home", "search", "playlists", "ranks", "daily", "songlist",
+        "login", "artist", "album", "settings", "cachemanage",
+        "square", "history", "welfare", "discoverdetail", "discovereditor",
+        "discover",
+    )
+
+    private const val DEFAULT_STARTUP_TAB = "home"
+
+    /** 启动页（打开插件页面时默认进入的子页），键 startupTab，默认 home，非法值回退 home。 */
+    @Volatile
+    var startupTab: String = DEFAULT_STARTUP_TAB
+        private set
+
+    /** 调试日志开关，键 logDebug，默认 false；非法值回退 false。 */
+    @Volatile
+    var logDebug: Boolean = false
+        private set
+
+    // ------------------------------------------------ 纯函数解析（供测试与 load 复用）
+
+    /**
+     * 解析启动页原始值：null / 空白 / 非法值一律回退 "home"。
+     * 大小写不敏感（容忍手改配置文件写成 "Home"）。
+     */
+    fun startupTabFrom(raw: String?): String =
+        raw?.trim()?.lowercase()?.takeIf { it in LEGAL_STARTUP_TABS } ?: DEFAULT_STARTUP_TAB
+
+    /**
+     * 解析调试日志开关：仅 "true"（忽略大小写）为 true，null / 其他一律 false。
+     */
+    fun logDebugFrom(raw: String?): Boolean =
+        raw?.trim()?.equals("true", ignoreCase = true) == true
 
     /**
      * 缓存容量上限（GB，用户需求：默认 1 GB）。
@@ -104,7 +151,11 @@ object Settings {
             cacheDirOverride = props.getProperty(KEY_CACHE_DIR_OVERRIDE).orEmpty()
             coverRateVisible = props.getProperty(KEY_COVER_RATE_VISIBLE)?.toIntOrNull()?.coerceIn(1, 20) ?: 6
             coverRateInvisible = props.getProperty(KEY_COVER_RATE_INVISIBLE)?.toIntOrNull()?.coerceIn(1, 20) ?: 2
-            Diag.info(TAG, "已载入设置：音质=${quality.label}")
+            startupTab = startupTabFrom(props.getProperty(KEY_STARTUP_TAB))
+            logDebug = logDebugFrom(props.getProperty(KEY_LOG_DEBUG))
+            // 推送调试日志开关（Diag 不反向读 Settings，依赖方向 sidecar → diag）
+            Diag.debugEnabled = logDebug
+            Diag.info(TAG, "已载入设置：音质=${quality.label} 启动页=$startupTab 调试日志=$logDebug")
         } catch (e: Exception) {
             Diag.warn(TAG, "读取设置失败：${e.message}")
         }
@@ -142,6 +193,25 @@ object Settings {
         Diag.info(TAG, "封面限流已设为 $coverRateVisible/$coverRateInvisible 每秒")
     }
 
+    /**
+     * 设置启动页；只接受合法值（KugouLiteTab 枚举名小写或 discover 别名），
+     * 非法值经 [startupTabFrom] 回退 home，不抛异常。
+     */
+    fun setStartupTab(tab: String) {
+        startupTab = startupTabFrom(tab)
+        save()
+        Diag.info(TAG, "启动页已设为 $startupTab")
+    }
+
+    /** 设置调试日志开关；立即生效并持久化。 */
+    fun setLogDebug(v: Boolean) {
+        logDebug = v
+        // 立即推送（同 load），保证开关切换即时生效
+        Diag.debugEnabled = v
+        save()
+        Diag.info(TAG, "调试日志已${if (v) "开启" else "关闭"}")
+    }
+
     private fun save() {
         val f = file ?: run {
             Diag.warn(TAG, "未配置数据目录，设置仅保存在内存")
@@ -155,6 +225,8 @@ object Settings {
                 setProperty(KEY_CACHE_DIR_OVERRIDE, cacheDirOverride)
                 setProperty(KEY_COVER_RATE_VISIBLE, coverRateVisible.toString())
                 setProperty(KEY_COVER_RATE_INVISIBLE, coverRateInvisible.toString())
+                setProperty(KEY_STARTUP_TAB, startupTab)
+                setProperty(KEY_LOG_DEBUG, logDebug.toString())
             }
             f.outputStream().use { props.store(it, "Kugou Lite settings") }
         } catch (e: Exception) {
