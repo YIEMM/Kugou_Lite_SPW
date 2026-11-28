@@ -125,7 +125,17 @@ fun DetailPage() {
             "daily" -> songs.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
             "discover" -> when (sectionId) {
                 "daily" -> songs.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
-                "discover" -> songs.load { runCatching { DiscoverApi.homeDiscover() }.getOrDefault(emptyList()) }
+                "discover" -> {
+                    // 复用区块当前批次：详情页重拉 homeDiscover()（默认游标 0）会拿到新一批，
+                    // 表现为「打开歌曲列表直接替代了原来的歌」（换一批修复引入的回归，2026-11-28）。
+                    // 批次为空（异常入口/无帧数据）才回退重拉（noCache，至少不吃 2 分钟缓存回放）。
+                    val batch = PageNav.discoverBatch
+                    if (batch.isNotEmpty()) {
+                        songs.value = Async.Success(batch)
+                    } else {
+                        songs.load { runCatching { DiscoverApi.homeDiscover() }.getOrDefault(emptyList()) }
+                    }
+                }
                 "newSongs" -> songs.load { runCatching { DiscoverApi.newSongs() }.getOrDefault(emptyList()) }
                 "newAlbums" -> albums.load { runCatching { DiscoverApi.newAlbums() }.getOrDefault(emptyList()) }
                 else -> songs.load { emptyList() }

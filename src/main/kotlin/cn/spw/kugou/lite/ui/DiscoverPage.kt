@@ -416,7 +416,8 @@ private fun SongSection(
                     // 「每日推荐」区块进每日推荐页（含风格/历史）；其余区块进统一详情页
                     onMore = {
                         if (id == "daily") PageNav.openDaily()
-                        else PageNav.openDiscoverDetail(id, title)
+                        // 刷歌推荐：批次随帧传给详情页复用（重拉会拿到新一批，见 PageNav.Frame.discoverBatch）
+                        else PageNav.openDiscoverDetail(id, title, all)
                     },
                     onPick = { list, index -> playSongsFromQueue(list, index) },
                     onRefresh = onRefresh,

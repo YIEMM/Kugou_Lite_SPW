@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import cn.spw.kugou.lite.sidecar.Song
 
 /**
  * 页面内部的子页导航 —— 栈式。
@@ -44,6 +45,12 @@ object PageNav {
         val declaredCount: Int = 0,
         /** 数字 listid：有它才能走 /playlist/track/all/new 拿到完整曲目（含版权屏蔽的） */
         val numericListId: String = "",
+        /**
+         * 刷歌推荐区块的当前批次（换一批游标下的列表）。详情页**复用**它而非
+         * 重新拉取——上游同游标才倾向同批，重拉 todayPlayNum=0 会拿到新一批，
+         * 表现为「打开歌曲列表直接刷新替代了原来的歌」（用户报告 2026-11-28）。
+         */
+        val discoverBatch: List<Song> = emptyList(),
     )
 
     /** 导航栈：`stack[0]` 是 Home 帧之下被压住的帧，最后一个元素是当前帧之下的一层。 */
@@ -107,6 +114,16 @@ object PageNav {
     var detailType: String
         get() = current.detailType
         internal set(value) { current = current.copy(detailType = value) }
+
+    /**
+     * 刷歌推荐区块的当前批次（只读栈顶投影）。
+     *
+     * **刻意没有 setter**：批次唯一写路径是 [openDiscoverDetail] 的帧构造。
+     * 若允许外部写当前帧（Home），push 时带批次的 Home 帧会被压栈，pop 恢复后
+     * 批次残留——下次两参 openDiscoverDetail 会错误复用旧批次（PageNavTest 抓到）。
+     */
+    val discoverBatch: List<Song>
+        get() = current.discoverBatch
 
     // ------------------------------------------------------------ 栈操作
 
@@ -195,9 +212,17 @@ object PageNav {
         pushDetail(Frame(KugouLiteTab.Album, title = title, albumId = albumId, detailType = "album"))
     }
 
-    /** 打开发现页某个区块的详情页（完整列表）。 */
-    fun openDiscoverDetail(sectionId: String, title: String) {
-        pushDetail(Frame(KugouLiteTab.DiscoverDetail, title = title, sectionId = sectionId, detailType = "discover"))
+    /** 打开发现页某个区块的详情页（完整列表）。[batch] 非空时详情页直接复用该批次。 */
+    fun openDiscoverDetail(sectionId: String, title: String, batch: List<Song> = emptyList()) {
+        pushDetail(
+            Frame(
+                KugouLiteTab.DiscoverDetail,
+                title = title,
+                sectionId = sectionId,
+                detailType = "discover",
+                discoverBatch = batch,
+            ),
+        )
     }
 
     /** 打开每日推荐（顶层页）。 */

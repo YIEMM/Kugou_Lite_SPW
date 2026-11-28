@@ -75,4 +75,24 @@ class PageNavTest {
         PageNav.pop()
         assertEquals(KugouLiteTab.Home, PageNav.tab) // go 后栈空，pop 停在 Home
     }
+
+    /**
+     * 刷歌推荐详情页复用区块当前批次（换一批修复 2026-11-28 的回归）：
+     * 详情页若重新拉 homeDiscover(0)，拿到的是新一批而非区块正在显示的批次
+     * （上游同游标才倾向同批）——批次随导航帧传递，pop 后随帧清空。
+     */
+    @Test
+    fun `openDiscoverDetail携带批次帧`() {
+        fun song(hash: String) = cn.spw.kugou.lite.sidecar.Song(
+            fileName = "x - $hash", title = hash, singer = "x", hash = hash,
+            durationSec = 200, imageUrl = null, fileSize = 0L, payType = 0, albumName = null,
+        )
+        PageNav.reset()
+        val batch = listOf(song("h1"), song("h2"))
+        // 批次经 openDiscoverDetail 参数随详情帧携带（无独立 setter，见 PageNav.discoverBatch 文档）
+        PageNav.openDiscoverDetail("discover", "刷歌推荐", batch)
+        assertEquals(batch, PageNav.discoverBatch, "详情帧携带区块当前批次")
+        PageNav.pop()
+        assertEquals(emptyList(), PageNav.discoverBatch, "弹栈随帧清空，不残留")
+    }
 }
