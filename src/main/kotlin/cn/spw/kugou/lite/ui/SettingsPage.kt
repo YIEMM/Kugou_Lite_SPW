@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import cn.spw.kugou.lite.BuildInfo
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.host.AmllExternalPlayback
+import cn.spw.kugou.lite.host.PreloadPolicy
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.AuthStore
@@ -75,6 +76,10 @@ fun SettingsPage() {
     var logDebug by remember { mutableStateOf(Settings.logDebug) }
     // 「AMLL适配」总开关：镜像 Settings.amllBridge（默认 false）
     var amllBridge by remember { mutableStateOf(Settings.amllBridge) }
+    // G10 预载：开关 + 向后预载数（即时生效，切歌时读 Settings）
+    var preloadAhead by remember { mutableStateOf(Settings.preloadAhead) }
+    var preloadCount by remember { mutableStateOf(Settings.preloadAheadCount) }
+    var preloadText by remember { mutableStateOf<String?>(null) }
     var autoSign by remember { mutableStateOf(WelfareApi.autoSignIn) }
     // 待二次确认的缓存目录变更（null = 无；存储层文档要求迁移/删除二选一后才落盘）
     var dirConfirm by remember { mutableStateOf<DirChange?>(null) }
@@ -172,6 +177,44 @@ fun SettingsPage() {
                     Diag.info("[settings] AMLL适配已${if (next) "开启" else "关闭"}")
                 },
             )
+
+            // G10 预载：开关 + 数量（0..20）。即时生效（切歌时读 Settings），无需重启。
+            // 数量行复用封面限流卡片的「选项 chips」交互（0/3/7/10/15/20）。0 = 关闭。
+            SaltSwitchRow(
+                title = "切歌自动预载",
+                subtitle = "播放时提前缓存队列中前 ${PreloadPolicy.FORWARD_FIXED} 首与后 $preloadCount 首，切歌零等待。弱网可调小或关闭",
+                checked = preloadAhead,
+                onCheckedChange = { next ->
+                    Settings.setPreload(next, preloadCount)
+                    preloadAhead = next
+                    preloadText = if (next) "已开启 · 向后 $preloadCount 首" else "已关闭"
+                    Diag.info("[settings] 切歌自动预载已${if (next) "开启" else "关闭"}（向后 $preloadCount 首）")
+                },
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(0, 3, 7, 10, 15, 20).forEach { v ->
+                    val selected = preloadCount == v
+                    Text3(
+                        if (v == 0) "关" else "$v 首",
+                        color = if (selected) c.accent else c.faint,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                Settings.setPreload(preloadAhead, v)
+                                preloadCount = v
+                                preloadText = "已设为向后 $v 首" + if (v == 0) "（等效关闭）" else ""
+                                Diag.info("[settings] 预载数量已设为 $v")
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            preloadText?.let {
+                Text3(it, color = c.faint, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
 
             // 发现页编辑入口：编辑面板是 push 进来的独立帧，返回时发现页自动刷新
             //（PageNav.pop 对 DiscoverEditor 递增 discoverRefresh）

@@ -38,6 +38,8 @@ object Settings {
     private const val KEY_STARTUP_TAB = "startupTab"
     private const val KEY_LOG_DEBUG = "logDebug"
     private const val KEY_AMLL_BRIDGE = "amllBridge"
+    private const val KEY_PRELOAD_AHEAD = "preloadAhead"
+    private const val KEY_PRELOAD_AHEAD_COUNT = "preloadAheadCount"
 
     /**
      * 封面请求限流（次/秒，用户需求 2026-11-21：视图内 5~8、视图外 2）。
@@ -110,6 +112,12 @@ object Settings {
     var amllBridge: Boolean = false
         private set
 
+    /** G10：切歌自动预载开关（默认开——用户主动要求的功能）。 */
+    var preloadAhead: Boolean = true
+
+    /** G10：向后预载数（0..20，默认 7；0 = 等效关闭）。变更走 [setPreload]。 */
+    var preloadAheadCount: Int = 7
+
     // ------------------------------------------------ 纯函数解析（供测试与 load 复用）
 
     /**
@@ -137,6 +145,12 @@ object Settings {
      */
     fun amllBridgeFrom(raw: String?): Boolean =
         raw?.trim()?.equals("true", ignoreCase = true) == true
+    /** G10：预载开关解析，缺省/非法回退开。 */
+    fun preloadAheadFrom(raw: String?): Boolean = raw?.toBooleanStrictOrNull() ?: true
+
+    /** G10：预载数解析，夹在 0..20，缺省/非法回退 7。 */
+    fun preloadAheadCountFrom(raw: String?): Int =
+        raw?.toIntOrNull()?.coerceIn(0, 20) ?: 7
 
     /**
      * 缓存容量上限（GB，用户需求：默认 1 GB）。
@@ -204,6 +218,8 @@ object Settings {
         startupTab = DEFAULT_STARTUP_TAB
         logDebug = false
         amllBridge = false
+        preloadAhead = true
+        preloadAheadCount = 7
         // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
         Diag.debugEnabled = false
     }
@@ -228,6 +244,8 @@ object Settings {
             startupTab = startupTabFrom(props.getProperty(KEY_STARTUP_TAB))
             logDebug = logDebugFrom(props.getProperty(KEY_LOG_DEBUG))
             amllBridge = amllBridgeFrom(props.getProperty(KEY_AMLL_BRIDGE))
+            preloadAhead = preloadAheadFrom(props.getProperty(KEY_PRELOAD_AHEAD))
+            preloadAheadCount = preloadAheadCountFrom(props.getProperty(KEY_PRELOAD_AHEAD_COUNT))
             // 推送调试日志开关（Diag 不反向读 Settings，依赖方向 sidecar → diag）
             Diag.debugEnabled = logDebug
             Diag.info(
@@ -314,6 +332,12 @@ object Settings {
         save()
         Diag.info(TAG, "AMLL适配已${if (v) "开启" else "关闭"}（歌词/底栏重启插件后生效，外部播放源即时生效）")
     }
+    /** G10：预载设置一并落盘（开关与数量同改一次 IO）。 */
+    fun setPreload(ahead: Boolean, count: Int) {
+        preloadAhead = ahead
+        preloadAheadCount = count.coerceIn(0, 20)
+        save()
+    }
 
     private fun save() {
         val f = file ?: run {
@@ -331,6 +355,8 @@ object Settings {
                 setProperty(KEY_STARTUP_TAB, startupTab)
                 setProperty(KEY_LOG_DEBUG, logDebug.toString())
                 setProperty(KEY_AMLL_BRIDGE, amllBridge.toString())
+            setProperty(KEY_PRELOAD_AHEAD, preloadAhead.toString())
+            setProperty(KEY_PRELOAD_AHEAD_COUNT, preloadAheadCount.toString())
             }
             f.outputStream().use { props.store(it, "Kugou Lite settings") }
         } catch (e: Exception) {

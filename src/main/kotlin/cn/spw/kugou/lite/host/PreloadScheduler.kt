@@ -1,0 +1,116 @@
+package cn.spw.kugou.lite.host
+
+import cn.spw.kugou.lite.diag.Diag
+import cn.spw.kugou.lite.sidecar.KugouApi
+import cn.spw.kugou.lite.sidecar.AudioCache
+import cn.spw.kugou.lite.sidecar.Settings
+import cn.spw.kugou.lite.sidecar.Song
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+// =====================================================================================
+// G10 预载调度器：切歌时按 [PreloadPolicy] 窗口串行预载队列曲目音频。
+//
+// 需求（用户原话）：「跟随当前正在播放的歌曲，获取播放列表中当前播放的前 7 首
+// + 后 7 首（如果前面的歌曲数量不足或已有缓存时，只获取后面的 15 首）」。
+// 窗口算法在纯函数 [PreloadPolicy]（独立可测），本对象只管：开关判定、
+// 代际（快速连切时旧任务整批丢弃）、single-flight（单线程执行器，
+// 同一时刻至多 1 首在载——预载绝不与用户点歌抢带宽）。
+// =====================================================================================
+object PreloadScheduler {
+
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kugou-preload").apply { isDaemon = true }
+    }
+
+    /** 代际号：每次 trigger 递增。执行中的任务发现自己代际过期就整批放弃。 */
+    private val generation = AtomicLong(0)
+
+    // ---- 测试缝（internal）：真实链路下面四个默认实现走 TrackWatcher/AudioCache/KugouApi ----
+    internal var queueForTest: (() -> List<Song>)? = null
+    internal var cachedProbeForTest: ((Song) -> Boolean)? = null
+    internal var downloadForTest: ((Song) -> Boolean)? = null
+    internal var workerForTest: ((Runnable) -> Unit)? = null
+
+    internal fun resetForTest() {
+        queueForTest = null
+        cachedProbeForTest = null
+        downloadForTest = null
+        workerForTest = null
+    }
+
+    /**
+     * 切歌触发。非阻塞：任务丢给单线程执行器，绝不拖慢 [TrackWatcher] 轮询。
+     *
+     * 开关关/数量 0/队列空/当前曲不在队列时零动作（零下载调用）。
+     */
+    fun trigger(currentTrackId: String) {
+        if (!Settings.preloadAhead) return
+        val count = Settings.preloadAheadCount
+        if (count <= 0) return
+
+        val list = queueForTest?.invoke() ?: TrackWatcher.snapshot()
+        val index = list.indexOfFirst { trackIdOf(it) == currentTrackId }
+        if (index < 0) return
+
+        val isCached: (Int) -> Boolean = { i ->
+            val song = list[i]
+            cachedProbeForTest?.invoke(song) ?: (AudioCache.localFileOrNull(song) != null)
+        }
+        val targets = PreloadPolicy.windowIndices(
+            current = index,
+            length = list.size,
+            backward = count,
+            forward = FORWARD_FIXED,
+            fallbackBackward = FALLBACK_FIXED,
+            isCached = isCached,
+        )
+        if (targets.isEmpty()) return
+
+        val gen = generation.incrementAndGet()
+        val songs = targets.map { list[it] }
+        val runnable = Runnable { preloadBatch(gen, songs) }
+        workerForTest?.invoke(runnable) ?: executor.execute(runnable)
+    }
+
+    /** 串行预载一批（执行器单线程天然 single-flight）；代际过期整批放弃。 */
+    private fun preloadBatch(gen: Long, songs: List<Song>) {
+        val downloaded = mutableListOf<String>()
+        for (song in songs) {
+            if (generation.get() != gen) {
+                Diag.info(TAG, "预载代际过期（已切歌），放弃剩余 ${songs.size - downloaded.size} 首")
+                return
+            }
+            // 执行到该首时再探一次缓存：前面几首的下载可能已让它「过期」
+            val probe = cachedProbeForTest
+            if (probe != null) {
+                if (probe(song)) continue
+            } else {
+                if (AudioCache.localFileOrNull(song) != null) continue
+            }
+            val ok = downloadForTest?.invoke(song) ?: run {
+                // 真实链路：取流 + 下载到缓存（复用 AudioCache.ensureLocal 的单飞/校验）。
+                // 取流失败不致命：预载是尽力而为，真到播放时 TrackWatcher 会正路重试。
+                runCatching {
+                    val stream = KugouApi.streamUrl(song) ?: return@run false
+                    val lrc = runCatching {
+                        KugouApi.lyricByHash(KugouApi.lyricKeyFor(song.hash, song.albumAudioId), song.title, song.singer)
+                    }.getOrNull()
+                    AudioCache.ensureLocal(song, stream, lrc) != null
+                }.getOrDefault(false)
+            }
+            if (ok) downloaded.add(song.title) else Diag.warn(TAG, "预载失败「${song.title}」（播放时会正路重试）")
+        }
+        if (downloaded.isNotEmpty()) {
+            Diag.info(TAG, "预载完成 $downloaded")
+        }
+    }
+
+    private const val FORWARD_FIXED = 7
+    private const val FALLBACK_FIXED = 15
+    private const val TAG = "PreloadScheduler"
+
+    /** 与 TrackWatcher 同款 id 规则（kugou-<hash|albumAudioId>）。 */
+    private fun trackIdOf(song: Song): String = song.hash.ifBlank { song.albumAudioId }.let { "kugou-$it" }
+}

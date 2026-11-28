@@ -14,6 +14,12 @@ import kotlin.math.max
 // =====================================================================================
 object PreloadPolicy {
 
+    /** 向前预载数（用户原话固定 7）；UI 副标题引用。 */
+    const val FORWARD_FIXED = 7
+
+    /** 前向不足回退时的向后扩展上限（用户原话固定 15）。 */
+    const val FALLBACK_FIXED = 15
+
     /**
      * 计算预载窗口。
      *

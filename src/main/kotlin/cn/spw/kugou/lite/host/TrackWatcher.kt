@@ -407,6 +407,12 @@ object TrackWatcher {
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")
 
+        // G10：切歌触发预载（非阻塞，单线程执行器串行；开关关时零动作）。
+        // 放在歌词抢跑之后：歌词是宿主必问的（优先），预载是尽力而为。
+        runCatching { PreloadScheduler.trigger(currentId) }.onFailure {
+            Diag.warn(TAG, "预载触发异常：${it.javaClass.simpleName}: ${it.message}")
+        }
+
         // 切歌瞬间就把歌词准备好：宿主随后来问 updateLyrics 时就能命中，
         // 不必等音频下载完（下载要几百毫秒到数秒，宿主早就问过了）。
         // 已经有就跳过，避免重复请求接口。
