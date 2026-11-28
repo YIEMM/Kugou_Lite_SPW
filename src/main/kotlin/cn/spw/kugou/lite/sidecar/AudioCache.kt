@@ -224,6 +224,9 @@ object AudioCache {
      *
      * 任一不满足即视为损坏，交给调用方重新下载。
      */
+    /** 测试可见别名：单飞测试直接校验文件完好性。 */
+    internal fun isPlausibleAudioForTest(f: File): Boolean = isPlausibleAudio(f)
+
     internal fun isPlausibleAudio(f: File): Boolean {
         if (!f.isFile || f.length() < MIN_AUDIO_BYTES) return false
         return runCatching {
@@ -312,34 +315,118 @@ object AudioCache {
             runCatching { target.delete() }
         }
 
-        // 下载
-        val part = File(cacheDir, "${target.name}.part")
+        // 下载（并发单飞，2026-11-28 真机缺陷）：
+        //
+        // 同一首歌被点两次（Compose 重复回调）会让两个线程并发走到这里，
+        // part/target 路径完全相同。旧收尾「rename 失败 → target.delete()」
+        // 会把先到者刚落盘的完好缓存删掉，双方全部失败 → 回退 HTTP 直链 →
+        // 宿主播放失败静默跳歌（用户看到「整首播不出来」）。
+        // 所以：后来者直接等先到者落盘复用；自己下载的收尾交给
+        // [finalizeDownload]，它绝不删除对端的完好文件。
+        val inFlight = acquireInFlightForTest(target.name)
+        if (!inFlight) {
+            awaitPeerDownload(target, timeoutMs = INFLIGHT_WAIT_MS)?.let { local ->
+                ensureMetadata(song, local, lyrics)
+                return local
+            }
+            // 等待超时说明对端死了（进程被杀/异常退出），接手自己下载。
+        }
+
+        // part 名带线程 id：并发双跑时各自的 part 互不覆盖（旧实现共用一个 part，
+        // 两线程交替写同一文件必然产物损坏）。
+        val part = File(cacheDir, "${target.name}." + Thread.currentThread().id + ".part")
         part.delete()
 
         for (url in stream.allUrls) {
             if (download(url, part)) {
-                return try {
-                    if (!part.renameTo(target)) {
-                        target.delete()
-                        part.renameTo(target)
-                    }
-                    if (isPlausibleAudio(target)) {
-                        Diag.info(TAG, "已缓存 ${target.name}（${target.length() / 1024} KB）")
-                        ensureMetadata(song, target, lyrics)
-                        target
-                    } else {
-                        null
-                    }
-                } catch (e: Exception) {
-                    Diag.warn(TAG, "改名失败：${e.message}")
-                    null
+                val result = finalizeDownload(part, target)
+                if (result != null) {
+                    Diag.info(TAG, "已缓存 ${target.name}（" + (result.length() / 1024) + " KB）")
+                    ensureMetadata(song, result, lyrics)
+                    releaseInFlightForTest(target.name)
+                    return result
                 }
+                // finalize 返回 null = 本线程的 part 也不可用（下载内容损坏等）
             }
         }
 
         part.delete()
+        releaseInFlightForTest(target.name)
         Diag.warn(TAG, "全部地址下载失败")
         return null
+    }
+
+    /**
+     * 并发下载等待上限（毫秒）。同一首歌的并发 ensureLocal 后来者最多等这么久：
+     * 先到者正常 24MB 下载在秒级完成；超时说明对端已死，接手自己下载。
+     */
+    private const val INFLIGHT_WAIT_MS = 60_000L
+
+    // ----------------------------------------------------------------
+    // 并发单飞（真机缺陷 2026-11-28：同一首歌并发下载互相删文件）
+    //
+    // inFlightKeys 记录「正在下载的目标文件名」。后来者 [awaitPeerDownload]
+    // 轮询等目标文件出现（文件系统即真相，避免监听器/回调的复杂度）；
+    // 主动权交给文件 + 超时，任何一端崩溃都不会把另一端挂死。
+    // ConcurrentHashMap.newKeySet：与 LyricsRegistry.noLyrics 同款并发集合
+    private val inFlightKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 登记单飞。返回 false = 已有人在下载同一目标，后来者应等待而非重复下载。
+     * internal + ForTest 后缀：测试需要直接驱动双端时序（AudioCacheSingleFlightTest）。
+     */
+    internal fun acquireInFlightForTest(key: String): Boolean = inFlightKeys.add(key)
+
+    /** 退出单飞（下载结束/失败都要调，否则后来者白等 [INFLIGHT_WAIT_MS]）。 */
+    internal fun releaseInFlightForTest(key: String) {
+        inFlightKeys.remove(key)
+    }
+
+    /**
+     * 等待对端把 [target] 落盘，最多 [timeoutMs]。
+     *
+     * 文件出现且完好即复用；超时返回 null（调用方接手自己下载）。
+     */
+    internal fun awaitPeerDownload(target: File, timeoutMs: Long): File? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isPlausibleAudio(target)) return target
+            Thread.sleep(50)
+        }
+        Diag.warn(TAG, "等待并发下载超时（" + timeoutMs + "ms），接手重新下载：" + target.name)
+        return null
+    }
+
+    /**
+     * 下载完成收尾：把 [part] 原子落到 [target]。
+     *
+     * ## 为什么不能走旧的「rename 失败就 target.delete()」
+     *
+     * rename 失败最常见的原因是**目标已存在**——即并发场景下对端刚落盘。
+     * 此时目标极可能是完好的（对端刚校验过），删它等于销毁别人的成果。
+     * 所以顺序必须是：目标完好 → 直接复用返回；目标坏/不存在 → 清掉后用
+     * 本线程的 part 覆盖；覆盖后再校验，坏则删掉返回 null。
+     */
+    internal fun finalizeDownload(part: File, target: File): File? {
+        // 目标已存在且完好：复用（并发场景对端刚落盘，或上一轮已缓存命中）
+        if (isPlausibleAudio(target)) {
+            runCatching { part.delete() }
+            return target
+        }
+        // 目标不存在或损坏：清掉后用本线程的 part 覆盖
+        runCatching { if (target.isFile) target.delete() }
+        if (!part.renameTo(target)) {
+            // part 也被并发方动过：再查一次目标，可能对端恰好落盘
+            if (isPlausibleAudio(target)) return target
+            Diag.warn(TAG, "改名失败：" + part.name + " → " + target.name)
+            return null
+        }
+        if (!isPlausibleAudio(target)) {
+            Diag.warn(TAG, "下载内容损坏，丢弃：" + target.name + "（" + target.length() + " 字节）")
+            runCatching { target.delete() }
+            return null
+        }
+        return target
     }
 
     /**
