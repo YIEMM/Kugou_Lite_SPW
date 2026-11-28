@@ -70,7 +70,11 @@ fun preferSameSinger(candidates: List<SearchHit>, singer: String, targetTitle: S
     // 这是比歌手匹配更强的相关性证据；多条等价取第一条（上游排序即相关性）；
     // 一个都没有才返回 null（保留 N22「不瞎猜」的底线）。
     if (singer.isBlank()) {
-        return pool.firstOrNull { it.title.trim() == targetTitle }
+        // R-3（审查）：多条标题全等时必须放弃——云歌单场景搜索词来自文件名，
+        // 多个翻唱同名意味着无法确认哪条对，串歌代价高于播不出。普通歌单
+        // （回退搜索词=歌名）通常只有一条标题全等的官方版本，singleOrNull
+        // 照常命中；多条等价 → null → 走确定性失败放弃，绝不瞎猜。
+        return pool.singleOrNull { it.title.trim() == targetTitle }
     }
 
     // 歌手已知但不匹配：仍接受**唯一**的精确歌名候选。

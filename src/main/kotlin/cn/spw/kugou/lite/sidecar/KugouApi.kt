@@ -200,6 +200,8 @@ object KugouApi {
             Diag.info(TAG, "回退放弃「${song.title}」：候选 hash 与原 hash 相同")
             return null
         }
+        // R-3（审查）：命中日志带所选歌手——串歌排查时「选了谁的版本」是第一线索。
+        Diag.info(TAG, "回退命中「${song.title}」→「${picked.title}」歌手=「${picked.singer}」")
         // 命中版本带封面，可用于补图
         return hits.firstOrNull { it.hash == picked.hash }
     }

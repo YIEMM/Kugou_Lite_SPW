@@ -38,15 +38,9 @@ class CloudAudioFallbackNoSingerTest {
         assertEquals("H2", preferSameSinger(candidates, "", targetTitle = "5:20AM")!!.hash)
     }
 
-    @Test
-    fun `无歌手信息时精确标题有多条取第一条`() {
-        val candidates = listOf(
-            hit("5:20AM", "歌手甲", "HA"),
-            hit("5:20AM", "歌手乙", "HB"),
-        )
-        // 上游搜索排序即相关性排序；等价时信任第一条（记日志由调用方负责）
-        assertEquals("HA", preferSameSinger(candidates, "", targetTitle = "5:20AM")!!.hash)
-    }
+    // R-3（审查）修订：原「多条取第一条」与 singleOrNull 语义冲突——
+    // 云歌单文件名搜索下多条标题全等意味着无法确认哪条对，串歌代价高于播不出。
+    // 见下方「多条标题全等候选拒绝挑选」用例。
 
     @Test
     fun `无歌手信息且无精确标题匹配时返回null`() {
@@ -66,5 +60,21 @@ class CloudAudioFallbackNoSingerTest {
         assertEquals("H1", preferSameSinger(candidates, "张三")!!.hash)
         // 歌手不一致 + 多个精确候选 → 仍拒绝（N22 防串歌）
         assertNull(preferSameSinger(candidates, "王五"))
+    }
+
+    // ---------------------------------------------------------------- R-3（审查）
+
+    /** 多条标题全等时拒绝挑选（singleOrNull 语义）：云歌单串歌风险高于播不出。 */
+    @Test
+    fun `多条标题全等候选拒绝挑选`() {
+        val picked = preferSameSinger(
+            listOf(
+                SearchHit("5:20AM", "翻唱甲", "HASH_A"),
+                SearchHit("5:20AM", "翻唱乙", "HASH_B"),
+            ),
+            singer = "",
+            targetTitle = "5:20AM",
+        )
+        assertEquals(null, picked, "多条等价候选时不可瞎猜，放弃比串歌安全")
     }
 }
