@@ -52,6 +52,35 @@ object LyricsRegistry {
      * 不能直接在宿主切歌回调里 sleep：那会拖住整个切歌流程（连点时尤其明显）。
      * 单线程也保证两次延迟投喂不会并发，顺序与触发顺序一致。
      */
+    /**
+     * R-4（审查）：轮询等待 AMLL「看见」[trackId]，抽成独立函数以便测试。
+     *
+     * 语义（真机缺陷 2026-11-28 22:21 快速连切案）：最多等 [timeoutMs]
+     * （默认 [AMLL_POLL_MS]，AMLL 1 秒轮询周期 + 余量）；期间每
+     * [pollIntervalMs] 复查一次 currentUri，已切歌（null 或非本曲）立即
+     * 返回 false 放弃本轮；等满后终态复核仍是本曲才返回 true。
+     *
+     * currentUriProvider / sleeper 可注入（internal 可见性）：单测用假时钟
+     * 验证「切歌立即退出」与「等满提交」两条路径；真实链路用默认实现，
+     * 行为零变化。
+     */
+    internal fun waitUntilVisible(
+        trackId: String,
+        pollIntervalMs: Long = 100L,
+        timeoutMs: Long = AMLL_POLL_MS,
+        currentUriProvider: () -> String? = { AmllExternalPlayback.currentUri() },
+        sleeper: (Long) -> Unit = { Thread.sleep(it) },
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val cur = runCatching { currentUriProvider() }.getOrNull()
+            if (cur == null || cur != trackId) return false  // 已切歌：放弃这一轮
+            sleeper(pollIntervalMs)
+        }
+        // 等满后终态复核：仍停在这首才算可见。
+        return runCatching { currentUriProvider() }.getOrNull() == trackId
+    }
+
     private val deferred: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { task ->
             Thread(task, "kugou-amll-defer").apply { isDaemon = true }
@@ -207,14 +236,8 @@ object LyricsRegistry {
                     // AMLL 要 ≥1s 才轮到我们刚推的 Snapshot；期间每 100ms 复查一次，
                     // 一旦发现已切歌立即放弃（积压待办被快速排空），仍在本曲则等满
                     // AMLL_POLL_MS 后提交（保留原防竞态语义）。
-                    val deadline = System.currentTimeMillis() + AMLL_POLL_MS
-                    while (System.currentTimeMillis() < deadline) {
-                        Thread.sleep(100)
-                        val cur = AmllExternalPlayback.currentUri()
-                        if (cur == null || cur != trackId) return@execute  // 已切歌：放弃这一轮
-                    }
-                    // 只有仍停在这首才提交，否则放弃这一轮。
-                    if (AmllExternalPlayback.currentUri() == trackId) AmllBridge.offer(trackId, raw)
+                    if (!waitUntilVisible(trackId)) return@execute
+                    AmllBridge.offer(trackId, raw)
                 }
             }
         }
