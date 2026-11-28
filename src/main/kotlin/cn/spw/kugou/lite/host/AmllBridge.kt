@@ -424,7 +424,9 @@ object AmllBridge : AutoCloseable {
             withdraw(server, Pushed(selected.trackId, identity.audioPath, selected.revision))
             return
         }
-        submitFooter(server, identity, selected.trackId)
+        // ⑤底栏：统一入口（external 活跃走 submitExternalFooter，否则 Host 形态）。
+        submitFooterForTrack(server, FOOTER_NAME, selected.trackId, identity.audioPath,
+            arrayOf("匹配来源", "歌曲 ID"), arrayOf("酷狗音乐", kugouHash(selected.trackId)))
     }
 
     // ------------------------------------------------------------ 可用性
@@ -504,8 +506,120 @@ object AmllBridge : AutoCloseable {
     private fun withdraw(server: MBeanServer, pushed: Pushed) {
         invoke(server, TTML_NAME, "clearTtml",
             arrayOf<Any>(pushed.trackId, pushed.audioPath), SIG_CLEAR)
-        clearFooter(server, pushed)
+        // ⑤：撤回与提交同形态——external 活跃时 Pushed 记录的 trackId 是 external
+        // 形态（computeTrackId 产物）、audioPath 为空串，此时必须走 clearExternalFooter
+        //（PlaybackIdentity.matches 对 External↔Host 恒 false，混形态撤不干净）。
+        if (pushed.trackId.startsWith("external:")) {
+            val target = FOOTER_NAME
+            if (target != null && usable(server, target)) {
+                val identity = AmllExternalPlayback.externalIdentitySnapshot()
+                if (identity != null) {
+                    invoke(
+                        server, target, "clearExternalFooter",
+                        arrayOf<Any>(
+                            FOOTER_PROVIDER_ID, identity.endpoint, identity.playbackProvider,
+                            identity.sessionId, identity.trackRevision, identity.uri,
+                        ),
+                        SIG_FOOTER_CLEAR_EXTERNAL,
+                    )
+                }
+            }
+        } else {
+            clearFooter(server, pushed)
+        }
         Diag.debug(TAG, "已撤回：${pushed.trackId}")
+    }
+
+    // ---------------------------------------------------------------- 底栏（⑤ external 形态）
+
+    /** submitExternalFooter 签名：6 String + 1 long + 2 String[]（FooterReceiverMBean 编译产物）。 */
+    private val SIG_FOOTER_EXTERNAL = arrayOf(
+        "java.lang.String", "java.lang.String", "java.lang.String", "java.lang.String",
+        "java.lang.String", "long", "java.lang.String",
+        "[Ljava.lang.String;", "[Ljava.lang.String;",
+    )
+
+    /** clearExternalFooter 签名：5 String + 1 long。 */
+    private val SIG_FOOTER_CLEAR_EXTERNAL = arrayOf(
+        "java.lang.String", "java.lang.String", "java.lang.String",
+        "java.lang.String", "long", "java.lang.String",
+    )
+
+    /**
+     * 底栏提交统一入口（⑤）：external 活跃时改投 external 形态身份。
+     *
+     * 根因（真机 19:45:25.749「底栏信息被拒」）：TTML 提交早已换 external 形态身份，
+     * 底栏仍以 Host 形态（kugou-id + 真实 path）提交，而 AMLL 端
+     * PlaybackIdentity.matches 对 External↔Host 恒 false（interop/PlaybackIdentity.kt
+     * :17-20 data class 全等语义）——形态不匹配永远拒收。endpoint 等五元组取自
+     * AmllExternalPlayback.externalIdentitySnapshot()，与 Snapshot 同源保证全等。
+     * 包级可见：供 FooterExternalSubmitTest 直接驱动（不经过 worker 线程）。
+     */
+    internal fun submitFooterForTrack(
+        server: MBeanServer,
+        receiver: ObjectName?,
+        trackId: String,
+        audioPath: String,
+        keys: Array<String>,
+        values: Array<String>,
+    ) {
+        val target = receiver ?: return
+        if (!usable(server, target)) return
+        val identity = AmllExternalPlayback.externalIdentitySnapshot()
+        if (identity != null) {
+            val accepted = invoke(
+                server, target, "submitExternalFooter",
+                arrayOf<Any>(
+                    FOOTER_PROVIDER_ID, FOOTER_PROVIDER_NAME,
+                    identity.endpoint, identity.playbackProvider,
+                    identity.sessionId, identity.trackRevision, identity.uri,
+                    keys, values,
+                ),
+                SIG_FOOTER_EXTERNAL,
+            )
+            if (accepted) Diag.debug(TAG, "已提交底栏（external 形态）：$trackId")
+            else Diag.debug(TAG, "底栏被拒（external 形态）：$trackId")
+        } else {
+            // Host 形态：对传入的 receiver 直接调 submitFooter（保持与 external 分支
+            // 同一 target，测试与生产语义一致；不能走 FOOTER_NAME 常量——那会把
+            // 提交发到真 AMLL 端点而不是调用方指定的接收器）。
+            val accepted = invoke(
+                server, target, "submitFooter",
+                arrayOf<Any>(FOOTER_PROVIDER_ID, FOOTER_PROVIDER_NAME, trackId, audioPath, keys, values),
+                SIG_FOOTER,
+            )
+            if (accepted) Diag.debug(TAG, "已提交底栏（Host 形态）：$trackId")
+            else Diag.debug(TAG, "底栏被拒（Host 形态）：$trackId")
+        }
+    }
+
+    /** 底栏撤回统一入口（⑤）：形态与提交保持一致，external 模式走 clearExternalFooter。 */
+    internal fun clearFooterForTrack(
+        server: MBeanServer,
+        receiver: ObjectName?,
+        trackId: String,
+        audioPath: String,
+        external: Boolean,
+    ) {
+        val target = receiver ?: return
+        if (!usable(server, target)) return
+        if (external) {
+            val identity = AmllExternalPlayback.externalIdentitySnapshot() ?: return
+            invoke(
+                server, target, "clearExternalFooter",
+                arrayOf<Any>(
+                    FOOTER_PROVIDER_ID, identity.endpoint, identity.playbackProvider,
+                    identity.sessionId, identity.trackRevision, identity.uri,
+                ),
+                SIG_FOOTER_CLEAR_EXTERNAL,
+            )
+        } else {
+            invoke(
+                server, target, "clearFooter",
+                arrayOf<Any>(FOOTER_PROVIDER_ID, trackId, audioPath),
+                SIG_FOOTER_CLEAR,
+            )
+        }
     }
 
     /**

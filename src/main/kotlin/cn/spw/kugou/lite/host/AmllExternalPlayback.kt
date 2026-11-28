@@ -397,6 +397,33 @@ internal object AmllExternalPlayback {
     /** 当前推送的原始 trackId（如 kugou-xxx）；未推送时为 null。 */
     fun currentUri(): String? = current?.uri
 
+    /** external 身份五元组（endpoint/playbackProvider/sessionId/trackRevision/uri）；未推送时 null。 */
+    data class ExternalIdentity(
+        val endpoint: String,
+        val playbackProvider: String,
+        val sessionId: String,
+        val trackRevision: Long,
+        val uri: String,
+    )
+
+    /**
+     * ⑤底栏：给 AmllBridge 用的只读身份快照。
+     *
+     * 底栏 submitExternalFooter 需要与 PlaybackIdentity.External 数据类全等的五元组，
+     * 必须与 computeTrackId 用的同源取值（同一 sessionId/trackRevision/uri），
+     * 否则 AMLL 端 matches 恒 false，底栏照样被拒。
+     */
+    fun externalIdentitySnapshot(): ExternalIdentity? {
+        val track = current ?: return null
+        return ExternalIdentity(
+            endpoint = name.canonicalName,
+            playbackProvider = PROVIDER,
+            sessionId = sessionId,
+            trackRevision = trackRevision.get(),
+            uri = track.uri,
+        )
+    }
+
     /** 当前该用的 external trackId；未推送曲目时为 null。 */
     fun currentExternalTrackId(): String? {
         val track = current ?: return null
