@@ -214,6 +214,7 @@ fn cscc_request(
     body: BodyData,
     kind: &str,
     ev: &EventCtx,
+    auth_cookie: &str,
 ) -> Result<Value, ModuleResponse> {
     let mut opts = RequestOptions::new(url)
         .base_url(CSCC_HOST)
@@ -235,6 +236,13 @@ fn cscc_request(
         opts.headers
             .entry("Content-Type".to_string())
             .or_insert_with(|| "application/octet-stream".to_string());
+    }
+    // G15 深度排查（2026-11-29）：上游 request 层把认证 cookie（token/userid 等）
+    // 序列化为 `Cookie` 头发给**每一个**请求（含 CSCC 三段）——CSCC 网关靠它
+    // 识别账号归属；匿名设备态的 POST 会被网关丢弃/挂起（真机 22 秒 30 发全拒）。
+    // 本模块此前从未设 Cookie 头，是 Content-Type 之上第二个、也是决定性的差异。
+    if !auth_cookie.is_empty() {
+        opts.headers.insert("Cookie".to_string(), auth_cookie.to_string());
     }
     if url != "/v3/qrydid" {
         opts.headers.insert("KG-Rec".to_string(), "1".to_string());
@@ -474,6 +482,8 @@ pub fn handle_listen_report(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Modu
             &device_model,
             screen_width,
             screen_height,
+            &userid,
+            &token,
         ) {
             Ok(s) => {
                 session_put(&cache_key, s.clone());
@@ -567,6 +577,13 @@ pub fn handle_listen_report(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Modu
         .timeout_secs(10);
     opts.headers.insert("Content-Type".to_string(), "application/octet-stream".to_string());
     opts.headers.insert("KG-Rec".to_string(), "1".to_string());
+    // G15 深度排查：/v2/post 同样必须带认证 Cookie（上游 request 层对每一段都发）。
+    if !token.is_empty() || !userid.is_empty() {
+        let mut parts = Vec::new();
+        if !token.is_empty() { parts.push(format!("token={}", token)); }
+        if !userid.is_empty() { parts.push(format!("userid={}", userid)); }
+        opts.headers.insert("Cookie".to_string(), parts.join("; "));
+    }
     opts.headers.insert(
         "User-Agent".to_string(),
         format!("Android{}-1070-{}-18-0-CsccPost-wifi", system_version, CSCC_VERSION),
@@ -665,7 +682,16 @@ fn build_session(
     device_model: &str,
     screen_width: i64,
     screen_height: i64,
+    userid: &str,
+    token: &str,
 ) -> Result<Session, ModuleResponse> {
+    // 认证 Cookie（上游 request 层行为）：CSCC 网关用它识别账号归属。
+    let auth_cookie = {
+        let mut parts = Vec::new();
+        if !token.is_empty() { parts.push(format!("token={}", token)); }
+        if !userid.is_empty() { parts.push(format!("userid={}", userid)); }
+        parts.join("; ")
+    };
     // ---- 第 1 段：/v3/qrydid ----
     let device_data = json_stringify(&json!({
         "machine": device_model,
@@ -688,6 +714,7 @@ fn build_session(
         BodyData::Bytes(device_data.clone().into_bytes()),
         "Gen",
         ev,
+        &auth_cookie,
     )?;
     let deviceid = device
         .get("data")
@@ -734,6 +761,7 @@ fn build_session(
         BodyData::None,
         "Gen",
         ev,
+        &auth_cookie,
     )?;
 
     // 解密：AES-256-CBC(key=utf8(field2), iv=utf8(uuid[0:16]))
