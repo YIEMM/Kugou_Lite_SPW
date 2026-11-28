@@ -118,6 +118,14 @@ object Settings {
     /** G10：向后预载数（0..20，默认 7；0 = 等效关闭）。变更走 [setPreload]。 */
     var preloadAheadCount: Int = 7
 
+    /** G15 播放历史上报开关。 */
+    var listenReportEnabled: Boolean = true
+        private set
+
+    /** G15 上报阈值（秒），0=禁用；合法域 10..300，默认 60。 */
+    var listenReportThresholdSec: Int = 60
+        private set
+
     // ------------------------------------------------ 纯函数解析（供测试与 load 复用）
 
     /**
@@ -333,6 +341,12 @@ object Settings {
         Diag.info(TAG, "AMLL适配已${if (v) "开启" else "关闭"}（歌词/底栏重启插件后生效，外部播放源即时生效）")
     }
     /** G10：预载设置一并落盘（开关与数量同改一次 IO）。 */
+    /** G15：开关与阈值（coerce 10..300；0 由调用方表达禁用）。 */
+    fun setListenReport(enabled: Boolean, thresholdSec: Int) {
+        listenReportEnabled = enabled
+        listenReportThresholdSec = if (thresholdSec == 0) 0 else thresholdSec.coerceIn(10, 300)
+    }
+
     fun setPreload(ahead: Boolean, count: Int) {
         preloadAhead = ahead
         preloadAheadCount = count.coerceIn(0, 20)

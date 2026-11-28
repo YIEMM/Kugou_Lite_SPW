@@ -408,6 +408,10 @@ object TrackWatcher {
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")
 
+        // G15：切歌重置位置基准——上一首的位置对新歌无意义，留着会把
+        // 「旧曲末尾→新曲开头」算成负增量（截 0，无害）或拖动跨曲灌时长。
+        lastSeenPositionMs = -1L
+
         // G10：切歌触发预载（非阻塞，单线程执行器串行；开关关时零动作）。
         // 放在歌词抢跑之后：歌词是宿主必问的（优先），预载是尽力而为。
         runCatching { PreloadScheduler.trigger(currentId) }.onFailure {
@@ -846,11 +850,68 @@ object TrackWatcher {
             // 会用它覆盖 LyricsRegistry metaById 的 durationMs → 下次 publishExternal
             // 推出正确时长（B-1：宿主真实时长优先于接口元数据）。
             if (pisces.durationMs > 0) engineDurationMs = pisces.durationMs
-            return
+            feedListenReporter(pisces.positionMs)
+        } else {
+            // 降级：歌词行时间轴（现状，S5 迟滞兜底）
+            val positionMs = readLyricsTime() ?: return
+            AmllExternalPlayback.reportProgress(positionMs, speed)
+            feedListenReporter(positionMs)
         }
-        // 降级：歌词行时间轴（现状，S5 迟滞兜底）
-        val positionMs = readLyricsTime() ?: return
-        AmllExternalPlayback.reportProgress(positionMs, speed)
+    }
+
+    /** 上次采样到的播放位置（毫秒），用于推导「本周期真实播放增量」。 */
+    @Volatile
+    private var lastSeenPositionMs: Long = -1L
+
+    /**
+     * G15 播放历史上报心跳：每个采样周期把「当前位置」交给 ListenReporter。
+     * 播放判定不依赖宿主 isPlaying（agent-23 确认 PiscesMediaMonitor 有
+     * StateFlow&lt;Boolean&gt;，但歌词轴降级路径没有等价物）——统一用位置推进：
+     * 暂停时位置不动 → 增量 0 → 不累计，天然满足「播放时长按采样、暂停不累计」；
+     * 拖动进度条向后跳为负增量截 0，向前跳按 2 个采样周期封顶（防拖动灌时长）。
+     * 阈值达标走 rust /user/listen/report end 事件（R17：网络与签名全在 sidecar，
+     * Kotlin 只拼 query 经边车 HTTP）。同步发在轮询线程可接受：默认 60s 才一次。
+     */
+    private fun feedListenReporter(positionMs: Long) {
+        val rep = listenReporter ?: return
+        val id = readCurrentTrackId() ?: return
+        val last = lastSeenPositionMs
+        lastSeenPositionMs = positionMs
+        // 首个采样没有基准，只记位置不计时长
+        if (last < 0) return
+        val delta = (positionMs - last).coerceIn(0L, POLL_MS * 2)
+        if (delta <= 0L) return // 暂停/原地，不喂（也省掉循环里的空转）
+        runCatching {
+            if (rep.onSample(id, playing = true, deltaMs = delta)) {
+                Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
+            }
+        }.onFailure {
+            Diag.warn(TAG, "播放历史上报失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    /** G15：上报判定器（进程级一次性；测试可整体替换或置 null 关闭）。 */
+    @Volatile
+    var listenReporterForTest: ListenReporter? =
+        ListenReporter(
+            thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
+            reportFn = { trackId, playedMs ->
+                cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(trackId, playedMs)
+            },
+        )
+
+    private val listenReporter: ListenReporter? get() = listenReporterForTest
+
+    /** G15 设置变更后重建判定器（读最新 Settings；开关关 → null = 完全不采样上报）。 */
+    fun resetListenReporterForTest() {
+        listenReporterForTest =
+            if (!cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled) null
+            else ListenReporter(
+                thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
+                reportFn = { trackId, playedMs ->
+                    cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(trackId, playedMs)
+                },
+            )
     }
 
     /** PiscesMediaMonitor 缓存（R21）；Progress 的 value 取法复用 stateFlowValueMethod。 */

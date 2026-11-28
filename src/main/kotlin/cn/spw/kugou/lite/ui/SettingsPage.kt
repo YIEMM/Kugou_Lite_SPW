@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import cn.spw.kugou.lite.BuildInfo
+import cn.spw.kugou.lite.host.TrackWatcher
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.host.AmllExternalPlayback
 import cn.spw.kugou.lite.host.PreloadPolicy
@@ -80,6 +81,9 @@ fun SettingsPage() {
     var preloadAhead by remember { mutableStateOf(Settings.preloadAhead) }
     var preloadCount by remember { mutableStateOf(Settings.preloadAheadCount) }
     var preloadText by remember { mutableStateOf<String?>(null) }
+    // G15 播放历史上报：开关 + 阈值（10~300s，0 关闭；即时生效）
+    var listenReportOn by remember { mutableStateOf(Settings.listenReportEnabled) }
+    var listenThreshold by remember { mutableStateOf(Settings.listenReportThresholdSec) }
     var autoSign by remember { mutableStateOf(WelfareApi.autoSignIn) }
     // 待二次确认的缓存目录变更（null = 无；存储层文档要求迁移/删除二选一后才落盘）
     var dirConfirm by remember { mutableStateOf<DirChange?>(null) }
@@ -214,6 +218,41 @@ fun SettingsPage() {
             }
             preloadText?.let {
                 Text3(it, color = c.faint, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
+
+            // G15 播放历史上报：开关 + 阈值。即时生效（ListenReporter 阈值判定在
+            // TrackWatcher 轮询线程，每轮读 Settings），改完不用重启。
+            SaltSwitchRow(
+                title = "播放历史上报",
+                subtitle = "真实播放满阈值后记入酷狗听歌历史（暂停不计时，同曲每次运行只记一次）",
+                checked = listenReportOn,
+                onCheckedChange = { next ->
+                    Settings.setListenReport(next, listenThreshold)
+                    listenReportOn = next
+                    TrackWatcher.resetListenReporterForTest()
+                    Diag.info("[settings] 播放历史上报已" + (if (next) "开启（阈值 " + listenThreshold + "s）" else "关闭"))
+                },
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(30, 60, 120, 180, 300).forEach { v ->
+                    val selected = listenThreshold == v
+                    Text3(
+                        "${v}s",
+                        color = if (selected) c.accent else c.faint,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                Settings.setListenReport(listenReportOn, v)
+                                listenThreshold = v
+                                TrackWatcher.resetListenReporterForTest()
+                                Diag.info("[settings] 上报阈值已设为 " + v + "s")
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
             }
 
             // 发现页编辑入口：编辑面板是 push 进来的独立帧，返回时发现页自动刷新

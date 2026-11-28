@@ -1878,4 +1878,35 @@ object KugouApi {
 
     private fun enc(value: String): String =
         URLEncoder.encode(value, "UTF-8")
-}
+
+    /**
+     * G15：上报一条「真实播放结束」事件到 /user/listen/report（CSCC）。
+     * trackId 形如 kugou-<mixsongid>；playedMs 为本会话累计真实播放毫秒。
+     * R17：网络与 CSCC 三段式签名全在 rust 侧，这里只拼 query 经边车 HTTP。
+     * 失败返回 false（ListenReporter 保留累计值下轮重试），不抛异常。
+     */
+    fun reportListenEnd(trackId: String, playedMs: Long): Boolean {
+        val mixsongid = trackId.removePrefix("kugou-")
+        if (mixsongid.isBlank() || !mixsongid.all { it.isDigit() }) {
+            lastError = "上报跳过：trackId 无 mixsongid（" + trackId + "）"
+            Diag.warn(TAG, lastError!!)
+            return false
+        }
+        val resp = get(
+            "/user/listen/report",
+            mapOf(
+                "mixsongid" to mixsongid,
+                "event" to "end",
+                "duration" to playedMs.toString(),
+                "state" to "完整播放",
+            ),
+            noCache = true,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val m = resp as? Map<String, Any?> ?: return false
+        val status = (m["status"] as? Number)?.toInt() ?: 0
+        if (status == 200 || status == 1) return true
+        lastError = "上报被拒：status=" + status + " msg=" + m["msg"]
+        Diag.warn(TAG, lastError!!)
+        return false
+    }}
