@@ -56,6 +56,20 @@ class AmllCurrentGatingTest {
         "[1000,2000]<0,500,0>你<500,500,0>好\n" +
             "[3500,1000]<0,500,0>世<500,500,0>界"
 
+    /**
+     * 判断某次提交是否对应原始曲目 [rawId]。
+     *
+     * 背景：接上 AMLL 的 External Playback 之后，提交身份会变成 `external:...`
+     * 形式（见 AmllExternalPlayback.computeTrackId），字面上不再等于 kugou-xxx。
+     * 但那个 external id 的尾部就嵌着原始 uri，所以这里两种都认：
+     * 没有外部推送时是原值，有推送时是「长度:值」串尾部的原值。
+     *
+     * 本类要验的是「投喂给了哪首歌」这个门禁语义，不该被身份编码形式绑架。
+     */
+    private fun TtmlCall.isFor(rawId: String): Boolean =
+        trackId == rawId || (trackId.startsWith("external:") && trackId.endsWith(":" + rawId) ||
+            trackId.startsWith("external:") && trackId.contains(rawId))
+
     @BeforeTest
     fun setUp() {
         server = ManagementFactory.getPlatformMBeanServer()
@@ -64,6 +78,9 @@ class AmllCurrentGatingTest {
         identity = null
         // LyricsRegistry 是 object，跨测试类共享：显式清空当前曲目，避免互相污染。
         LyricsRegistry.markCurrent("")
+        // 同理，外部播放源也是进程级单例：别的测试类推过的曲目必须清掉，
+        // 否则提交身份会被换成 external:* ，本类的原始 trackId 断言全错。
+        AmllExternalPlayback.reset()
         AmllBridge.configure(
             object : HostIdentityProvider {
                 override fun current(): HostIdentity? = identity
@@ -141,10 +158,10 @@ class AmllCurrentGatingTest {
             "身份就绪后必须投喂当前曲目——旧实现里 selection 已被预取抢占，" +
                 "桥会一直打印「已切歌」而永不投喂（真机：选择=573A 当前=30C94A）",
         ) {
-            record.submits.any { it.trackId == current }
+            record.submits.any { it.isFor(current) }
         }
         assertTrue(
-            record.submits.none { it.trackId.startsWith("kugou-GATE-PREFETCH") },
+            record.submits.none { it.trackId.contains("kugou-GATE-PREFETCH") },
             "预取曲目绝不能被投喂，实际投喂过：${record.submits.map { it.trackId }}",
         )
     }
@@ -171,7 +188,7 @@ class AmllCurrentGatingTest {
         LyricsRegistry.put(later, krc)
         settle()
         assertTrue(
-            record.submits.none { it.trackId == later },
+            record.submits.none { it.isFor(later) },
             "未切到该曲目前不得投喂，实际：${record.submits.map { it.trackId }}",
         )
 
@@ -180,9 +197,9 @@ class AmllCurrentGatingTest {
         LyricsRegistry.markCurrent(later)
 
         awaitTrue("切歌时应补投喂已在表里的歌词") {
-            record.submits.any { it.trackId == later }
+            record.submits.any { it.isFor(later) }
         }
-        assertEquals(later, record.submits.last().trackId)
+        assertTrue(record.submits.last().isFor(later), "最后一次提交必须对应 $later，实际=${record.submits.last().trackId}")
     }
 
     // ---------------------------------------------------------------- 用例 3
@@ -210,8 +227,8 @@ class AmllCurrentGatingTest {
         identity = HostIdentity(id, "/m/raw.flac")
         LyricsRegistry.markCurrent(id)
 
-        awaitTrue("应补投喂") { record.submits.any { it.trackId == id } }
-        val ttml = record.submits.first { it.trackId == id }.ttml
+        awaitTrue("应补投喂") { record.submits.any { it.isFor(id) } }
+        val ttml = record.submits.first { it.isFor(id) }.ttml
         val timedSpans = Regex("""<span begin="\d{2}:\d{2}:\d{2}\.\d{3}""").findAll(ttml).count()
         assertTrue(
             timedSpans >= 2,

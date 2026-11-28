@@ -130,6 +130,7 @@ class AmllEmptyPathFallbackTest {
         server = ManagementFactory.getPlatformMBeanServer()
         dropRegistered()
         AmllBridge.close()
+        AmllExternalPlayback.reset()
         calls.clear()
         identity = null
         AmllBridge.configure(

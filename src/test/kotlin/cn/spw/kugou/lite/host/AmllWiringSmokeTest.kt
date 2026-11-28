@@ -55,6 +55,9 @@ class AmllWiringSmokeTest {
         server = ManagementFactory.getPlatformMBeanServer()
         dropRegistered()
         AmllBridge.close()
+        // AmllExternalPlayback 是进程级单例：别的测试类若推送过曲目，
+        // 这里若不重置，提交身份会被换成 external:* 而断言全错。
+        AmllExternalPlayback.reset()
         identity = null
         // 显式 object 而非 lambda：configure 形参是可空类型（HostIdentityProvider?），
         // 可空期望类型上的 SAM 转换跨 Kotlin 版本规则不一致（同 AmllBridgeTest 备注）。
@@ -69,6 +72,7 @@ class AmllWiringSmokeTest {
     fun tearDown() {
         AmllBridge.close()
         dropRegistered()
+        AmllExternalPlayback.reset()
         identity = null
     }
 
@@ -127,11 +131,16 @@ class AmllWiringSmokeTest {
             record.submits.isNotEmpty()
         }
         val call = record.submits.first()
-        assertEquals("kugou-SMOKE1", call.trackId, "trackId 必须原样传递（R5：精确匹配，不兜底）")
+        // 本用例走到这里时，LyricsRegistry 已经把该曲目推成了 AMLL 外部播放源，
+        // 所以提交身份必须是 external 形态 + 空 path（见 TrackIdentity.matches 的首条规则）。
+        assertTrue(
+            call.trackId.startsWith("external:"),
+            "已有外部播放源时提交身份必须是 external: 前缀，实际=${call.trackId}",
+        )
         assertEquals(
-            "C:\\cache\\smoke.flac",
+            "",
             call.audioPath,
-            "audioPath 必须是身份来源给的宿主 MediaItem.path 原值，桥不做加工",
+            "external 模式下 path 必须为空：TrackIdentity.matches 要求两端 path 都空才比 id",
         )
         assertEquals(0L, call.offsetMs, "offsetMs 恒为 0（R6：不改写 TTML 时间戳）")
         assertTrue(call.ttml.trimStart().startsWith("<?xml"), "TTML 必须带 XML 声明")

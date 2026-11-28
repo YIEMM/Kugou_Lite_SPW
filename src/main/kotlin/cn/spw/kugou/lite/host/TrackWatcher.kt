@@ -370,6 +370,18 @@ object TrackWatcher {
         lastBoundAt[currentId] = nowMs
 
         // 记录当前曲目，供诊断与「正在下载的曲目」判定（不参与歌词匹配）。
+        //
+        // 顺带登记元信息：markCurrent 会把曲目推给 AMLL 的 External Playback 源，
+        // 那条通道要 title/artist/duration 用于显示。取不到就留空，AMLL 允许空。
+        runCatching {
+            LyricsRegistry.putMeta(
+                trackId = currentId,
+                title = song.title,
+                artist = song.singer,
+                album = "",
+                durationMs = song.durationSec.toLong() * 1000L,
+            )
+        }
         LyricsRegistry.markCurrent(currentId)
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")

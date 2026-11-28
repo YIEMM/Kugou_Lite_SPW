@@ -338,9 +338,22 @@ object AmllBridge : AutoCloseable {
 
         // AMLL 新版有 selectLyrics（跟随宿主选择语义），老版只有 submitTtml → 回退。
         val operation = if (supportsSelect(server, ttmlName)) "selectLyrics" else "submitTtml"
+
+        // 若已通过 External Playback 推送了当前曲目，提交身份必须换成 external 形态。
+        //
+        // 为什么：AMLL 的 TrackIdentity.matches 开头有一条硬规则 ——
+        //   if ((id.startsWith("external:") && path.isEmpty()) ||
+        //       (other.id.startsWith("external:") && other.path.isEmpty()))
+        //       return id == other.id && path.isEmpty() && other.path.isEmpty()
+        // 只要一侧是 external 且 path 空，就强制要求两边 id 相同**且两边 path 都为空**。
+        // 所以 external 模式下必须传 external trackId + 空 path，传真实 path 必失败。
+        val externalId = AmllExternalPlayback.currentExternalTrackId()
+        val submitId = externalId ?: selected.trackId
+        val submitPath = if (externalId != null) "" else identity.audioPath
+
         val accepted = invoke(
             server, ttmlName, operation,
-            arrayOf<Any>(selected.trackId, identity.audioPath, ttml, 0L),
+            arrayOf<Any>(submitId, submitPath, ttml, 0L),
             SIG_TTML,
         )
         if (!accepted) {
@@ -358,7 +371,8 @@ object AmllBridge : AutoCloseable {
             // 真机日志会同时出现两条不同的拒绝记录，据此区分是哪种情况：
             //   只拒绝真实 path、随后提交成功 → AMLL 侧 path 为空，本兜底生效；
             //   两条都拒绝                    → AMLL 侧 current 为 null，属上游缺陷。
-            val retriedEmpty = invoke(
+            // 兜底：external 模式下上面已是空 path，这里只在非 external 时补试空 path。
+            val retriedEmpty = if (submitPath.isEmpty()) false else invoke(
                 server, ttmlName, operation,
                 arrayOf<Any>(selected.trackId, "", ttml, 0L),
                 SIG_TTML,

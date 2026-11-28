@@ -1,6 +1,8 @@
 package cn.spw.kugou.lite.host
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 
 /**
  * 歌词文本的内存注册表 —— 宿主 [KugouLyricsExtension] 的数据源。
@@ -39,7 +41,38 @@ object LyricsRegistry {
      * 加投喂门禁后，投喂点分散到 [put] 与 [markCurrent] 两处，[markCurrent]
      * 手上只有 trackId，回头取 raw 时 [byId] 已被转成增强 LRC —— 因此必须留原件。
      */
+    /** AMLL 轮询 Snapshot 的周期（AmllRuntime 里是 1 秒 fixed delay）；略微留余量。 */
+    private const val AMLL_POLL_MS = 1_200L
+
     private val rawById = ConcurrentHashMap<String, String>()
+
+    /**
+     * 延迟投喂用的单线程。
+     *
+     * 不能直接在宿主切歌回调里 sleep：那会拖住整个切歌流程（连点时尤其明显）。
+     * 单线程也保证两次延迟投喂不会并发，顺序与触发顺序一致。
+     */
+    private val deferred: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "kugou-amll-defer").apply { isDaemon = true }
+        }
+
+    /** 曲目元信息（推给 AMLL 外部播放源用）；缺失时按空值处理。 */
+    private val metaById = ConcurrentHashMap<String, TrackMeta>()
+
+    /** 曲目显示信息。AMLL 允许 title/artist 为空，但 uri 必须非空。 */
+    data class TrackMeta(
+        val title: String,
+        val artist: String,
+        val album: String,
+        val durationMs: Long,
+    )
+
+    /** 登记曲目元信息（切歌时调用，供外部播放源推送）。 */
+    fun putMeta(trackId: String, title: String, artist: String, album: String, durationMs: Long) {
+        if (trackId.isBlank()) return
+        metaById[trackId] = TrackMeta(title, artist, album, durationMs)
+    }
 
     /** 已确认「这首没有歌词」的 id，避免等待者空等到超时。 */
     private val noLyrics = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -122,7 +155,39 @@ object LyricsRegistry {
      */
     private fun feedBridge(trackId: String) {
         val raw = rawById[trackId] ?: return
-        runCatching { AmllBridge.offer(trackId, raw) }
+        // 顺序很重要：AMLL 必须**先**知道当前是哪首歌，才会接受我们的 TTML。
+        //
+        // 真机证据：它自己调 WorkshopApi.playback.getCurrentMediaItem() 在 PF4J
+        // 插件环境里恒返回 null，于是 TtmlInbox 的 current()?.matches(track) 恒假，
+        // 每一次 selectLyrics 都被拒（5 次点歌、真实 path 与空 path 两条变体全拒）。
+        // 推 Snapshot 是唯一能绕开那条 null 路径的官方通道。
+        //
+        // 只在这里推（而不是在 markCurrent 无条件推）：没有歌词的曲目不该占据
+        // AMLL 的「当前曲目」，否则它会把空白曲目当成正在播放的歌去重载歌词。
+        val fresh = publishExternal(trackId)
+        // 换到新曲目后必须让 AMLL 先「看见」它，再提交 TTML。
+        //
+        // 真机证据（19:18:28.933 切歌 → 29.227 提交被拒 → 下一轮才接受）：
+        // AMLL 的 AmllRuntime 用 1 秒 fixed delay 轮询 Snapshot，我们推送后它
+        // 最多还要 1 秒才更新 externalTrack；这期间提交的 trackId 对不上它眼里的
+        // 「当前曲目」，必然被 TtmlInbox 那条 current()?.matches 拒掉。
+        // 同一首歌只要下一轮就正常，说明不是契约问题而是这个竞态。
+        //
+        // 等待放在独立线程：本方法跑在宿主切歌回调上，阻塞它 1 秒会拖住整个切歌
+        // 流程（尤其连点时）。只有换曲才等；同一首歌重复投喂立即提交。
+        if (!fresh) {
+            runCatching { AmllBridge.offer(trackId, raw) }
+            return
+        }
+        runCatching {
+            deferred.execute {
+                runCatching {
+                    Thread.sleep(AMLL_POLL_MS)
+                    // 等待期间可能又切歌了：只有仍停在这首才提交，否则放弃这一轮。
+                    if (AmllExternalPlayback.currentUri() == trackId) AmllBridge.offer(trackId, raw)
+                }
+            }
+        }
     }
 
     /**
@@ -210,4 +275,26 @@ object LyricsRegistry {
         currentTrackId = trackId
         if (trackId.isNotBlank()) feedBridge(trackId)
     }
+
+    /**
+     * 把曲目作为 AMLL 外部播放源推送（fail-safe，异常绝不影响宿主切歌）。
+     *
+     * 元信息尽量取，取不到就给空串 —— AMLL 只强制要求 provider / sessionId / uri 非空，
+     * title 与 artist 允许为空（会显示为未知曲目，但歌词照常生效）。
+     */
+    /** @return true = 这次推送换了曲目（AMLL 需要一轮轮询才能看见新身份） */
+    private fun publishExternal(trackId: String): Boolean = runCatching {
+        val isNew = AmllExternalPlayback.currentUri() != trackId
+        val meta = metaById[trackId]
+        AmllExternalPlayback.publish(
+            trackId = trackId,
+            title = meta?.title.orEmpty(),
+            artist = meta?.artist.orEmpty(),
+            album = meta?.album.orEmpty(),
+            durationMs = meta?.durationMs ?: 0L,
+            positionMs = 0L,
+            playing = true,
+        )
+        isNew
+    }.getOrDefault(false)
 }
