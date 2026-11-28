@@ -901,8 +901,14 @@ object TrackWatcher {
                 }
                 return
             }
+            // 二轮真机排查：旧包（9a88ba2 时代）把 HTTP 失败也当 onSample=true →
+            // 日志「完成」跟在 timeout/502 后面误导排查。当前语义：reportListenEnd
+            // 只有 rust 归一化的成功才返回 true；onSample 返回 false（含网络失败
+            // 保留累计值重试）时打一条 INFO 说明「未确认成功，将在下轮凑够后重试」。
             if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
                 Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
+            } else if (!rep.reportedOnce(id)) {
+                Diag.info(TAG, "播放历史上报未确认成功（网络/网关失败将保留累计值重试）：$id")
             }
         }.onFailure {
             Diag.warn(TAG, "播放历史上报失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")

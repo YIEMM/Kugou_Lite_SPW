@@ -227,6 +227,15 @@ fn cscc_request(
     };
     opts.data = body;
     // `/v3/qrydid` 不发 KG-Rec / User-Agent（对照 JS 的 url !== '/v3/qrydid' 判断）
+    // 真机排查（2026-11-29）：CSCC 网关按 `Content-Type: application/octet-stream`
+    // 读原始 body；上游 JS 对**所有 POST**（含 /v3/qrydid）都带此头，而本函数
+    // 之前只补 KG-Rec/User-Agent —— qrydid 裸 POST 让网关等待不回包，表现为
+    // 每次上报都 Read timed out / 502，整条三段式在第一段就断掉。
+    if method.eq_ignore_ascii_case("POST") {
+        opts.headers
+            .entry("Content-Type".to_string())
+            .or_insert_with(|| "application/octet-stream".to_string());
+    }
     if url != "/v3/qrydid" {
         opts.headers.insert("KG-Rec".to_string(), "1".to_string());
         opts.headers.insert(
