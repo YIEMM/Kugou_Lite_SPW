@@ -74,8 +74,14 @@ if (-not $SkipRust) {
 
     Push-Location $RustDir
     try {
+        # PS5.1 坑：$ErrorActionPreference=Stop 时 cargo 的 stderr 警告（如 unused import）经 2>&1
+        # 进入管道会立刻 throw，把整个构建炸掉——临时切回 Continue，用退出码判成败
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         & $CargoExe build --release 2>&1 | ForEach-Object { Write-Host "  $_" }
-        if ($LASTEXITCODE -ne 0) { throw "cargo build 失败，退出码 $LASTEXITCODE" }
+        $cargoExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($cargoExit -ne 0) { throw "cargo build 失败，退出码 $cargoExit" }
     } finally {
         Pop-Location
     }
@@ -96,7 +102,13 @@ if (-not $SkipBridge) {
 
     $BridgeScript = Join-Path $BridgeDir 'build_bridge.ps1'
     $BridgeOut = Join-Path $BridgeDir 'build'
+    # 同 cargo：PS5.1 下 stderr 经 2>&1 会撞 Stop，临时切回 Continue
+    $prevEapB = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     & $BridgeScript -OutDir $BridgeOut 2>&1 | ForEach-Object { Write-Host "  $_" }
+    $bridgeExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEapB
+    if ($bridgeExit -ne 0) { throw "桥接层构建失败，退出码 $bridgeExit" }
     if ($LASTEXITCODE -ne 0) { throw "桥接层构建失败" }
 
     $BridgeDll = Join-Path $BridgeOut 'kugou_bridge.dll'
