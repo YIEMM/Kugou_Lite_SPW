@@ -549,8 +549,31 @@ object AudioCache {
      * MP3（ID3 APIC）与 FLAC（PICTURE 块）共用同一份字节，避免各自实现
      * 一遍「先查缓存再下载」的逻辑。
      */
+    /**
+     * 解析歌曲封面 URL（含缺图 hash 补搜）。
+     *
+     * G12（真机缺陷 2026-11-28「拜托丘比特」案）：收藏页 /new 接口对部分歌
+     * 返回空 cover，批量补封面 backfillCovers 有 maxLookups=12 上限，超出上限
+     * 的歌 imageUrl 恒空串。旧实现 coverBytesOf 直接 coverUrl(500) ?: return
+     * null → 无封面帧 → AMLL Snapshot 封面空。现在单首场景走 hash 搜索补图
+     * （searchCoverByHash 只接受 FileHash 完全匹配，防串图），搜到即回填
+     * song.imageUrl 本体（同一首歌后续 putMeta/封面缓存直接复用，不再重复搜）。
+     * 测试可见（internal）：CoverBackfillTest 锁定分支行为。
+     */
+    internal fun coverUrlOf(song: Song): String? {
+        song.coverUrl(500)?.let { return it }
+        if (song.hash.isBlank()) return null
+        val url = runCatching { KugouApi.searchCoverByHash(song.hash, song.singer, song.title) }.getOrNull()
+        if (url.isNullOrBlank()) {
+            Diag.debug(TAG, "封面缺失且 hash 补搜无果：「${song.title}」hash=${song.hash.take(8)}")
+            return null
+        }
+        Diag.info(TAG, "封面 hash 补搜命中：「${song.title}」")
+        return url.replace("{size}", "500").takeIf { it.startsWith("http") }
+    }
+
     private fun coverBytesOf(song: Song): ByteArray? {
-        val coverUrl = song.coverUrl(500) ?: return null
+        val coverUrl = coverUrlOf(song) ?: return null
         val cacheDir = dir ?: return null
         val coverFile = File(cacheDir, "cover-${song.hash.ifBlank { song.albumAudioId }}.img")
         return if (coverFile.isFile && coverFile.length() > 0) {
