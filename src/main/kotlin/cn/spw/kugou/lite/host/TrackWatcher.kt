@@ -800,7 +800,19 @@ object TrackWatcher {
 
     /** 采一次进度喂给 AMLL 外部源；任何失败静默降级（不采样=快照保持旧值）。 */
     private fun sampleProgress() {
-        if (progressLookupFailed) return
+        if (progressLookupFailed) {
+            // S4（审查）：反射彻底失败后不再采样，lastProgressAtNanos 恒 0 →
+            // updatedAtNanos 回落「读取现取」→ AMLL 15s 过期判定失效 → 外部模式
+            // 永久挂着一条无进度的曲目。此时主动清外部源（与⑥本地残留同一兜底），
+            // 让 AMLL 退回原生界面，而不是展示一条永远不动的假进度。
+            runCatching {
+                if (AmllExternalPlayback.currentUri() != null) {
+                    AmllExternalPlayback.clear()
+                    Diag.info(TAG, "进度采样不可用，已清外部播放源（AMLL 退回原生）")
+                }
+            }
+            return
+        }
         val positionMs = readLyricsTime() ?: return
         val speed = readPlaybackSpeed() ?: 1f
         AmllExternalPlayback.reportProgress(positionMs, speed)
