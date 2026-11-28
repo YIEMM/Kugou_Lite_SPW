@@ -436,23 +436,90 @@ object TrackWatcher {
         return readFromWorkshopApi()
     }
 
+    // ------------------------------------------------- R21：轮询热路径反射缓存
+    //
+    // readFromQueueState 每 700ms 轮询一次，原来每轮都全量重跑
+    // Class.forName + getDeclaredField("INSTANCE") + getMethod +
+    // declaredFields 遍历。下面参照 PlaybackBridge.ensureController 的
+    // @Volatile 字段模式缓存解析结果：
+    // 只缓存「怎么拿」（类 / 字段 / 方法句柄），**不缓存拿到的值** ——
+    // StateFlow 当前值与队列状态每轮仍然真实读取。
+
+    /** PlaybackController 单例与 `getPlaybackQueueState` 的解析缓存（R21），实例判等失效。 */
+    private val queueControllerCache = SingletonMethodCache(
+        className = "com.xuncorp.voxzen.service.PlaybackController",
+        instanceFieldName = "INSTANCE",
+        methodName = "getPlaybackQueueState",
+        loader = javaClass.classLoader,
+    )
+
+    /** StateFlow.getValue 句柄，按 StateFlow 实现类缓存（实例每轮都是新对象，类不变）。 */
+    @Volatile
+    private var flowValueClass: Class<*>? = null
+
+    @Volatile
+    private var flowValueMethod: java.lang.reflect.Method? = null
+
+    /** 队列状态实例的非静态字段表，按状态类缓存（PlaybackQueueState 类进程内稳定）。 */
+    @Volatile
+    private var stateFieldsClass: Class<*>? = null
+
+    @Volatile
+    private var stateFields: List<java.lang.reflect.Field>? = null
+
+    /**
+     * StateFlow 的 `getValue()` 句柄（R21）：按 StateFlow 实现类缓存。
+     *
+     * 未命中（首次或实现类更换）才 getMethod；失败直接抛给调用方的
+     * try-catch 降级，**不缓存失败**（R22）。句柄只是「怎么读」，
+     * 当前值每轮实时 invoke。
+     */
+    internal fun stateFlowValueMethod(flow: Any): java.lang.reflect.Method {
+        val cls = flow.javaClass
+        val cached = flowValueMethod
+        if (cached != null && flowValueClass === cls) return cached
+        val found = cls.getMethod("getValue")
+        found.isAccessible = true
+        flowValueClass = cls
+        flowValueMethod = found
+        return found
+    }
+
+    /**
+     * 队列状态实例的非静态字段表（R21）：按状态类缓存。
+     *
+     * 原来每轮轮询都 `declaredFields` 全量遍历；字段表挂在类上，实例换了
+     * 也不变（字段值每轮实时读，见单测）。未命中才解析；失败抛给外层
+     * try-catch 降级（R22，不缓存失败）。
+     */
+    internal fun queueStateFields(state: Any): List<java.lang.reflect.Field> {
+        val cls = state.javaClass
+        val cached = stateFields
+        if (cached != null && stateFieldsClass === cls) return cached
+        val found = cls.declaredFields.filter { !java.lang.reflect.Modifier.isStatic(it.modifiers) }
+        stateFieldsClass = cls
+        stateFields = found
+        return found
+    }
+
     /** 路径 1：从 PlaybackController 的队列状态里取当前曲目。 */
     private fun readFromQueueState(): String? = try {
-        val ctrlClass = Class.forName(
-            "com.xuncorp.voxzen.service.PlaybackController", true, javaClass.classLoader,
-        )
-        val ctrl = ctrlClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-        val stateFlow = ctrlClass.getMethod("getPlaybackQueueState").apply { isAccessible = true }.invoke(ctrl)
+        // R21：控制器实例与 getter 走缓存（实例判等失效），不再每轮全量重跑反射。
+        val (ctrl, stateFlowMethod) = queueControllerCache.resolve()
+        // 与原实现一致：getPlaybackQueueState 返回 null 时在解引用处 NPE，
+        // 由外层 catch 降级（R22，不静默吞掉）。
+        val stateFlow = stateFlowMethod.invoke(ctrl)!!
 
         // StateFlow.getValue() —— 反射读当前值，无需 collect。
         // 注意：实现类是 kotlinx.coroutines.flow.ReadonlyStateFlow（包内可见），
         // 直接 invoke 会抛 IllegalAccessException，必须 setAccessible(true)。
-        val valueMethod = stateFlow.javaClass.getMethod("getValue").apply { isAccessible = true }
+        val valueMethod = stateFlowValueMethod(stateFlow)
         val state = valueMethod.invoke(stateFlow) ?: return null
 
         // PlaybackQueueState 有 6 个字段（两个 List、两个 int、一个 Mode、一个 boolean）。
         // 逐个试：找到「List 且元素数量与队列长度一致」的那个，再配对 int 索引。
-        val fields = state.javaClass.declaredFields.filter { !java.lang.reflect.Modifier.isStatic(it.modifiers) }
+        // 字段表按状态类缓存（R21）；字段值每轮实时读取。
+        val fields = queueStateFields(state)
         var currentList: List<*>? = null
         var currentIndex = -1
 
@@ -577,3 +644,75 @@ object TrackWatcher {
  */
 internal fun dropRemovedMessage(before: Int, after: Int): String =
     "队列登记剔除 ${before - after} 首（$before → $after）"
+
+/**
+ * 「宿主单例实例 + 方法句柄」的反射缓存（R21 审计三处之三：TrackWatcher 轮询热路径）。
+ *
+ * ## 解决什么问题
+ *
+ * [TrackWatcher] 每 700ms 轮询一次队列状态，原来每轮都重跑
+ * `Class.forName` + `getDeclaredField("INSTANCE")` + `getMethod`。
+ * 这三个解析结果都挂在类上、进程内稳定，可以缓存 —— 参照
+ * `PlaybackBridge.ensureController` 的模式（@Volatile 字段 + 判等失效）。
+ *
+ * ## 失效规则
+ *
+ * - **实例判等失效**：每次 [resolve] 都用缓存好的字段句柄读一次最新实例，
+ *   与上次解析到的实例判 `===`；实例换新（宿主重建单例，理论上极少发生）
+ *   就全量重解析。快路径也读实例字段 —— 缓存的是「怎么拿」，不是「拿到什么」。
+ * - **失败不缓存**（R22）：解析失败直接把异常抛给调用方的 try-catch，
+ *   与原实现完全相同的降级语义（调用方只报一次日志），下次轮询仍会重试。
+ *
+ * 抽成独立类是为了单测「解析结果缓存后实例变更仍正确」：宿主类不在单测
+ * classpath 上，只能用测试桩模拟一个可变单例（见 TrackWatcherReflectCacheTest）。
+ */
+internal class SingletonMethodCache(
+    private val className: String,
+    private val instanceFieldName: String,
+    private val methodName: String,
+    private val loader: ClassLoader,
+) {
+
+    @Volatile
+    private var cachedType: Class<*>? = null
+
+    /** 读单例实例用的字段句柄（快路径判等与慢路径解析共用）。 */
+    @Volatile
+    private var instanceField: java.lang.reflect.Field? = null
+
+    /** 上次解析到的单例实例（实例判等失效的基准）。 */
+    @Volatile
+    private var cachedInstance: Any? = null
+
+    @Volatile
+    private var cachedMethod: java.lang.reflect.Method? = null
+
+    /**
+     * 返回「当前单例实例 + 方法句柄」。
+     *
+     * 快路径：缓存齐全且单例字段仍指向同一实例；否则全量重解析。
+     * 解析失败按原语义抛出，由调用方的 try-catch 降级（R22）。
+     */
+    fun resolve(): Pair<Any, java.lang.reflect.Method> {
+        val type = cachedType
+        val field = instanceField
+        val method = cachedMethod
+        val previous = cachedInstance
+        if (type != null && field != null && method != null && previous != null) {
+            // 快路径也要读一次最新实例：仍 === 上次才走缓存；
+            // 读失败（字段/实例没了）落到下面的全量重解析，行为与原来一致。
+            val current = runCatching { field.get(null) }.getOrNull()
+            if (current === previous) return current to method
+        }
+        val cls = Class.forName(className, true, loader)
+        val f = cls.getDeclaredField(instanceFieldName).apply { isAccessible = true }
+        val current = f.get(null)
+            ?: throw IllegalStateException("$className.$instanceFieldName 为 null")
+        val m = cls.getMethod(methodName).apply { isAccessible = true }
+        cachedType = cls
+        instanceField = f
+        cachedInstance = current
+        cachedMethod = m
+        return current to m
+    }
+}

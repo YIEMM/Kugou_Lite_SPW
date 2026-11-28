@@ -326,11 +326,41 @@ object PageInjection {
     }
 
     /**
+     * `getPluginId()` 反射句柄缓存（R21 审计一处：热路径反射）。
+     *
+     * [PageHook.Content] 每次组合都会调 [isOurPageRoute]，原来的
+     * `route.javaClass.getMethod("getPluginId")` 每帧跑一次反射查找。
+     * 按「声明类」缓存句柄：宿主路由类对象进程内稳定；若插件 ClassLoader
+     * 重建（工坊里禁用 → 再启用），类对象是新的，键不同自然失效。
+     */
+    @Volatile
+    private var pluginIdGetter: java.lang.reflect.Method? = null
+
+    /** [pluginIdGetter] 的声明类（判等失效用）。 */
+    @Volatile
+    private var pluginIdGetterClass: Class<*>? = null
+
+    /**
+     * 取 `getPluginId()` 句柄：命中缓存直接返回；未命中（首次或类对象更换）
+     * 才做一次 getMethod。查找失败**不缓存**（R22）：异常直接抛给上层的
+     * runCatching 降级，下次仍按原语义重试 —— 宿主版本变更导致的失败不会
+     * 因缓存而固化。
+     */
+    private fun pluginIdGetterOf(cls: Class<*>): java.lang.reflect.Method {
+        val cached = pluginIdGetter
+        if (cached != null && pluginIdGetterClass === cls) return cached
+        val found = cls.getMethod("getPluginId")
+        pluginIdGetter = found
+        pluginIdGetterClass = cls
+        return found
+    }
+
+    /**
      * 判断当前路由是否属于本插件。
      *
      * 三重校验，任一不满足都返回 false（宁可回调原方法，也不误画）：
      * 1. 路由对象非空且类名精确等于宿主 `ScreenRoute$ModConfigContent`；
-     * 2. 能反射取到 `getPluginId()`；
+     * 2. 能反射取到 `getPluginId()`（句柄按声明类缓存，R21）；
      * 3. 插件 ID 精确等于 [PLUGIN_ID]。
      *
      * 这些全部是普通反射，不涉及 Compose，异常由 `runCatching` 吃掉 ——
@@ -343,7 +373,8 @@ object PageInjection {
         if (route == null) return false
         return runCatching {
             if (route.javaClass.name != ROUTE_CLASS) return false
-            val id = route.javaClass.getMethod("getPluginId").invoke(route) as? String
+            val getter = pluginIdGetterOf(route.javaClass)
+            val id = getter.invoke(route) as? String
             id == PLUGIN_ID
         }.getOrDefault(false)
     }

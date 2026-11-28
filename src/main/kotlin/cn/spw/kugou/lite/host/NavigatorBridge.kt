@@ -97,6 +97,44 @@ object NavigatorBridge {
     fun isReady(): Boolean = navigator != null
 
     /**
+     * `getNavBackStack()` 句柄缓存（R21 审计二处：热路径反射）。
+     *
+     * 侧栏选中态每次重组都走 [isOurPageOpen]，原来的
+     * `nav.javaClass.methods.firstOrNull` 是**全量方法表扫描**。
+     * 解析结果按 navigator 实例判等失效（实例换新必须重解析）。
+     */
+    @Volatile
+    private var backStackGetter: java.lang.reflect.Method? = null
+
+    /** [backStackGetter] 解析时的 navigator 实例（实例判等失效的基准）。 */
+    @Volatile
+    private var backStackGetterFor: Any? = null
+
+    /**
+     * 解析 `getNavBackStack()`：缓存命中（navigator 实例没换）直接返回；
+     * 未命中才全量扫描 methods 解析一次。
+     *
+     * ## 为什么按 navigator 实例判等失效
+     *
+     * 方法句柄挂在类上，但实例换了说明宿主导航层重建过
+     * （[rememberHostNavigator] 更新 [navigator] 之后，下一次调用就会走到
+     * 未命中分支）—— 保守重解析，避免拿着旧实例时代的句柄继续跑。
+     *
+     * 解析失败**不缓存**（R22）：下次仍按原语义重试并走外层 catch 降级。
+     */
+    private fun resolveBackStackGetter(nav: Any): java.lang.reflect.Method? {
+        val cached = backStackGetter
+        if (cached != null && backStackGetterFor === nav) return cached
+        val found = nav.javaClass.methods.firstOrNull {
+            it.name == "getNavBackStack" && it.parameterCount == 0
+        } ?: return null
+        found.isAccessible = true
+        backStackGetter = found
+        backStackGetterFor = nav
+        return found
+    }
+
+    /**
      * 栈顶路由是不是本插件的页面。
      *
      * 侧栏选中态、以及「已经在页面上就不再压栈」都读这个。
@@ -111,10 +149,7 @@ object NavigatorBridge {
     fun isOurPageOpen(): Boolean {
         val nav = navigator ?: return false
         return try {
-            val getter = nav.javaClass.methods.firstOrNull {
-                it.name == "getNavBackStack" && it.parameterCount == 0
-            } ?: return false
-            getter.isAccessible = true
+            val getter = resolveBackStackGetter(nav) ?: return false
             @Suppress("UNCHECKED_CAST")
             val stack = getter.invoke(nav) as? List<Any?> ?: return false
             PageInjection.isOurPageRoute(stack.lastOrNull())
@@ -148,6 +183,9 @@ object NavigatorBridge {
     fun uninstall() {
         navigator = null
         routeConstructor = null
+        // R21：导航栈 getter 缓存一并清空，重装后按新 navigator 实例重解析。
+        backStackGetter = null
+        backStackGetterFor = null
     }
 
     /**

@@ -56,12 +56,8 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             // 封面限流配额应用设置值（用户需求：限流参数可在设置中调整）
             cn.spw.kugou.lite.ui.CoverRateLimiter.DEFAULT.visiblePerSecond = Settings.coverRateVisible
             cn.spw.kugou.lite.ui.CoverRateLimiter.DEFAULT.invisiblePerSecond = Settings.coverRateInvisible
-            runCatching {
-                val limit = Settings.cacheLimitGb * 1024L * 1024L * 1024L
-                val dropped = CacheQuota.enforce(File(cacheRoot, "audio-cache"), limit) +
-                    CacheQuota.enforce(File(cacheRoot, "cover-cache"), limit)
-                if (dropped.isNotEmpty()) Diag.info("缓存容量 ${Settings.cacheLimitGb}GB：LRU 淘汰 ${dropped.size} 个文件")
-            }.onFailure { Diag.warn("缓存容量检查失败（不影响启动）：${it.message}") }
+            // 容量上限 LRU 淘汰移到后台执行（F36-R3），见 startCacheQuotaMaintenance
+            startCacheQuotaMaintenance(cacheRoot)
             // 登录态不需要注入给边车：Rust 版是进程内服务，KugouApi 每次请求
             // 都从 AuthStore 读 token 并通过 Cookie 头传给本地服务（见 KugouApi.get）。
             Diag.info("在线能力已就绪：登录=${AuthStore.isLoggedIn}")
@@ -99,6 +95,42 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         }.onFailure { Diag.warn("[welfare] 自动签到跳过：${it.message}") }
 
         Diag.info("=== start 完成 ===")
+    }
+
+    /**
+     * 启动期缓存容量维护（F36-R3）：把 [CacheQuota.enforce] 挪到 ApiExec 后台执行。
+     *
+     * ## 为什么必须异步
+     *
+     * enforce 要 `listFiles` + 逐文件求和 + 删除：上限可设 100 GB
+     * （`Settings.cacheLimitGb`），全量填充时是数千个文件，同步跑在 start()
+     * 里会阻塞插件启动。同文件 [PageInjection.installAsync] 的注释已经吃过
+     * 一遍这个亏（「全量扫描宿主归档要 8 秒左右，必须异步，否则会卡住启动」）
+     * —— 缓存目录全量求和是同类量级的磁盘扫描，必须同样处理。
+     *
+     * ## 与「缓存目录变更 / 清除缓存」的并发关系
+     *
+     * 三者都提交到 ApiExec 同一个线程池（固定 3 线程）：启动期 enforce 跑的时候
+     * 用户还没看到界面，实践中不会与页面触发的清除/目录变更重叠；即便真的重叠
+     * 也无害 —— 两侧都是纯删除（enforce 按配额删、clear 全删、迁移是改名搬走），
+     * 文件已不存在时 `File.delete()` 只是返回 false，`runCatching` 吃掉，
+     * 最坏情况是少删几个文件，下次启动 enforce 会再补一刀，不存在数据竞争。
+     * enforce 不再阻塞 start() 之后它才跑，最坏情况只是启动头几秒里
+     * 缓存暂时超限（与原同步版相比只是淘汰晚发生，无害）。
+     *
+     * 淘汰完成后的日志文案与原同步版本保持一致；失败降级也照旧
+     * 只记 warn 不影响启动（R22）。
+     */
+    private fun startCacheQuotaMaintenance(cacheRoot: File) {
+        cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = { result ->
+            // 与原同步版本相同的降级语义：检查失败不影响启动。
+            result.onFailure { Diag.warn("缓存容量检查失败（不影响启动）：${it.message}") }
+        }) {
+            val limit = Settings.cacheLimitGb * 1024L * 1024L * 1024L
+            val dropped = CacheQuota.enforce(File(cacheRoot, "audio-cache"), limit) +
+                CacheQuota.enforce(File(cacheRoot, "cover-cache"), limit)
+            if (dropped.isNotEmpty()) Diag.info("缓存容量 ${Settings.cacheLimitGb}GB：LRU 淘汰 ${dropped.size} 个文件")
+        }
     }
 
     override fun stop() {

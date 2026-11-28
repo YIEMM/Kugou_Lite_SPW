@@ -171,9 +171,41 @@ object AudioCache {
             val f = File(cacheDir, cacheName(stem, quality, ext))
             // 不能只判 length() > 0（N05）：异常退出/下载中断会留下 3 字节垃圾，
             // 一旦被当成有效缓存，宿主播放无声，且 ensureLocal 认为命中 → 永不重下。
-            if (isPlausibleAudio(f)) return f
+            if (isPlausibleAudio(f)) {
+                // 命中即算「使用」（F36-R4）：队列预填也是一次真实播放意图，
+                // 不续命的话预填过的歌仍按下载时间参与 LRU 淘汰。
+                touchLastUsed(f)
+                return f
+            }
         }
         return null
+    }
+
+    /**
+     * 命中缓存时把 mtime 续命到当前时间（F36-R4）。
+     *
+     * ## 为什么必须续命
+     *
+     * [CacheQuota] 按 `lastModified()` 从旧到新淘汰，语义是「越久**没用**越先淘汰」。
+     * 命中路径如果只读不写，`lastModified` 实际上是**下载时间** —— 天天听的歌
+     * 反而是「最旧」的，最先被淘汰，与淘汰语义正好相反。命中即续命之后，
+     * mtime 才真正等于「最近一次使用时间」（缓存管理页的「X 天前」口径也随之
+     * 从「下载于」变成「最近使用于」）。
+     *
+     * ## 失败降级
+     *
+     * `setLastModified` 返回 false（文件被占用，如宿主正在播放它）或抛异常时
+     * 只影响本次续命：该文件继续按下载时间参与淘汰，**不影响命中本身**，
+     * 也不影响播放。
+     */
+    private fun touchLastUsed(f: File) {
+        try {
+            if (!f.setLastModified(System.currentTimeMillis())) {
+                Diag.warn(TAG, "缓存续命失败（仍按下载时间淘汰）：${f.name}")
+            }
+        } catch (t: Throwable) {
+            Diag.warn(TAG, "缓存续命异常（仍按下载时间淘汰）：${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
     /**
@@ -267,6 +299,10 @@ object AudioCache {
         // 必须校验「看起来是完整音频」（N05）：否则下载中断留下的垃圾文件
         // 会被当成命中，导致永久无声且永不重下。
         if (isPlausibleAudio(target)) {
+            // 命中即续命（F36-R4）：CacheQuota 按 mtime 当「最近使用时间」做 LRU
+            // 淘汰，命中不改 mtime 的话「天天听的歌」反而最先被淘汰。
+            // 详见 [touchLastUsed]。
+            touchLastUsed(target)
             ensureMetadata(song, target, lyrics)
             return target
         }
