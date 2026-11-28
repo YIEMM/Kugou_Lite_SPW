@@ -12,6 +12,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -102,8 +106,19 @@ fun DetailPage() {
      * [KugouApi.probePlayability] 的注释）。
      */
     var noCopyright by remember { mutableStateOf(emptyMap<String, Boolean>()) }
+    // G17 持续加载（刷歌推荐详情）：footer 顶部 y（未量到时 +∞）+ 重试计数 + 视口高度。
+    // 详情页是宿主整页滚动，拿不到 ScrollState/最后可见项下标，
+    // 所以用 footer 几何判定代替「末项 ≥ size-3」下标口径（两者语义等价）。
+    var autoloadFooterY by remember { mutableStateOf(Float.POSITIVE_INFINITY) }
+    var autoloadRetryTick by remember { mutableStateOf(0) }
+    val windowHeightPx = LocalWindowInfo.current.containerSize.height
 
     LaunchedEffect(type, rankId, playlistId, sectionId, albumId) {
+        // G17：重进详情页/切区块 = 新会话。清掉上一批的错误与「流干涸」标记，
+        // 否则上一会话的失败文案/干涸态会错误地带到新批次上。
+        DiscoverSession.autoload.reset()
+        DiscoverSession.autoloadError = null
+        DiscoverSession.autoloadLoading = false
         page = 1
         allSongs = ArrayList()
         hasMore = true
@@ -392,6 +407,28 @@ fun DetailPage() {
                                     modifier = Modifier.clickable(enabled = !loadingMore) { requestNextPage() },
                                 )
                             }
+                        }
+                        // ---------------------------------------------- G17：刷歌推荐持续加载
+                        // 尾部状态行 + 触发器，只挂在刷歌推荐详情上；歌单/榜单的分页
+                        // 走各自的 requestNextPage，互不干扰（规格 4）。
+                        // SongTableBlock 的无版权渲染不在本次改动范围内（规格 5）。
+                        if (type == "discover" && sectionId == "discover" && allSongs.isNotEmpty()) {
+                            // 1px 占位 footer：顶部进入视口（含提前量）≈ 最后三行可见（规格 1）
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .onGloballyPositioned { coord ->
+                                        autoloadFooterY = coord.positionInRoot().y
+                                    },
+                            )
+                            DiscoverAutoloadFooter { autoloadRetryTick++ }
+                            DiscoverAutoloadTrigger(
+                                enabled = true,
+                                footerY = autoloadFooterY,
+                                rootHeightPx = windowHeightPx,
+                                retryTick = autoloadRetryTick,
+                            )
                         }
                     }
                 }

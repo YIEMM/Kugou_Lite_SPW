@@ -114,6 +114,18 @@ object DiscoverSession {
 
     /** 换一批消费游标（today_play_num），与 [discover] 同生命周期。 */
     var playNum: Int = 0
+
+    /** G17 持续加载：在途标记（详情页 footer 显示「正在获取更多推荐…」）。 */
+    var autoloadLoading: Boolean by mutableStateOf(false)
+
+    /** G17 持续加载最近一次失败的文案；null = 无错误（footer 显示「点击重试」）。 */
+    var autoloadError: String? by mutableStateOf(null)
+
+    /**
+     * G17 持续加载控制器（在途节流 + 流干涸标记）。
+     * 与 [discover] 批次同生命周期：跨路由保留，重进详情页时由 DetailPage reset。
+     */
+    val autoload = DiscoverAutoloadController()
 }
 
 @Composable

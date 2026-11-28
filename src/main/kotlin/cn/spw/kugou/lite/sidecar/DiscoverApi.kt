@@ -264,6 +264,20 @@ object DiscoverApi {
         return parseHomeDiscover(json)
     }
 
+    /**
+     * 刷歌推荐持续加载（G17）专用：同 [homeDiscover]，但**响应缺失时抛错**。
+     *
+     * 为什么不复用 [homeDiscover]：自动追加语义里「空批」= 推荐流干涸（本会话停止
+     * 自动触发），而 [KugouApi.getRaw] 网络失败返回 null 也会被折成空批 ——
+     * 把网络抖动当成干涸，footer 会安静消失且无重试入口。规格 3 要求失败显式
+     * 「加载失败，点击重试」（R22），所以这里把响应缺失升级为异常，
+     * 由调用方的 ApiExec 包装成 Failure 走错误分支。
+     */
+    fun homeDiscoverStrict(todayPlayNum: Int = 0): List<Song> {
+        val json = KugouApi.getRaw("/home/discover", homeDiscoverParams(todayPlayNum), true)
+            ?: error("刷歌推荐接口无响应")
+        return parseHomeDiscover(json)
+    }
     /** 刷歌推荐请求参数（纯函数，供测试锁定 today_play_num 游标语义）。 */
     internal fun homeDiscoverParams(todayPlayNum: Int): Map<String, String> = mapOf(
         "pagesize" to HOME_DISCOVER_PAGE_SIZE,
