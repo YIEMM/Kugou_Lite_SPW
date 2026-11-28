@@ -326,21 +326,27 @@ internal fun assignMasonryColumns(heights: List<Int>, columns: Int): List<Int> {
  *
  * @param slots 每个槽 = 一个分组的完整内容（标题 + 卡片），槽内自带垂直间距
  * @param verticalGap 槽间垂直间距（与页面原 spacedBy(12.dp) 一致）
- * @param twoColumnMinWidth 出两列的最小内容宽度（两列各半减去列距后仍需能容纳
- *   容量快捷档/限流行，640dp 保证每槽 ≥ 314dp）
+ * @param horizontalGap 两列之间的**额外**间距。默认 0：槽内卡片自带
+ *   padding(horizontal = 16.dp)（P3 约定），两列卡片的视觉列距 = 16+0+16 = 32dp，
+ *   与垂直组距（12dp gap + 分组标题自带顶距 ≈ 28dp）基本对称。曾默认 12dp，
+ *   真机反馈列距 44dp 横向过松、与纵向不成比例（用户截图 2026-11-28）。
+ * @param twoColumnMinWidth 出两列的最小内容宽度（两列各半后仍需能容纳
+ *   容量快捷档/限流行，640dp 保证每槽 ≥ 320dp）
  */
 @Composable
 internal fun MasonryFlow(
     slots: List<@Composable () -> Unit>,
     modifier: Modifier = Modifier,
     verticalGap: Dp = 12.dp,
+    horizontalGap: Dp = 0.dp,
     twoColumnMinWidth: Dp = 640.dp,
 ) {
     SubcomposeLayout(modifier) { constraints ->
         val maxW = constraints.maxWidth
         val cols = masonryColumnCount(maxW, twoColumnMinWidth.roundToPx())
-        val gap = verticalGap.roundToPx()
-        val slotWidth = if (cols == 2) (maxW - gap) / 2 else maxW
+        val vGap = verticalGap.roundToPx()
+        val hGap = horizontalGap.roundToPx()
+        val slotWidth = if (cols == 2) (maxW - hGap) / 2 else maxW
 
         val placeables = slots.map { slot ->
             subcompose(slot) { slot() }.map {
@@ -350,17 +356,17 @@ internal fun MasonryFlow(
         val heights = placeables.map { ps -> ps.maxOf { it.height } }
         val colOf = assignMasonryColumns(heights, cols)
 
-        // 每列高度（含槽间 gap）；总高 = 最高列去掉末尾多算的一个 gap
+        // 每列高度（含槽间垂直 gap）；总高 = 最高列去掉末尾多算的一个 gap
         val colY = IntArray(cols)
-        colOf.forEachIndexed { i, col -> colY[col] += heights[i] + gap }
-        val totalH = ((colY.maxOrNull() ?: gap) - gap).coerceAtLeast(0)
+        colOf.forEachIndexed { i, col -> colY[col] += heights[i] + vGap }
+        val totalH = ((colY.maxOrNull() ?: vGap) - vGap).coerceAtLeast(0)
 
         layout(maxW, totalH) {
             val y = IntArray(cols)
             colOf.forEachIndexed { i, col ->
-                val x = col * (slotWidth + gap)
+                val x = col * (slotWidth + hGap)
                 placeables[i].forEach { p -> p.place(x = x, y = y[col]) }
-                y[col] += heights[i] + gap
+                y[col] += heights[i] + vGap
             }
         }
     }
