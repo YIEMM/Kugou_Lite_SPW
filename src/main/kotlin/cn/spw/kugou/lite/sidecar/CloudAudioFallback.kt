@@ -46,7 +46,10 @@ fun canFallback(original: String, found: String): Boolean =
  * 从搜索结果里挑最合适的：精确歌名 > 歌手一致 > 其它。
  * 目的是避免同名串歌（用户反馈「音频不对」）。
  */
-fun preferSameSinger(candidates: List<SearchHit>, singer: String): SearchHit? {
+fun preferSameSinger(candidates: List<SearchHit>, singer: String, targetTitle: String = ""): SearchHit? {
+    // targetTitle：回退搜索用的歌名（规范化后）。singer 为空的挑选判据。
+    // 旧调用方（云歌单回退）传 normalizeSongTitle(raw)；不传时退回旧行为
+    // （singer 为空只能 null）。
     if (candidates.isEmpty()) return null
     val exact = candidates.filter { !it.title.contains("(") && !it.title.contains("（") }
     val pool = exact.ifEmpty { candidates }
@@ -56,15 +59,19 @@ fun preferSameSinger(candidates: List<SearchHit>, singer: String): SearchHit? {
         }
     if (bySinger != null) return bySinger
 
-    // 歌手为空时**不要**退化成「取第一条」（N22）。
+    // 歌手为空：按「标题完全相等」挑选，而不是一刀切放弃。
     //
-    // 云歌单里未发布音频会走到这里做回退，而 `singerFromComposite` 对
-    // 「我们的歌.mp3」这种没有「歌手 - 」前缀的文件名返回空串。早期
-    // `singer.isNotBlank()` 短路掉歌手校验后直接 `pool.firstOrNull()`，
-    // 而上游搜索排序的第一条完全可能是别人的翻唱 —— 这正是用户反馈
-    // 「音频不对」的来源。歌手为空意味着「无从判断」，宁可返回 null
-    // 让上层报「该曲目不可用」，也不要随便给一首。
-    if (singer.isBlank()) return null
+    // N22 修订（真机缺陷 2026-11-28「5:20AM」案）：singer 为空有两种来源——
+    // ① 云歌单上传文件（旧保护针对的场景：搜索词来自文件名，第一条可能是
+    //    翻唱）；② **普通歌单受版权限制的歌**（回退搜索词就是歌名本身，
+    //    标题与搜索词完全相等的候选可信度极高）。旧实现一刀切 return null
+    //    让 ② 整首播不出来且重试同路（确定性失败重复 3 次）。
+    // 修订：singer 为空时仍要求「标题（规范化后）与搜索目标完全相等」——
+    // 这是比歌手匹配更强的相关性证据；多条等价取第一条（上游排序即相关性）；
+    // 一个都没有才返回 null（保留 N22「不瞎猜」的底线）。
+    if (singer.isBlank()) {
+        return pool.firstOrNull { it.title.trim() == targetTitle }
+    }
 
     // 歌手已知但不匹配：仍接受**唯一**的精确歌名候选。
     //

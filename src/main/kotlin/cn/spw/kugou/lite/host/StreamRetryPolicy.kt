@@ -24,8 +24,12 @@ package cn.spw.kugou.lite.host
  */
 internal class StreamRetryPolicy(
     private val delayMs: Long = 5_000L,
-    private val maxRetries: Int = 3,
+    private val maxRetries: Int = MAX_RETRIES,
 ) {
+    companion object {
+        /** 重试次数上限（G11：确定性失败按此置满直接放弃）。 */
+        const val MAX_RETRIES = 3
+    } {
 
     /** 待重试的曲目 id；null = 无待重试。 */
     @Volatile

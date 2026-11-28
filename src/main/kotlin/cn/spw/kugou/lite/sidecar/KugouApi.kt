@@ -180,14 +180,26 @@ object KugouApi {
         val raw = song.fileName.ifBlank { song.title }
         val title = normalizeSongTitle(raw)
         val singer = singerFromComposite(raw)
-        // 只对复合歌名（含「 - 」）回退：普通歌曲名没必要多一次搜索
-        if (title.isBlank() || !raw.contains(" - ")) return null
+        if (title.isBlank()) return null
         val result = runCatching { search(title, page = 1, pageSize = 10) }.getOrNull() ?: return null
         val hits = result.songs
         if (hits.isEmpty()) return null
+        // G-2（真机缺陷 2026-11-28「5:20AM」案）：此前只对「歌手 - 歌名」复合
+        // 文件名回退，普通歌单的歌（无复合前缀）受版权限制时直接在 streamUrl
+        // 层静默失败——搜索都搜到 10 条了却不挑。现在无复合前缀也回退：
+        // 搜索词就是歌名本身，标题相等即可信（见 preferSameSinger 的 N22 修订）。
         val candidates = hits.map { SearchHit(it.title, it.singer, it.hash) }
-        val picked = preferSameSinger(candidates, singer) ?: return null
-        if (!canFallback(song.hash, picked.hash)) return null
+        val picked = preferSameSinger(candidates, singer, targetTitle = title)
+        if (picked == null) {
+            // R22：拒绝必须可诊断。此前这里静默 return，真机只见「搜索→10 条」
+            // 后无任何下文，排查断链。
+            Diag.info(TAG, "回退放弃「${song.title}」：${hits.size} 条候选无一匹配（歌手=「$singer」标题=「$title」）")
+            return null
+        }
+        if (!canFallback(song.hash, picked.hash)) {
+            Diag.info(TAG, "回退放弃「${song.title}」：候选 hash 与原 hash 相同")
+            return null
+        }
         // 命中版本带封面，可用于补图
         return hits.firstOrNull { it.hash == picked.hash }
     }

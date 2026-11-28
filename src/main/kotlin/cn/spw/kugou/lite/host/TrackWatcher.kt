@@ -429,9 +429,22 @@ object TrackWatcher {
 
         // 慢路径：没有本地文件，取流 + 下载
         val stream = KugouApi.streamUrl(song) ?: run {
-            Diag.warn(TAG, "切歌补流失败：${KugouApi.lastError ?: "未知原因"}")
-            // BUG-05：登记延迟重试，而不是永久静音
-            streamRetry.onFailure(currentId, System.currentTimeMillis())
+            val err = KugouApi.lastError ?: "未知原因"
+            // G-4（真机缺陷 2026-11-28「5:20AM」案）：版权/会员/缺标识是**确定性**
+            // 失败——重试同样的搜索只会同样失败（真机日志：3 次重试 3 次同路）。
+            // 这类错误登记一次失败即放弃，网络类错误保持 3 次重试。
+            val deterministic = err.contains("版权") || err.contains("会员") || err.contains("取流标识")
+            if (deterministic) {
+                // G11（用户确认）：5:20AM 属无版权/无可播流，重试 3 次同路毫无意义
+                //（真机日志 22:30:22-33 三次重试三次「status=3→搜索10条→无匹配」）。
+                // 登记后立刻置满次数：下一轮轮询 exhausted 成立，走统一「放弃」日志。
+                Diag.warn(TAG, "切歌补流失败（无版权或无可播流，不再重试）：$err「${song.title}」")
+                streamRetry.onFailure(currentId, System.currentTimeMillis())
+                repeat(StreamRetryPolicy.MAX_RETRIES) { streamRetry.markAttempted() }
+            } else {
+                Diag.warn(TAG, "切歌补流失败：$err")
+                streamRetry.onFailure(currentId, System.currentTimeMillis())
+            }
             return
         }
         streamRetry.onResolved()
