@@ -438,6 +438,9 @@ internal object AmllExternalPlayback {
     /** 当前推送的原始 trackId（如 kugou-xxx）；未推送时为 null。 */
     fun currentUri(): String? = current?.uri
 
+    /** 测试缝：不经 MBean 直接读 Snapshot（AmllLyricsIdentitySyncTest 校验字段同源）。 */
+    internal fun getSnapshotPublicForTest(): javax.management.openmbean.CompositeData = snapshotData()
+
     /** external 身份五元组（endpoint/playbackProvider/sessionId/trackRevision/uri）；未推送时 null。 */
     data class ExternalIdentity(
         val endpoint: String,

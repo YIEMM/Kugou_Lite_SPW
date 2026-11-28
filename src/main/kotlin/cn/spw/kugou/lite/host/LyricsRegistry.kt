@@ -191,8 +191,22 @@ object LyricsRegistry {
         runCatching {
             deferred.execute {
                 runCatching {
-                    Thread.sleep(AMLL_POLL_MS)
-                    // 等待期间可能又切歌了：只有仍停在这首才提交，否则放弃这一轮。
+                    // 等待改为分段轮询（真机缺陷 2026-11-28 22:21）：固定 sleep
+                    // 1.2s 会在快速连切时让单线程队列串行堆积——5 首连切，
+                    // 最后一首的 offer 要等 ~6s，期间 selection/offerLyrics 滞后，
+                    // 外部模式 AMLL 歌词整段空白（G8 症状A 同源）。轮询版：
+                    // 每 100ms 查一次 currentUri，一致即提交（最快 0ms 级）；
+                    // 已切走立即退出，积压的旧待办被快速排空。
+                    // AMLL 要 ≥1s 才轮到我们刚推的 Snapshot；期间每 100ms 复查一次，
+                    // 一旦发现已切歌立即放弃（积压待办被快速排空），仍在本曲则等满
+                    // AMLL_POLL_MS 后提交（保留原防竞态语义）。
+                    val deadline = System.currentTimeMillis() + AMLL_POLL_MS
+                    while (System.currentTimeMillis() < deadline) {
+                        Thread.sleep(100)
+                        val cur = AmllExternalPlayback.currentUri()
+                        if (cur == null || cur != trackId) return@execute  // 已切歌：放弃这一轮
+                    }
+                    // 只有仍停在这首才提交，否则放弃这一轮。
                     if (AmllExternalPlayback.currentUri() == trackId) AmllBridge.offer(trackId, raw)
                 }
             }
