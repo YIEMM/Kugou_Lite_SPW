@@ -350,7 +350,7 @@ class TtmlCodecTest {
         """.trimIndent()
 
         val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")))
-        assertEquals(3, ps.size, "两个时间戳应展开成两条 <p>")
+        assertEquals(3, ps.size, "第一个源行展开成两条 <p>，加末行共三条")
 
         assertEquals("00:00:01.000", ps[0].getAttribute("begin"))
         assertEquals("00:00:02.000", ps[0].getAttribute("end"), "end 取下一个严格更大的 ts")

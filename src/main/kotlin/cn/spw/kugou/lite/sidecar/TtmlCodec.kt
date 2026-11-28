@@ -55,6 +55,9 @@ object TtmlCodec {
      * 判定走 [KrcLyrics.isKrc]：有毫秒词元 → Word 模式；否则按 LRC 行级 → Line 模式。
      * 增强 LRC（宿主缓存重放路径的 .lrc）会落入 Line 模式——降级但正确：
      * 原始 KRC 主路径（TrackWatcher 预取 / AudioCache 登记）才是毫秒精度的来源。
+     *
+     * Line 模式下同一时间戳的多条记录会归并为一行：第一条作正文、其余作行内
+     * 译文（增强 LRC 的译文行与原文行同 ts，详 [fromLrc] 的注释）。
      */
     fun toTtml(raw: String): String? {
         if (raw.isBlank()) return null
