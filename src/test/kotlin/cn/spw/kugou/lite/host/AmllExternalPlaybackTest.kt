@@ -62,7 +62,13 @@ class AmllExternalPlaybackTest {
         assertEquals("歌手", snap["artist"])
         assertEquals("专辑", snap["album"])
         assertEquals(200_000L, snap["durationMs"])
-        assertEquals(true, snap["playing"])
+        // 契约变更（第④项进度）：playing 不再取 publish 的参数，改由两次采样位置
+        // 推进判定（单次采样无法区分「暂停」与「seek 回原位」，推进判定是可得的
+        // 最稳信号；见 AmllTransportProgressTest 的判定用例）。这里补两笔采样
+        // 模拟「在播且位置前进」，锁定 playing=true 的完整链路。
+        AmllExternalPlayback.reportProgress(1_500, 1.0f)
+        AmllExternalPlayback.reportProgress(2_500, 1.0f)
+        assertEquals(true, snapshot()!!["playing"], "两次采样位置推进必须判定 playing=true")
         assertTrue((snap["provider"] as String).isNotBlank(), "provider 不能空，空了 AMLL 丢弃")
         assertTrue((snap["sessionId"] as String).isNotBlank(), "sessionId 不能空")
     }

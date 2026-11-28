@@ -329,6 +329,14 @@ internal object AmllExternalPlayback {
         // 歌词缓存一并清：clear 之后的窗口里 AMLL 若仍活跃会反复读 Lyrics，
         // 旧词必须立即消失（lyricsData 的身份门禁也会兜底，这里双保险）。
         pendingLyrics = null
+        // 进度采样一并清（⑥）：否则 playingByProgress() 还会拿旧样本判「在播」，
+        // 快照 active=false 但 playing=true，AMLL 端时钟状态与事实脱节。
+        synchronized(this) {
+            lastProgressMs = 0L
+            previousProgressMs = -1L
+            lastProgressAtNanos = 0L
+            lastProgressSpeed = 1.0
+        }
         revision.incrementAndGet()
     }
 
@@ -348,6 +356,12 @@ internal object AmllExternalPlayback {
         trackRevision.set(0)
         revision.set(0)
         lyricsRevision.set(0)
+        synchronized(this) {
+            lastProgressMs = 0L
+            previousProgressMs = -1L
+            lastProgressAtNanos = 0L
+            lastProgressSpeed = 1.0
+        }
     }
 
     /**
