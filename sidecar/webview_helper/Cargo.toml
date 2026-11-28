@@ -1,0 +1,19 @@
+[package]
+name = "verify_helper"
+version = "0.1.0"
+edition = "2021"
+
+# 酷狗 20028 二次验证的 WebView2 滑块窗口（独立 helper exe，不进 sidecar 主服务）。
+# 依赖与可行性 spike（_wry-spike）一致：wry 0.53 + tao 0.34，MSVC target 下
+# webview2-com-sys 走 WebView2LoaderStatic.lib 静态链接，exe 自包含，
+# 无需随包携带 WebView2Loader.dll（见 build.rs/README 结论）。
+[dependencies]
+wry = "0.53"
+tao = "0.34"
+serde_json = "1"
+
+[profile.release]
+# 单文件 helper：优先体积与启动速度，不做复杂优化调参
+lto = true
+codegen-units = 1
+strip = true

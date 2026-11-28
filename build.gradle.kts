@@ -120,6 +120,67 @@ val checkNativeLibs = tasks.register("checkNativeLibs") {
 }
 
 /**
+ * WebView2 验证窗口 helper（best-effort 构建）。
+ *
+ * `sidecar/webview_helper/`（wry+tao 独立 exe）是 20028 二次验证的**主路径**：
+ * 弹 WebView2 窗口跑腾讯滑块，票据经 IPC 自动回流，用户无需手动粘贴。
+ * 产物与两个 dll 同机制放到 `src/main/resources/native/verify_helper.exe`
+ * （构建产物，不进版本库）。
+ *
+ * ## 与 checkNativeLibs 的差异：失败不阻塞
+ *
+ * helper 是体验增强不是硬依赖：cargo 未安装 / MSVC 工具链缺失 / 编译失败时
+ * **只告警不抛异常**，主构建照常出包；运行时 `runHelperForTicket` 解压不到
+ * exe 会自动回退「浏览器 + 粘贴」兜底路径（ui/WelfareVerify.kt R15 注释）。
+ * 所以它不能进 requiredNativeLibs 的硬校验。
+ */
+val buildVerifyHelper = tasks.register("buildVerifyHelper") {
+    description = "Best-effort 构建 20028 验证窗口 helper（cargo release）；失败仅告警不阻塞"
+    group = "build"
+
+    val helperDir = layout.projectDirectory.dir("sidecar/webview_helper")
+    val builtExe = helperDir.file("target/release/verify_helper.exe")
+    val outExe = nativeDir.file("verify_helper.exe")
+
+    inputs.files(fileTree(helperDir) { exclude("target") })
+    outputs.file(outExe)
+
+    doLast {
+        val src = helperDir.asFile
+        // cargo 需要它自己的环境（PATH 里的 rustup shim），用干净子进程跑
+        val build = runCatching {
+            val p = ProcessBuilder("cargo", "build", "--release")
+                .directory(src)
+                .redirectErrorStream(true)
+                .start()
+            val text = p.inputStream.bufferedReader().readText()
+            p.waitFor()
+            text to p.exitValue()
+        }.getOrNull()
+
+        when {
+            build == null ->
+                logger.warn("verify_helper：无法启动 cargo，跳过构建——运行时将回退浏览器验证路径")
+            build.second != 0 ->
+                logger.warn(
+                    "verify_helper：cargo build 失败（exit={}），跳过——运行时将回退浏览器验证路径\n{}",
+                    build.second,
+                    build.first.takeLast(1500),
+                )
+            !builtExe.asFile.isFile ->
+                logger.warn("verify_helper：cargo 成功但产物缺失，跳过——运行时将回退浏览器验证路径")
+            else -> {
+                outExe.asFile.parentFile.mkdirs()
+                builtExe.asFile.copyTo(outExe.asFile, overwrite = true)
+                logger.lifecycle(
+                    "verify_helper.exe 已就绪（%.2f MB）".format(outExe.asFile.length() / 1024.0 / 1024.0)
+                )
+            }
+        }
+    }
+}
+
+/**
  * 构建信息注入（关于页展示 commit）。
  *
  * 为什么用生成资源而不是 BuildConfig：
@@ -180,6 +241,8 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
 
 tasks.named<ProcessResources>("processResources") {
     dependsOn(checkNativeLibs, generateBuildInfo)
+    // helper 打包进 jar 的 native/（best-effort：失败不阻塞，见任务注释）
+    dependsOn(buildVerifyHelper)
     // 把生成的 build-info.properties 直接放进资源根目录
     from(layout.buildDirectory.dir("generated/buildinfo"))
 }

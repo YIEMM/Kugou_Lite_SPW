@@ -70,6 +70,24 @@ fun WelfarePage() {
     var message by remember { mutableStateOf(WelfareApi.lastResult) }
     var auto by remember { mutableStateOf(WelfareApi.autoSignIn) }
 
+    // ------------------------------------------------ 20028 二次验证状态
+    // R15：signIn 只回 (Boolean, String)，ssaCode 拼在文案里 —— eventid 从文案解析。
+    // 验证走「浏览器滑块 + 粘贴票据」降级方案（详见 WelfareVerify.kt 的 R15 注释）。
+    var verifyState by remember { mutableStateOf<WelfareVerifyState>(WelfareVerifyState.Idle) }
+    var verifyInput by remember { mutableStateOf("") }
+    var verifyNote by remember { mutableStateOf("") }
+    /** helper 主路径进行中（防重复开验证窗口）。 */
+    var helperBusy by remember { mutableStateOf(false) }
+    /** 收起卡片时记住对应文案；文案不变就不重复弹（新 20028 文案不同会重新亮卡）。 */
+    var dismissedFor by remember { mutableStateOf<String?>(null) }
+
+    /** 签到块（签到按钮与验证成功后的自动重试共用）。 */
+    fun signBlock(): Pair<Boolean, String> {
+        val day = receiveDayFrom(WelfareApi.serverTimestampSec())
+        WelfareApi.markTriedToday(userId, day)
+        return WelfareApi.signIn(day)
+    }
+
     /** 统一的后台执行 + 结果回写，避免每个按钮重复写一遍。 */
     fun runWelfare(key: String, userIdValue: String, block: () -> Pair<Boolean, String>) {
         if (busy != null) return
@@ -78,6 +96,9 @@ fun WelfarePage() {
             val (ok, msg) = res.getOrElse { false to "请求异常：${it.message}" }
             message = (if (ok) "✓ " else "✗ ") + msg
             WelfareApi.lastResult = message
+            // 任何福利结果落地都收起验证卡片（新一轮结果取代旧流程）
+            verifyState = WelfareVerifyState.Idle
+            verifyNote = ""
             if (ok && key == "sign") {
                 val day = receiveDayFrom(WelfareApi.serverTimestampSec())
                 WelfareApi.markSigned(userIdValue, day)
@@ -86,6 +107,92 @@ fun WelfarePage() {
             busy = null
             Diag.info("[welfare] $key → $message")
         }, block)
+    }
+
+    // ------------------------------------------------ 20028 二次验证编排
+    // 对齐 MD3 _handleVerifyCaptcha：查格式 → 弹滑块 → 提交 → 重试一次签到
+    // （重试会命中 131001 已领取，不阻断升级，见 kugou_provider.dart 的
+    // verifyAttempted 语义）。
+
+    /** 验证第一步：查验证格式（v_type / txappid）。 */
+    fun startVerify(eventid: String) {
+        if (busy != null) return
+        verifyState = beginVerify(verifyState, eventid)
+        ApiExec.run(onResult = { res ->
+            verifyState = res.fold(
+                onSuccess = { info ->
+                    if (info == null) {
+                        onVerifyInfoFailed(verifyState)
+                    } else {
+                        onVerifyInfo(verifyState, info.vType, info.txappid)
+                    }
+                },
+                onFailure = {
+                    Diag.info("[welfare] verify info 异常：${it.message}")
+                    onVerifyInfoFailed(verifyState)
+                },
+            )
+            Diag.info("[welfare] verify info → $verifyState")
+        }, block = { WelfareApi.verifyInfo(eventid) })
+    }
+
+    /** 验证第二步：写临时验证页并用系统默认浏览器打开（兜底路径）。 */
+    fun openVerifyPage(txappid: String) {
+        ApiExec.run(onResult = { res ->
+            verifyNote = res.fold(
+                onSuccess = { err ->
+                    err ?: "验证页已在浏览器打开：完成滑块后，复制 KGCodeTX 开头的验证码粘贴到下方"
+                },
+                onFailure = { "打开验证页失败：${it.message}" },
+            )
+        }, block = { openCaptchaPage(txappid) })
+    }
+
+    /**
+     * 验证第三步：提交票据并自动重试一次签到（MD3 verifyAttempted 语义）。
+     * helper 自动回流与手动粘贴两条路径共用（票据契约相同）。
+     */
+    fun submitTicketAndRetry(ticket: String) {
+        val s = startSubmit(verifyState, ticket)
+        if (s !is WelfareVerifyState.Submitting) return
+        verifyState = s
+        ApiExec.run(onResult = { res ->
+            val ok = res.getOrElse { false }
+            Diag.info("[welfare] verify submit ok=$ok")
+            verifyState = onSubmitResult(s, ok)
+            if (ok) {
+                verifyInput = ""
+                runWelfare("sign", userId) { signBlock() }
+            }
+        }, block = { WelfareApi.submitVerifyCode(s.eventid, s.vType, s.code) })
+    }
+
+    /** 兜底路径的提交入口：用户粘贴的票据。 */
+    fun submitVerifyTicket() {
+        submitTicketAndRetry(verifyInput)
+    }
+
+    /**
+     * 验证主路径（R15）：启动 WebView2 helper，等滑块票据自动回流并提交。
+     *
+     * helper 缺失/启动失败/超时/输出不可解析 → [runHelperForTicket] 返回
+     * null → 自动回退浏览器+粘贴路径（[openVerifyPage]）。
+     */
+    fun startAutoVerify(txappid: String) {
+        if (busy != null || helperBusy) return
+        if (verifyState !is WelfareVerifyState.AwaitTicket) return
+        helperBusy = true
+        verifyNote = "已打开验证窗口：完成滑块后将自动提交（最多等 5 分钟）"
+        ApiExec.run(onResult = { res ->
+            helperBusy = false
+            val ticket = res.getOrElse { null }
+            if (ticket == null) {
+                verifyNote = "自动验证不可用，已改为浏览器验证"
+                openVerifyPage(txappid)
+            } else {
+                submitTicketAndRetry(ticket)
+            }
+        }, block = { runHelperForTicket(txappid) })
     }
 
     SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -106,11 +213,7 @@ fun WelfarePage() {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 WelfareButton("签到", busy == "sign", c, Modifier.weight(1f)) {
-                    runWelfare("sign", userId) {
-                        val day = receiveDayFrom(WelfareApi.serverTimestampSec())
-                        WelfareApi.markTriedToday(userId, day)
-                        WelfareApi.signIn(day)
-                    }
+                    runWelfare("sign", userId) { signBlock() }
                 }
                 WelfareButton("听歌领取", busy == "listen", c, Modifier.weight(1f)) {
                     runWelfare("listen", userId) { WelfareApi.claimListenSong() }
@@ -130,6 +233,33 @@ fun WelfarePage() {
                 modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
                 maxLines = 2,
             )
+
+            // ------------------------------------------------------ 20028 二次验证卡片
+            // 验证流程进行中（或当前文案带 eventid 且未收起）时展示
+            val pendingEventId = parseVerifyEventId(message)
+            val verifyVisible = verifyState != WelfareVerifyState.Idle ||
+                (pendingEventId != null && dismissedFor != message)
+            if (verifyVisible) {
+                WelfareVerifyCard(
+                    state = verifyState,
+                    pendingEventId = pendingEventId,
+                    note = verifyNote,
+                    input = verifyInput,
+                    busy = busy != null,
+                    helperBusy = helperBusy,
+                    onInput = { verifyInput = it },
+                    onStart = { startVerify(it) },
+                    onAuto = { startAutoVerify(it) },
+                    onOpenPage = { openVerifyPage(it) },
+                    onSubmit = { submitVerifyTicket() },
+                    onDismiss = {
+                        dismissedFor = message
+                        verifyState = WelfareVerifyState.Idle
+                        verifyNote = ""
+                    },
+                    c = c,
+                )
+            }
 
             // ------------------------------------------------------ 自动签到开关
             Row(
@@ -195,20 +325,204 @@ private fun WelfareButton(
     loading: Boolean,
     c: cn.spw.kugou.lite.ui.KugouColors,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Box(
         modifier
             .background(c.subtle, RoundedCornerShape(8.dp))
-            .clickable(enabled = !loading && AuthStore.isLoggedIn) { onClick() }
+            .clickable(enabled = enabled && !loading && AuthStore.isLoggedIn) { onClick() }
             .padding(vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text3(
             text = if (loading) "…" else label,
-            color = if (loading || !AuthStore.isLoggedIn) c.faint else c.text,
+            color = if (loading || !enabled || !AuthStore.isLoggedIn) c.faint else c.text,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * 20028 二次安全验证的行内卡片。
+ *
+ * ## R15：主路径 = WebView2 验证窗口，兜底 = 浏览器 + 粘贴
+ *
+ * 验证本质是腾讯 TCaptcha 滑块网页（v_type=23，见 WelfareVerify.kt 的 R15
+ * 注释）。主路径由 `sidecar/webview_helper`（wry+tao 独立 exe）弹出 WebView2
+ * 窗口，滑块完成后票据经 IPC 自动回流并提交，用户无需粘贴；helper 不可用时
+ * 退回「系统浏览器打开验证页 + 复制 KGCodeTX 粘贴」。
+ *
+ * ## 用户视角步骤（v_type=23）
+ *
+ * 1. 「开始验证」→ 查验证参数（eventid 来自签到失败文案）；
+ * 2. 「打开验证窗口」→ WebView2 弹窗拖滑块 → 完成后自动提交并重试签到；
+ * 3. 自动路径失败时点「浏览器验证」→ 复制页面验证码粘贴提交。
+ */
+@Composable
+private fun WelfareVerifyCard(
+    state: WelfareVerifyState,
+    pendingEventId: String?,
+    note: String,
+    input: String,
+    busy: Boolean,
+    helperBusy: Boolean,
+    onInput: (String) -> Unit,
+    onStart: (String) -> Unit,
+    onAuto: (String) -> Unit,
+    onOpenPage: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onDismiss: () -> Unit,
+    c: cn.spw.kugou.lite.ui.KugouColors,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .border(1.dp, c.line, RoundedCornerShape(10.dp))
+            .padding(top = 10.dp, bottom = 10.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text3("需要安全验证", color = c.text)
+                Text3(
+                    text = "酷狗要求完成二次安全验证后才能继续签到",
+                    color = c.muted,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            Text3(
+                text = "收起",
+                color = c.muted,
+                modifier = Modifier
+                    .clickable { onDismiss() }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+
+        Column(Modifier.padding(horizontal = 14.dp)) {
+            when (state) {
+                WelfareVerifyState.Idle -> {
+                    val eid = pendingEventId
+                    if (eid != null) {
+                        Text3(
+                            text = "验证事件：$eid",
+                            color = c.faint,
+                            modifier = Modifier.padding(top = 6.dp),
+                            maxLines = 1,
+                        )
+                        WelfareButton(
+                            "开始验证",
+                            loading = busy,
+                            c = c,
+                            modifier = Modifier.padding(top = 8.dp),
+                        ) { onStart(eid) }
+                    }
+                }
+                is WelfareVerifyState.LoadingInfo -> Text3(
+                    text = "正在获取验证参数…（eventid=${state.eventid}）",
+                    color = c.muted,
+                    modifier = Modifier.padding(top = 6.dp),
+                    maxLines = 2,
+                )
+                is WelfareVerifyState.AwaitTicket -> {
+                    Text3(
+                        text = "① 点「打开验证窗口」，在弹出的窗口里拖动滑块，完成后自动提交",
+                        color = c.muted,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    Text3(
+                        text = "② 自动验证不可用时点「浏览器验证」：完成滑块后复制验证码粘贴到下面提交",
+                        color = c.muted,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                    if (note.isNotBlank()) {
+                        Text3(
+                            text = note,
+                            color = c.faint,
+                            modifier = Modifier.padding(top = 6.dp),
+                            maxLines = 3,
+                        )
+                    }
+                    Row(
+                        Modifier.padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        // 主路径（R15）：WebView2 helper 自动回流票据
+                        WelfareButton("打开验证窗口", loading = helperBusy, c = c) {
+                            onAuto(state.txappid)
+                        }
+                        // 兜底路径：系统浏览器 + 粘贴（helper 失败时也会自动切到这条）
+                        WelfareButton("浏览器验证", loading = false, c = c) {
+                            onOpenPage(state.txappid)
+                        }
+                    }
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = input,
+                        onValueChange = onInput,
+                        textStyle = androidx.compose.ui.text.TextStyle(color = c.text),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .background(c.subtle, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        decorationBox = { inner ->
+                            Box {
+                                if (input.isEmpty()) Text3("浏览器验证时粘贴 KGCodeTX|{…} 验证码", color = c.faint)
+                                inner()
+                            }
+                        },
+                    )
+                    WelfareButton(
+                        "提交验证",
+                        loading = false,
+                        c = c,
+                        modifier = Modifier.padding(top = 8.dp),
+                        enabled = input.isNotBlank(),
+                    ) { onSubmit() }
+                }
+                is WelfareVerifyState.Submitting -> Text3(
+                    text = "正在提交验证码…",
+                    color = c.muted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+                is WelfareVerifyState.Unsupported -> {
+                    Text3(
+                        text = "该账号要求短信验证（v_type=${state.vType}），桌面插件暂不支持；" +
+                            "请在手机酷狗完成验证后回来重试签到。",
+                        color = c.muted,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    WelfareButton(
+                        "重新查询",
+                        loading = busy,
+                        c = c,
+                        modifier = Modifier.padding(top = 8.dp),
+                    ) { onStart(state.eventid) }
+                }
+                is WelfareVerifyState.VerifyFailed -> {
+                    Text3(
+                        text = state.reason,
+                        color = c.muted,
+                        modifier = Modifier.padding(top = 6.dp),
+                        maxLines = 2,
+                    )
+                    WelfareButton(
+                        "重试查询",
+                        loading = busy,
+                        c = c,
+                        modifier = Modifier.padding(top = 8.dp),
+                    ) { onStart(state.eventid) }
+                }
+                WelfareVerifyState.Done -> Text3(
+                    text = "验证成功，正在重试签到…",
+                    color = c.muted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+        }
     }
 }
 
