@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import cn.spw.kugou.lite.sidecar.Song
+import cn.spw.kugou.lite.sidecar.BadgePolicy
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -274,6 +275,19 @@ internal fun DataTableRow(
 ) {
     val c = KugouTheme.colors
     var hovered by remember { mutableStateOf(false) }
+    // G16：列表自动标注——显式 badge（如 DetailPage 的点击探测回填）优先；
+    // 否则按声明字段（payType/mediaPrivilege/displayFlag）+ 已知探测结果合成，
+    // 零网络请求。media_privilege 与实际可播性无相关性（Models.playabilityOf
+    // 反证），所以声明受限只标弱提示「受限」，不标死「无版权」；点击后
+    // probePlayability 回写 probed，effectiveBadge 自动升级/降级修正。
+    val resolvedBadge = badge ?: favorite?.let { song ->
+        BadgePolicy.badgeText(
+            BadgePolicy.effectiveBadge(
+                BadgePolicy.badgeOf(song.payType, song.mediaPrivilege, song.displayFlag),
+                song.probed,
+            ),
+        )
+    }
     Row(
         modifier
             .fillMaxWidth()
@@ -332,14 +346,14 @@ internal fun DataTableRow(
             )
         }
         // 无版权小标签（用户需求：无版权歌曲后面标注出来）
-        if (badge != null) {
+        if (resolvedBadge != null) {
             Box(
                 Modifier
                     .padding(end = 6.dp)
                     .background(c.subtle, androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
-                Text3(text = badge, color = c.faint, maxLines = 1)
+                Text3(text = resolvedBadge, color = c.faint, maxLines = 1)
             }
         }
         // 收藏按钮（N11）：只有传了 favorite 的行才显示
