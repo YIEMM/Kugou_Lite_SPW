@@ -148,8 +148,8 @@ object AmllBridge : AutoCloseable {
     /** 一次选择：trackId + 原始歌词（KRC/LRC 原文，未转换）。 */
     private data class Selection(val trackId: String, val raw: String, val revision: Long)
 
-    /** 接收器已接受的内容快照。 */
-    private data class Pushed(val trackId: String, val audioPath: String, val revision: Long)
+    /** 接收器已接受的内容快照（internal：F1 测试需直接构造驱动 withdraw）。 */
+    internal data class Pushed(val trackId: String, val audioPath: String, val revision: Long)
 
     /**
      * 已被接收器明确拒绝过的「版本」，用于避免每轮重试轰炸。
@@ -504,29 +504,19 @@ object AmllBridge : AutoCloseable {
 
     /** 撤回 TTML + 底栏。返回 false 只表示「无可撤回」，不是错误。 */
     private fun withdraw(server: MBeanServer, pushed: Pushed) {
+        withdraw(server, FOOTER_NAME, pushed)
+    }
+
+    /** 可注入 receiver 的撤回（F1 测试入口）：footerReceiver 传 null 则只撤 TTML。 */
+    internal fun withdraw(server: MBeanServer, footerReceiver: ObjectName?, pushed: Pushed) {
         invoke(server, TTML_NAME, "clearTtml",
             arrayOf<Any>(pushed.trackId, pushed.audioPath), SIG_CLEAR)
-        // ⑤：撤回与提交同形态——external 活跃时 Pushed 记录的 trackId 是 external
-        // 形态（computeTrackId 产物）、audioPath 为空串，此时必须走 clearExternalFooter
-        //（PlaybackIdentity.matches 对 External↔Host 恒 false，混形态撤不干净）。
-        if (pushed.trackId.startsWith("external:")) {
-            val target = FOOTER_NAME
-            if (target != null && usable(server, target)) {
-                val identity = AmllExternalPlayback.externalIdentitySnapshot()
-                if (identity != null) {
-                    invoke(
-                        server, target, "clearExternalFooter",
-                        arrayOf<Any>(
-                            FOOTER_PROVIDER_ID, identity.endpoint, identity.playbackProvider,
-                            identity.sessionId, identity.trackRevision, identity.uri,
-                        ),
-                        SIG_FOOTER_CLEAR_EXTERNAL,
-                    )
-                }
-            }
-        } else {
-            clearFooter(server, pushed)
-        }
+        // ⑤+F1（审查发现）：撤回与提交同形态。分流判据**不能**用 pushed.trackId
+        // 前缀——Pushed 一律以 kugou-xxx 构造，前缀判断永不命中（死分支），external
+        // 模式撤回全走 Host 形态，AMLL 端 External↔Host matches 恒 false → 撤不干净。
+        // 正确判据是「此刻外部源是否活跃」，与 submitFooterForTrack 对齐。
+        clearFooterForTrack(server, footerReceiver, pushed.trackId, pushed.audioPath,
+            external = AmllExternalPlayback.externalIdentitySnapshot() != null)
         Diag.debug(TAG, "已撤回：${pushed.trackId}")
     }
 

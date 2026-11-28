@@ -202,6 +202,21 @@ class FooterExternalSubmitTest {
         assertEquals(1, impl.hostClears.size, "Host 模式撤回走原 clearFooter")
     }
 
+    @Test
+    fun `external 活跃时 withdraw 走 clearExternalFooter 而非 clearFooter`() {
+        register()
+        AmllExternalPlayback.start()
+        AmllExternalPlayback.publish("kugou-W1", "t", "a", "al", 1000, 0, true)
+
+        // 复现 F1（审查发现）：withdraw 的分流判据原为 pushed.trackId 前缀，
+        // 但 Pushed 一律以 kugou-xxx 构造，external 分支永不命中 → external 模式
+        // 撤回全走 Host 形态，AMLL 端 External↔Host matches 恒 false → 撤不干净。
+        AmllBridge.withdraw(server, name, AmllBridge.Pushed("kugou-W1", "C:\\fake\\w.flac", 1))
+
+        assertEquals(1, impl.externalClears.size, "external 活跃时撤回必须走 clearExternalFooter")
+        assertEquals(0, impl.hostClears.size, "绝不能混形态撤回（Host clear 匹配不到 External 身份）")
+    }
+
     private companion object {
         // 占位：NAME 常量放这里供以后扩展（与其它 Amll 测试一致）
         val NAME: ObjectName =
