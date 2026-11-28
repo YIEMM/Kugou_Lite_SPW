@@ -200,6 +200,17 @@ object LyricsRegistry {
      */
     private fun feedBridge(trackId: String) {
         val raw = rawById[trackId] ?: return
+        // A-4（审查）：AMLL 停用（R23 amllBridge=false 或外部源未注册）时不走桥。
+        // 旧路径：publishExternal 被 enabled 门禁挡下返回 false → 走「未换曲」分支
+        // 直接 offer → worker 被 offer 起来 → 但 Snapshot 从未推送，AMLL 侧 current
+        // 恒不匹配 → selectLyrics 被拒 → rejected 记录 + worker 500ms 空转。歌词
+        // 被静默吞掉还白起一条线程。停用是用户显式选择（R23），跳过是正确行为，
+        // 但必须记 debug 日志（R22 可诊断）——宿主直投链路不受影响，AMLL 用原生。
+        if (!AmllExternalPlayback.isEnabledForTest) {
+            cn.spw.kugou.lite.diag.Diag.debug(
+                "LyricsRegistry", "AMLL 停用，跳过桥投喂（宿主直投不受影响）：$trackId")
+            return
+        }
         // 顺序很重要：AMLL 必须**先**知道当前是哪首歌，才会接受我们的 TTML。
         //
         // 真机证据：它自己调 WorkshopApi.playback.getCurrentMediaItem() 在 PF4J

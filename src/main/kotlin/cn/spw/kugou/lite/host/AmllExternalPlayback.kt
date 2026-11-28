@@ -429,6 +429,11 @@ internal object AmllExternalPlayback {
     /** 测试缝：不经 MBean 直接读 Snapshot（AmllLyricsIdentitySyncTest 校验字段同源）。 */
     internal fun getSnapshotPublicForTest(): javax.management.openmbean.CompositeData = snapshotData()
 
+    /** 测试缝（A-4）：读 R23 开关态（feedBridge 停用早退判据）。不捆绑 registered——
+     *  桥投喂只该由用户开关（setEnabled）决定；注册失败是另一个可诊断问题，
+     *  不该让歌词被静默吞掉。 */
+    internal val isEnabledForTest: Boolean get() = enabled
+
     /**
      * 测试缝（G13）：把同一份 Receiver 注册到测试指定的 server/name，
      * 让 AmllVolumeContractTest 按真机注册路径（StandardMBean + 接口反射自省）

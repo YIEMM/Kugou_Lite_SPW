@@ -684,4 +684,7 @@ object AmllBridge : AutoCloseable {
             Diag.warn(TAG, "ObjectName 非法：$value")
             null
         }
+
+    /** 测试缝（A-4）：读当前 selection（停用态必须为 null）。 */
+    internal fun currentSelectionForTest(): Pair<String, Long>? = synchronized(lock) { selection?.let { it.trackId to it.revision } }
 }
