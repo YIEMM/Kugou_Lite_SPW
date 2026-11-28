@@ -88,10 +88,13 @@ fun SettingsPage() {
         }
     }
 
-    Column(
-        Modifier.fillMaxWidth().padding(bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    // 瀑布流排布（用户需求 2026-11-28）：分组卡片自适应 1~2 列，每张卡进当前最矮的列。
+    // 槽内保持 P3 缩进语义不变（标题自带 16dp、卡片自加 padding(horizontal=16.dp)）；
+    // 窄窗口回落单列时与原布局完全一致。
+    MasonryFlow(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+        slots = listOf(
+            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ==================================================== 常规
         SaltGroupTitle(SettingsGroups.General)
 
@@ -156,6 +159,8 @@ fun SettingsPage() {
             )
         }
 
+            } },
+            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ==================================================== 播放
         SaltGroupTitle(SettingsGroups.Playback)
 
@@ -174,6 +179,8 @@ fun SettingsPage() {
             }
         }
 
+            } },
+            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ==================================================== 存储
         SaltGroupTitle(SettingsGroups.Storage)
 
@@ -463,6 +470,8 @@ fun SettingsPage() {
             }
         }
 
+            } },
+            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ==================================================== 账号
         SaltGroupTitle(SettingsGroups.Account)
 
@@ -509,6 +518,8 @@ fun SettingsPage() {
             }
         }
 
+            } },
+            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ==================================================== 福利
         SaltGroupTitle(SettingsGroups.Welfare)
 
@@ -535,6 +546,8 @@ fun SettingsPage() {
             )
         }
 
+            } },
+            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ==================================================== 关于
         SaltGroupTitle(SettingsGroups.About)
 
@@ -559,7 +572,9 @@ fun SettingsPage() {
                 )
             }
         }
-    }
+            } },
+        )
+    )
 }
 
 // ============================================================ 缓存目录变更

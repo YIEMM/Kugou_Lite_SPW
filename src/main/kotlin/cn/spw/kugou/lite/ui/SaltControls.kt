@@ -18,6 +18,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.io.File
 
@@ -276,4 +279,89 @@ fun SaltSwitchRow(
             SaltSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
         },
     )
+}
+
+// ============================================================ 瀑布流排布（用户需求：设置分组卡片自适应 1~2 列）
+
+/**
+ * 瀑布流列数判定：宽度达到 [twoColumnMinWidthPx] 出 2 列，否则单列。
+ *
+ * 防御：宽度非正（宿主尚未量出尺寸）一律单列，不猜。
+ */
+internal fun masonryColumnCount(maxWidthPx: Int, twoColumnMinWidthPx: Int): Int =
+    if (maxWidthPx >= twoColumnMinWidthPx && twoColumnMinWidthPx > 0) 2 else 1
+
+/**
+ * 瀑布流分配：第 i 张卡片进**当前最矮**的列（平局取最左，保证确定性）。
+ * 返回与 [heights] 等长的列下标列表；[columns] < 1 防御为单列。
+ *
+ * 这是 Pinterest 式最短列优先的经典策略：矮卡补在长卡旁边，两列高度自然趋平。
+ */
+internal fun assignMasonryColumns(heights: List<Int>, columns: Int): List<Int> {
+    if (heights.isEmpty()) return emptyList()
+    val n = if (columns < 1) 1 else columns
+    val colHeights = IntArray(n)
+    return heights.map { h ->
+        val c = colHeights.indices.minByOrNull { colHeights[it] }!!
+        colHeights[c] += h
+        c
+    }
+}
+
+/**
+ * 设置页瀑布流容器：把 [slots]（每个 = 一个分组的标题 + 卡片）按宽度自适应排成
+ * 1~2 列，每张卡进当前最矮的列（[assignMasonryColumns]）。
+ *
+ * ## 为什么不用 LazyVerticalStaggeredGrid / FlowRow
+ *
+ * staggered grid 是实验性 API 且自带滚动——页面外框由宿主提供滚动容器
+ * （KugouLitePage 布局硬约束），再套自己的滚动会让滚动范围归零。这里用
+ * SubcomposeLayout 一次性量出每槽高度再排布：六个分组都是小卡，急切测量无性能问题。
+ *
+ * ## 缩进语义（P3 布局硬约束）
+ *
+ * 本容器**不加水平 padding**：槽内的 SaltGroupTitle（宿主 ItemOuterTitle 自带
+ * 16dp 缩进）与 SaltCard（自带 padding(horizontal = 16.dp)）保持与单列布局
+ * 完全相同的相对关系，窗口边距与标题对齐行为不变。
+ *
+ * @param slots 每个槽 = 一个分组的完整内容（标题 + 卡片），槽内自带垂直间距
+ * @param verticalGap 槽间垂直间距（与页面原 spacedBy(12.dp) 一致）
+ * @param twoColumnMinWidth 出两列的最小内容宽度（两列各半减去列距后仍需能容纳
+ *   容量快捷档/限流行，640dp 保证每槽 ≥ 314dp）
+ */
+@Composable
+internal fun MasonryFlow(
+    slots: List<@Composable () -> Unit>,
+    modifier: Modifier = Modifier,
+    verticalGap: Dp = 12.dp,
+    twoColumnMinWidth: Dp = 640.dp,
+) {
+    SubcomposeLayout(modifier) { constraints ->
+        val maxW = constraints.maxWidth
+        val cols = masonryColumnCount(maxW, twoColumnMinWidth.roundToPx())
+        val gap = verticalGap.roundToPx()
+        val slotWidth = if (cols == 2) (maxW - gap) / 2 else maxW
+
+        val placeables = slots.map { slot ->
+            subcompose(slot) { slot() }.map {
+                it.measure(Constraints(minWidth = slotWidth, maxWidth = slotWidth))
+            }
+        }
+        val heights = placeables.map { ps -> ps.maxOf { it.height } }
+        val colOf = assignMasonryColumns(heights, cols)
+
+        // 每列高度（含槽间 gap）；总高 = 最高列去掉末尾多算的一个 gap
+        val colY = IntArray(cols)
+        colOf.forEachIndexed { i, col -> colY[col] += heights[i] + gap }
+        val totalH = ((colY.maxOrNull() ?: gap) - gap).coerceAtLeast(0)
+
+        layout(maxW, totalH) {
+            val y = IntArray(cols)
+            colOf.forEachIndexed { i, col ->
+                val x = col * (slotWidth + gap)
+                placeables[i].forEach { p -> p.place(x = x, y = y[col]) }
+                y[col] += heights[i] + gap
+            }
+        }
+    }
 }

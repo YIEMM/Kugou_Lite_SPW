@@ -167,4 +167,42 @@ class SaltControlsTest {
         val (_, a0) = deletionOutcome(0)
         assertTrue(a0, "旧目录为空时删除目标已达成，应应用目录变更")
     }
+
+    // ------------------------------------------------------------ 瀑布流纯函数（用户需求：设置分组卡片自适应 1~2 列）
+
+    /** 列数判定：宽度达到阈值出 2 列，否则（含负数/零宽防御）单列。 */
+    @Test
+    fun `瀑布流列数按宽度自适应`() {
+        assertEquals(1, masonryColumnCount(0, 100))
+        assertEquals(1, masonryColumnCount(-1, 100))
+        assertEquals(1, masonryColumnCount(99, 100))
+        assertEquals(2, masonryColumnCount(100, 100), "恰好达到阈值即出两列")
+        assertEquals(2, masonryColumnCount(801, 640))
+    }
+
+    /** 分配：空输入返回空；单列全进第 0 列。 */
+    @Test
+    fun `瀑布流分配_空与单列`() {
+        assertEquals(emptyList(), assignMasonryColumns(emptyList(), 2))
+        assertEquals(listOf(0, 0, 0), assignMasonryColumns(listOf(1, 2, 3), 1))
+    }
+
+    /** 经典瀑布流：每张卡进当前最矮的列（[100,50,30] → 0/1/1，右列 80 仍矮于左列 100）。 */
+    @Test
+    fun `瀑布流分配_进最矮列`() {
+        assertEquals(listOf(0, 1, 1), assignMasonryColumns(listOf(100, 50, 30), 2))
+    }
+
+    /** 平局取最左列（两列同高时新卡进左列，保证结果确定性）。 */
+    @Test
+    fun `瀑布流分配_平局取左`() {
+        assertEquals(listOf(0, 1, 0), assignMasonryColumns(listOf(50, 50, 10), 2))
+    }
+
+    /** 防御：columns<1 按单列处理，不抛异常；列数多于卡片数时各自占一列。 */
+    @Test
+    fun `瀑布流分配_防御`() {
+        assertEquals(listOf(0, 0), assignMasonryColumns(listOf(1, 2), 0))
+        assertEquals(listOf(0, 1), assignMasonryColumns(listOf(10, 20), 5))
+    }
 }
