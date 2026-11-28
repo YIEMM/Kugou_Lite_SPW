@@ -287,9 +287,35 @@ private const val QUEUE_FILL_AHEAD = 3
             // 缩短后 idx 仍按原列表算，一旦中间有条目被过滤，下标就指向另一首歌
             // —— 表现为「切歌后播的不是点的那首」或无声。
             val kept = BooleanArray(songs.size)
+            // G20（用户反馈「还是弹未载入歌曲」）：建队时**同步**预解析下一首
+            // （idx+1，自动连播目标）的取流+ensureLocal——宿主自动切过去时 path
+            // 已就绪，不再弹「未载入歌曲」。只多 1 次请求（该首本来就是预载/补齐
+            // 的第一顺位）；失败不阻塞建队，照旧走后台补齐。
+            val nextIdx = idx + 1
+            var preResolvedNext: String? = null
+            if (nextIdx < songs.size && cachedLocalPath(songs[nextIdx]) == null) {
+                runCatching {
+                    val ns = songs[nextIdx]
+                    val stream = resolveStream(ns)
+                    if (stream != null) {
+                        val lrc = runCatching {
+                            cn.spw.kugou.lite.sidecar.KugouApi.lyricByHash(
+                                cn.spw.kugou.lite.sidecar.KugouApi.lyricKeyFor(ns.hash, ns.albumAudioId), ns.title, ns.singer,
+                            )
+                        }.getOrNull()
+                        preResolvedNext = AudioCache.ensureLocal(ns, stream, lrc)?.absolutePath ?: stream.url
+                    }
+                }.onFailure {
+                    Diag.info(TAG, "下一首预解析失败（后台将正路补齐）：${it.javaClass.simpleName}")
+                }
+            }
             val items = songs.mapIndexed { i, s ->
                 val trackId = buildTrackId(s)
-                val path = if (i == idx) currentPath else cachedLocalPath(s) ?: ""
+                val path = when {
+                    i == idx -> currentPath
+                    i == nextIdx && preResolvedNext != null -> preResolvedNext
+                    else -> cachedLocalPath(s) ?: ""
+                }
                 newMediaItem(s, trackId, path).also { kept[i] = it != null }
             }.filterNotNull()
 
@@ -444,10 +470,17 @@ private const val QUEUE_FILL_AHEAD = 3
             //
             // 真正取不到地址的曲目由 removeFromQueue 在失败时剔除，
             // 但只对这几首做，避免打爆线程池。
-            val from = (skipIndex + 1).coerceAtMost(songs.size)
-            val to = (from + QUEUE_FILL_AHEAD).coerceAtMost(songs.size)
+            // G20：补齐顺序按「距当前下标的环距」升序（邻位优先，含前向回跳
+            // 方向），替代原先只向后看的线性窗口——用户跳出前向窗口再跳回时，
+            // 回跳目标的 path 早已排上补齐。总量不变（QUEUE_FILL_AHEAD 上限），
+            // 不增加频控风险。
+            val candidates = QueueFillOrder.byRingDistance(
+                current = skipIndex,
+                length = songs.size,
+                candidates = (0 until songs.size).filter { it != skipIndex },
+            ).take(QUEUE_FILL_AHEAD)
             val dead = ArrayList<Song>()
-            for (i in from until to) {
+            for (i in candidates) {
                 val s = songs[i]
                 // 已命中本地缓存的曲目 path 本来就正确，不再重复取流下载。
                 if (cachedLocalPath(s) != null) continue
@@ -475,7 +508,7 @@ private const val QUEUE_FILL_AHEAD = 3
             if (dead.isNotEmpty()) {
                 removeFromQueue(ctrl, dead)
             }
-            Diag.info(TAG, "队列 path 补齐完成（本次 ${to - from} 首，剔除 ${dead.size} 首不可播）")
+            Diag.info(TAG, "队列 path 补齐完成（本次 ${candidates.size} 首，剔除 ${dead.size} 首不可播）")
         }, "kugou-lite-queue-fill").apply {
             isDaemon = true
             priority = Thread.MIN_PRIORITY
