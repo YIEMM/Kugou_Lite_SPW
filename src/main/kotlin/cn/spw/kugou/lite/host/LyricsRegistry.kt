@@ -26,6 +26,21 @@ object LyricsRegistry {
     /** trackId → 纯文本逐行 LRC（供宿主解析）。 */
     private val byId = ConcurrentHashMap<String, String>()
 
+    /**
+     * trackId → **原始**歌词文本（KRC 原文，未转增强 LRC）。
+     *
+     * ## 为什么要单独存一份
+     *
+     * [byId] 里必须存增强 LRC（宿主逐字高亮要吃厘秒标记），而 AMLL 桥要吃
+     * **原始 KRC**（毫秒词元，TtmlCodec.fromKrc 直出毫秒级 TTML；拿增强 LRC
+     * 去转会退化成 fromLrc 分支，每个词被压到 10ms 精度，逐字高亮肉眼可见偏）。
+     *
+     * 早期桥的入口只有 [put]（当场拿到 raw，随用随走），所以不需要这份缓存。
+     * 加投喂门禁后，投喂点分散到 [put] 与 [markCurrent] 两处，[markCurrent]
+     * 手上只有 trackId，回头取 raw 时 [byId] 已被转成增强 LRC —— 因此必须留原件。
+     */
+    private val rawById = ConcurrentHashMap<String, String>()
+
     /** 已确认「这首没有歌词」的 id，避免等待者空等到超时。 */
     private val noLyrics = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -55,6 +70,8 @@ object LyricsRegistry {
         } else raw
         if (text.isNotBlank()) {
             byId[trackId] = text
+            // 留一份原件：补投喂路径（markCurrent）回头取 raw 时只能靠它。
+            rawById[trackId] = raw.trim()
             noLyrics.remove(trackId)
             wakeAll()
             // AMLL into SPW 桥：把**原始歌词**（KRC 原文）投给 AMLL 的 JMX 接收器。
@@ -73,8 +90,39 @@ object LyricsRegistry {
             // 抛异常……任何一种都只与 AMLL 有关，**绝不能**让它冒泡把宿主直投链路
             // 打断（R5/R6 的红线前提是「普通歌词必须照常」）。而且必须放在
             // byId 写入与 wakeAll 之后：即便 offer 出问题，宿主该拿到的歌词已经在了。
-            runCatching { AmllBridge.offer(trackId, raw) }
+            //
+            // ## 为什么必须判「是不是当前曲目」
+            //
+            // 真机缺陷（2026-11-28）：这里早期无条件 offer，但 put 不只在切歌时
+            // 调用 —— PlaybackBridge 建完队列后会**后台批量预取**整条队列的歌词，
+            // 每次预取完成都 put，每次 put 都覆盖桥的 selection。于是 selection
+            // 变成「最后一个预取完成的曲目」，与宿主在播什么无关：
+            //
+            //     17:25:59 [cache] 已缓存 30C94AE2...-flac.flac  ← 当前曲目，先完成
+            //     17:26:01 [cache] 已缓存 AE1A3D1E...-flac.flac  ← 预取
+            //     17:26:04 [cache] 已写入逐字歌词 573A19A2...-flac.lrc ← 预取，最后
+            //     17:27:37 [amll] 已切歌，暂不提交：
+            //              选择=kugou-573A19A2... 当前=kugou-30C94A...
+            //
+            // 桥的 R5 精确校验正确地拒绝了提交，但没有机制把 selection 纠正回
+            // 当前曲目，于是**一次都没投喂成功**（真机「已提交 TTML」累计 0 次）。
+            //
+            // 门禁放在这里而不是桥内部：桥只能做「selection 与 identity 比对」，
+            // 它无从判断选择本身是否合理；而「哪首是当前曲目」只有注册表知道。
+            if (trackId == currentTrackId) feedBridge(trackId)
         }
+    }
+
+    /**
+     * 把某曲的原始歌词投给 AMLL 桥（fail-safe：任何异常都不许冒泡）。
+     *
+     * 独立的动机：投喂点现在有两处（[put] 与 [markCurrent]），两处都必须
+     * fail-safe —— 它们跑在宿主切歌回调线程上，AMLL 的任何问题都绝不能
+     * 打断宿主直投链路（R5/R6 的红线前提是「普通歌词必须照常」）。
+     */
+    private fun feedBridge(trackId: String) {
+        val raw = rawById[trackId] ?: return
+        runCatching { AmllBridge.offer(trackId, raw) }
     }
 
     /**
@@ -137,8 +185,29 @@ object LyricsRegistry {
      */
     internal fun current(): String? = get(currentTrackId)
 
-    /** 队列换歌时更新当前曲目。 */
+    /**
+     * 队列换歌时更新当前曲目，并**补投喂**该曲已在表里的歌词。
+     *
+     * ## 为什么必须补投喂
+     *
+     * 加投喂门禁（[put] 只在 trackId == currentTrackId 时投）之后，一条正常
+     * 路径会被挡死：**歌词常在成为当前曲目之前就到**——
+     *
+     * - 队列预取：整条队列的歌词在建队列时就下载登记好了；
+     * - 缓存命中：backfillMetadata 在 bind 之前补登记；
+     * - 切歌抢跑：[TrackWatcher] 的 ensureLyricsReady 与 markCurrent 谁先谁后
+     *   并不固定（网络快则 put 先，慢则 markCurrent 先）。
+     *
+     * 这些情况下 put 发生时 currentTrackId 还不是它，门禁不放行；等真的切到
+     * 这首时，put 早已过去，再没有人调 offer —— 表现为「预取过的歌永远不投喂」。
+     *
+     * 所以在切换当前曲目时补一刀。它同时保证了另一件事：用户在队列里来回
+     * 切歌时，每次切回都有一次新的 offer，桥的 revision 抬升，会重新投喂。
+     *
+     * fail-safe：[feedBridge] 内部 runCatching，本方法跑在宿主切歌回调线程上。
+     */
     fun markCurrent(trackId: String) {
         currentTrackId = trackId
+        if (trackId.isNotBlank()) feedBridge(trackId)
     }
 }

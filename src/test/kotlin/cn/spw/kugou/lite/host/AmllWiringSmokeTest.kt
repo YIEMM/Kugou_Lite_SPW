@@ -117,6 +117,9 @@ class AmllWiringSmokeTest {
         val record = Recorder()
         installTtml(record)
         identity = HostIdentity("kugou-SMOKE1", "C:\\cache\\smoke.flac")
+        // 门禁前提：put 只对「当前曲目」投喂（预取污染修复，见 AmllCurrentGatingTest）。
+        // 这里显式把它标成当前曲目，本用例要验的是接线本身，不是门禁。
+        LyricsRegistry.markCurrent("kugou-SMOKE1")
 
         LyricsRegistry.put("kugou-SMOKE1", krc)
 
@@ -155,6 +158,8 @@ class AmllWiringSmokeTest {
         val record = Recorder()
         installTtml(record)
         identity = HostIdentity("kugou-SMOKE2", "/m/smoke.flac")
+        // 同上：显式声明当前曲目，绕开门禁，专注验证 raw KRC 透传。
+        LyricsRegistry.markCurrent("kugou-SMOKE2")
 
         LyricsRegistry.put("kugou-SMOKE2", krc)
         awaitTrue("应提交 TTML") { record.submits.isNotEmpty() }
