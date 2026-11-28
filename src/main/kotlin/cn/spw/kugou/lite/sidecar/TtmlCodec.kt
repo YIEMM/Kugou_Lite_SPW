@@ -40,14 +40,86 @@ object TtmlCodec {
     /** LRC 行时间戳：[mm:ss.xx] / [mm:ss] / [mm:ss.xxx]，一行可重复多个。 */
     private val LRC_TIME = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
 
-    /** 增强 LRC 的 <mm:ss.xx> 逐字标记（行级模式下剥成纯文本）。 */
-    private val ENHANCED_WORD = Regex("""<\d{1,2}:\d{2}\.\d{1,3}>""")
+    /**
+     * 增强 LRC 的逐字标记（行级模式下从正文里剥掉）。
+     *
+     * ## 为什么小数部分是可选的
+     *
+     * 宿主自产的增强 LRC 永远是 `<mm:ss.xx>`——[KrcLyrics.formatTimeInner] 写死了
+     * `%02d:%02d.%02d`，小数必在。真机 6 个缓存 .lrc 共 2492 个词元**全部**带小数，
+     * 无小数形态 0 例。
+     *
+     * 但外部来源（用户手放的 .lrc、Lyrico 那套写入器）会产出 **`<mm:ss>` 无小数**形态，
+     * 例如 `[00:00:01]<00:00:01>1<00:00:02>2<00:00:03>3<00:00:04>4<00:00:05>`。
+     * 旧正则强制要求 `\.\d{1,3}`，匹配不上这类词元 → 整串标记被当成歌词正文输出，
+     * 用户看到的就是 `<00:00:01>1<00:00:02>2…` 这行原始标记（实测复现）。
+     *
+     * 所以小数部分必须可省略；同时支持毫秒（3 位）与厘秒（2 位）的既有形态不变。
+     */
+    private val ENHANCED_WORD = Regex("""<(?:\d{1,2}:)?\d{1,3}:\d{2}(?:\.\d{1,3})?>""")
 
     /** 逐字词 / 整行内容的输出单元。 */
     private data class Word(val startMs: Long, val endMs: Long, val text: String)
 
     /** 行级输出单元。 */
     private data class Line(val startMs: Long, val endMs: Long, val words: List<Word>, val lineIndex: Int)
+
+    /**
+     * LRC 收集阶段的一条：行起点 + 纯文本正文 + 该行的逐字单元。
+     *
+     * [cells] 为空表示这行没有词元（普通 LRC / 纯文本译文行），按整行一个 span 输出；
+     * 非空时按逐字 span 输出，元素是 (绝对时刻ms, 文本)。
+     */
+    private data class Entry(
+        val startMs: Long,
+        val text: String,
+        val cells: List<Pair<Long, String>>,
+    )
+
+    /**
+     * 解析 LRC 时间戳为绝对毫秒。
+     *
+     * 入参既可能是行首的 `[mm:ss.xx]` 方括号（[LRC_TIME] 的 match），也可能是正文里的
+     * `<mm:ss.xx>` 词元尖括号——两种壳都要剥掉再解析。
+     *
+     * 小数位口径：2 位是**厘秒**（×10ms，`[00:12.34]` → 340ms），3 位是毫秒，
+     * 1 位按十分之一秒（×100ms），无小数即 0。
+     */
+    private fun lrcStampMs(token: String): Long {
+        val inner = token.trim('[', ']', '<', '>')
+        // 支持两种段数：
+        //   MM:SS[.xx]         —— 宿主增强 LRC 与标准 LRC
+        //   HH:MM:SS[.xx]      —— Lyrico 那套写入器（用户给的样例就是这种）
+        val colonParts = inner.substringBefore('.').split(':')
+        val mm = when (colonParts.size) {
+            3 -> colonParts[0].toLongOrNull() ?: 0L
+            2 -> colonParts[0].toLongOrNull() ?: 0L
+            else -> 0L
+        }
+        val secText: String
+        val min: Long
+        if (colonParts.size >= 3) {
+            // HH:MM:SS：第一段当小时，第二段当分
+            min = mm * 60 + (colonParts[1].toLongOrNull() ?: 0L)
+            secText = colonParts[2]
+        } else if (colonParts.size == 2) {
+            min = mm
+            secText = colonParts[1]
+        } else {
+            min = 0L
+            secText = colonParts.firstOrNull() ?: "0"
+        }
+        val sec = secText.toLongOrNull() ?: 0L
+        val fracRaw = inner.substringAfter('.', "")
+        // 两位是厘秒（×10ms），三位是毫秒；无小数即 0。
+        val frac = when (fracRaw.length) {
+            0 -> 0L
+            1 -> fracRaw.toLongOrNull()?.times(100) ?: 0L
+            2 -> fracRaw.toLongOrNull()?.times(10) ?: 0L
+            else -> fracRaw.take(3).toLongOrNull() ?: 0L
+        }
+        return min * 60_000 + sec * 1_000 + frac
+    }
 
     /**
      * 把原始歌词文本（KRC 或 LRC）转成 TTML；无有效行返回 null。
@@ -123,20 +195,35 @@ object TtmlCodec {
 
     private fun fromLrc(lrc: String): String? {
         // 一行可能带多个时间戳（[mm:ss][mm:ss]文本）：每个时间戳各产出一条行。
-        val entries = ArrayList<Pair<Long, String>>()
+        val entries = ArrayList<Entry>()
         for (rawLine in lrc.lineSequence()) {
             val t = rawLine.trim()
             val matches = LRC_TIME.findAll(t).toList()
             if (matches.isEmpty()) continue
             val last = matches.last()
-            val content = ENHANCED_WORD.replace(t.substring(last.range.last + 1), "").trim()
+            val bodyRaw = t.substring(last.range.last + 1)
+
+            // 先按词元切出逐字单元；没有词元就是普通整行 LRC。
+            // 词元时间是**绝对时刻**（Lyrico 与宿主增强 LRC 口径一致），不是行内偏移。
+            val cells = ArrayList<Pair<Long, String>>()
+            val wordMatches = ENHANCED_WORD.findAll(bodyRaw).toList()
+            for ((idx, wm) in wordMatches.withIndex()) {
+                val textStart = wm.range.last + 1
+                val textEnd = if (idx + 1 < wordMatches.size) wordMatches[idx + 1].range.first else bodyRaw.length
+                val text = if (textStart < textEnd) bodyRaw.substring(textStart, textEnd) else ""
+                cells.add(lrcStampMs(wm.value) to text)
+            }
+            // 正文纯文本 = 剥掉全部词元标记后的内容（用于「有没有字」的判定与译文行识别）。
+            val content = ENHANCED_WORD.replace(bodyRaw, "").trim()
             if (content.isEmpty()) continue
+
+            // 词元文本拼起来必须与剥标记后的正文一致，否则这行不是「词元 + 文本」结构
+            // （例如正文里本来就有 < > 之类），退回整行模式，避免把字吃掉。
+            val wordsText = cells.joinToString("") { it.second }
+            val usableCells = if (wordsText.trim() == content) cells else emptyList()
+
             for (m in matches) {
-                val min = m.groupValues[1].toLongOrNull() ?: continue
-                val sec = m.groupValues[2].toLongOrNull() ?: 0L
-                // 2 位小数是厘秒（120ms），3 位是毫秒——padEnd(3) 统一口径。
-                val frac = m.groupValues[3].padEnd(3, '0').take(3).toLongOrNull() ?: 0L
-                entries.add(min * 60_000 + sec * 1_000 + frac to content)
+                entries.add(Entry(lrcStampMs(m.value), content, usableCells))
             }
         }
         if (entries.isEmpty()) return null
@@ -144,7 +231,7 @@ object TtmlCodec {
         // 稳定排序：多时间戳行展开后保持原有先后。同一时间戳内「谁先出现」
         // 靠这个稳定性决定——KrcLyrics.toEnhancedLrc 正是「原文行在前、
         // 译文行紧随其后」，排序不稳定就会把主副文本认反。
-        val sorted = entries.sortedBy { it.first }
+        val sorted = entries.sortedBy { it.startMs }
 
         // ------------------------------------------------------------------
         // 为什么要按时间戳归并（R6 留下的伤疤，务必别再拆开）
@@ -172,23 +259,28 @@ object TtmlCodec {
         // ------------------------------------------------------------------
 
         /** 同一时间戳归并后的一组：第一条为正文，其余为行内译文（按出现顺序）。 */
-        data class Group(val ts: Long, val mainText: String, val subTexts: List<String>)
+        data class Group(
+            val ts: Long,
+            val mainText: String,
+            val cells: List<Pair<Long, String>>,
+            val subTexts: List<String>,
+        )
 
         val groups = ArrayList<Group>()
         var i = 0
         while (i < sorted.size) {
-            val ts = sorted[i].first
-            val mainText = sorted[i].second
+            val ts = sorted[i].startMs
+            val mainText = sorted[i].text
             val subs = ArrayList<String>()
             var j = i + 1
-            while (j < sorted.size && sorted[j].first == ts) {
-                val sub = sorted[j].second
+            while (j < sorted.size && sorted[j].startMs == ts) {
+                val sub = sorted[j].text
                 // 与正文一字不差（同一句被重复打了两个相同时间戳）不算译文，
                 // 否则内容会在行内凭空出现第二遍。
                 if (sub != mainText) subs.add(sub)
                 j++
             }
-            groups.add(Group(ts, mainText, subs))
+            groups.add(Group(ts, mainText, sorted[i].cells, subs))
             i = j
         }
 
@@ -200,11 +292,32 @@ object TtmlCodec {
             // 撞上同 ts 的译文行，把正文行压成零时长（见上面的说明）。
             // 末行 +3000ms（上游 parseLrc 同款兜底）。
             val end = if (idx + 1 < groups.size) groups[idx + 1].ts else g.ts + 3_000
-            lines.add(Line(g.ts, end, listOf(Word(-1L, -1L, g.mainText)), lines.size))
+
+            // 有词元 → 逐字 span；无词元 → 整行一个无时间 span（原行为不变）。
+            val words: List<Word> = if (g.cells.isEmpty()) {
+                listOf(Word(-1L, -1L, g.mainText))
+            } else {
+                // 时间边界规则与 fromKrc 一致：每个词元的 end 取「下一个词元的起点」，
+                // 末**可见**词按行尾收。行尾孤立标签（只有时间戳、其后无文本）
+                // 因此只贡献下界、自己不产出 span —— 这正是「孤立标签参与边界计算
+                // 但不产生空 span」的实现点（用户样例 <00:00:04>4<00:00:05>）。
+                g.cells.mapIndexedNotNull { ci, (start, text) ->
+                    if (text.isEmpty()) {
+                        null
+                    } else {
+                        val nextStart = g.cells.getOrNull(ci + 1)?.first
+                        Word(start, nextStart ?: end, text)
+                    }
+                }
+            }
+            lines.add(Line(g.ts, end, words, lines.size))
             // 增强 LRC 正常只有一条译文；若同一 ts 上还堆了多条（异常输入），
             // 按出现顺序用空格连成一段，避免丢内容。
             translation.add(g.subTexts.joinToString(" "))
         }
+        // 时间模式恒为 "Line"：宿主与上游都按「LRC = 行级」读这份输出，
+        // 逐字 span 是否存在由 span 上有没有 begin 表达，不由 timing 属性表达。
+        // （早期这里若按「有没有词元」翻转成 Word，会把普通 LRC 的根属性改坏。）
         return render(lines, "Line", translation, emptyList())
     }
 

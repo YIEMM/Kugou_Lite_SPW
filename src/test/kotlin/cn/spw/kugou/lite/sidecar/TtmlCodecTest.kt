@@ -161,8 +161,14 @@ class TtmlCodecTest {
         assertEquals("愛舐め上手", lineSpan.textContent)
         assertTrue(!lineSpan.hasAttribute("begin") && !lineSpan.hasAttribute("end"), "行级 span 不带时间")
 
-        // 增强 LRC 的 <mm:ss.xx> 逐字标记应剥除，只留纯文本
-        assertEquals("いや", contentSpans(ps[2]).single().textContent)
+        // 带词元的行：词元被切成逐字 span（不再是「剥标记后塞一个整行 span」）。
+        // 这是 Task 3 之后的语义：LRC 行里的 <mm:ss.xx> 词元是真实的逐字时间，
+        // 直接丢掉等于浪费信息；切成逐字 span 才能让 AMLL 逐字高亮。
+        // 断言拼回整行文本不变，且每个 span 都带时间轴。
+        val wordSpans = contentSpans(ps[2])
+        assertEquals("いや", wordSpans.joinToString("") { it.textContent }, "逐字文本拼回整行应不变")
+        assertTrue(wordSpans.size >= 2, "带词元的行应切成多个逐字 span，实际=" + wordSpans.size)
+        assertTrue(wordSpans.all { it.hasAttribute("begin") }, "逐字 span 必须各带 begin")
     }
 
     // ---------------------------------------------------------------- 用例 4
@@ -270,12 +276,12 @@ class TtmlCodecTest {
         assertTrue(duration > 1L, "主行不得被压成零时长（上游 TtmlReader 的 maxOf(start+1, end) 会兜底成 1ms）")
 
         // 正文 span = 剥掉 <mm:ss.cc> 词元后的原文
-        assertEquals("不小心", contentSpans(ps[0]).single().textContent)
+        assertEquals("不小心", contentSpans(ps[0]).joinToString("") { it.textContent })
 
         // 末行（15.000）仍是起点 + 3000ms 兜底
         assertEquals("00:00:15.000", ps[1].getAttribute("begin"))
         assertEquals("00:00:18.000", ps[1].getAttribute("end"))
-        assertEquals("想", contentSpans(ps[1]).single().textContent)
+        assertEquals("想", contentSpans(ps[1]).joinToString("") { it.textContent })
     }
 
     // ---------------------------------------------------------------- 用例 9
@@ -362,4 +368,51 @@ class TtmlCodecTest {
         // 时间戳重复但内容相同的同一句不得被当成译文。
         assertTrue(ps.all { roleSpan(it, "x-translation") == null }, "多时间戳展开不得产出译文 span")
     }
+
+    // ---------------------------------------------------------------- 用例 13
+
+    /**
+     * 行尾孤立标签（Lyrico 规则，用户给的样例）：
+     * `[00:00:01]<00:00:01>1<00:00:02>2<00:00:03>3<00:00:04>4<00:00:05>`
+     *
+     * 最后一个词元 `<00:00:05>` **后面没有任何文本**（孤立标签）。它必须
+     * **参与时间边界计算**，但**不得输出成空 span**（空 span 会把逐字高亮的
+     * 最后一格清空，AMLL 端也会多一个无内容节点）。
+     *
+     * 本用例只锁「不产生空 span」；末可见词 end 的取值由用例 14 单独锁定。
+     */
+    @Test
+    fun `行尾孤立标签不产生空 span`() {
+        val lrc = "[00:00:01]<00:00:01>1<00:00:02>2<00:00:03>3<00:00:04>4<00:00:05>"
+
+        val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")))
+        assertEquals(1, ps.size, "只有一行，应只产出一个 <p>")
+
+        val texts = contentSpans(ps[0]).map { it.textContent }
+        assertEquals(listOf("1", "2", "3", "4"), texts, "孤立标签不得变成空文本 span")
+        assertTrue(texts.none { it.isBlank() }, "任一 span 都不得为空文本")
+    }
+
+    // ---------------------------------------------------------------- 用例 14
+
+    /**
+     * 行尾孤立标签的时间边界：上一**可见**词 "4" 的 end 必须延伸到孤立标签
+     * 起点（5.000），不能停在 4 的 duration 上——否则逐字高亮在 4s~5s 之间空窗。
+     */
+    @Test
+    fun `行尾孤立标签：末可见词的 end 延伸到孤立标签起点`() {
+        val lrc = "[00:00:01]<00:00:01>1<00:00:02>2<00:00:03>3<00:00:04>4<00:00:05>"
+
+        val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")))
+        val spans = contentSpans(ps[0])
+
+        val last = spans.last()
+        assertEquals("4", last.textContent)
+        assertEquals(
+            "00:00:05.000",
+            last.getAttribute("end"),
+            "末可见词 4 的 end 应延伸到孤立标签起点 5.000",
+        )
+    }
 }
+
