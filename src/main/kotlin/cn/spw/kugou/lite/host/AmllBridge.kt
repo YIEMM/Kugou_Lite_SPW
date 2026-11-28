@@ -151,6 +151,19 @@ object AmllBridge : AutoCloseable {
     /** 接收器已接受的内容快照。 */
     private data class Pushed(val trackId: String, val audioPath: String, val revision: Long)
 
+    /**
+     * 已被接收器明确拒绝过的「版本」，用于避免每轮重试轰炸。
+     *
+     * 为什么需要它：worker 是 500ms 一轮的循环，而 `already` 去重只在**提交成功**时
+     * 才记 Pushed。一旦 AMLL 持续拒绝（例如上游 currentIdentity 恒 null），
+     * 每轮都会重新调一次 selectLyrics —— 真机实测 1.5 秒内就打了 8 次。
+     * 那是无意义的上游调用，也会把日志刷满。
+     *
+     * 记 revision 而不是 trackId：同一首歌拿到新歌词（revision 变了）仍应重试，
+     * 只有「同一份内容被拒过」才跳过。
+     */
+    private var rejected: Pair<String, Long>? = null
+
     // ------------------------------------------------------------ 公共 API（Task 3 冻结契约）
 
     /**
@@ -312,6 +325,10 @@ object AmllBridge : AutoCloseable {
         val already = pushed != null && pushed.revision == selected.revision && pushed.audioPath == identity.audioPath
         if (already) return
 
+        // 这一版已被拒过就不再试：worker 每 500ms 一轮，不拦就是每轮一次上游调用。
+        // 只有 revision 变了（同一首歌拿到新歌词）或换了曲目才重新尝试。
+        if (rejected == selected.trackId to selected.revision) return
+
         val ttml = runCatching { TtmlCodec.toTtml(selected.raw) }.getOrNull()
         if (ttml.isNullOrBlank()) {
             // 转不出有效行（纯文本 / 无时间戳 / 解析失败）：不提交，也不重试轰炸。
@@ -327,18 +344,49 @@ object AmllBridge : AutoCloseable {
             SIG_TTML,
         )
         if (!accepted) {
-            // 返回 false：AMLL 拒绝（不是当前歌 / 参数越界 / 正在停用）。保留普通歌词流程，
-            // 不重试轰炸——下一轮若身份或选择变了自然会重新尝试。
-            // path 必须一起打：AMLL 的 TrackIdentity.matches 不只看 id，还看 path。
-            // 真机若「选择==当前」却仍被拒收，十有八九是两边 path 有一个为空或不等
-            // （AMLL 侧取宿主 media.path，我们传队列里取到的 path）。
-            Diag.debug(
-                TAG,
-                "AMLL 拒收 TTML（$operation）：id=${selected.trackId} " +
-                    "我方path=${identity.audioPath.describePath()}" +
-                    " TTML长度=${ttml.length}",
+            // 兜底第一招：真实 path 被拒时，改投空 path 再试一次。
+            //
+            // 理由：AMLL 的 TrackIdentity.matches 在「两端 path 都为空」时只比 id。
+            // 若 AMLL 侧当前曲目身份的 path 恰好是空串（它取宿主 media.path，而某些
+            // 宿主路径下该字段可能就是空），那么我方传真实 path 会命中
+            //   if (path.isBlank() || other.path.isBlank()) return 两边都空 && id 相等
+            // 这条分支并判 false；改投空 path 反而能通过。
+            //
+            // 但若 AMLL 侧 currentIdentity() 根本是 null（getCurrentMediaItem 拿不到曲目），
+            // 短路在 ?. 上，matches 压根没被调用，投空 path 同样无效 —— 那种情况只能等上游修。
+            //
+            // 真机日志会同时出现两条不同的拒绝记录，据此区分是哪种情况：
+            //   只拒绝真实 path、随后提交成功 → AMLL 侧 path 为空，本兜底生效；
+            //   两条都拒绝                    → AMLL 侧 current 为 null，属上游缺陷。
+            val retriedEmpty = invoke(
+                server, ttmlName, operation,
+                arrayOf<Any>(selected.trackId, "", ttml, 0L),
+                SIG_TTML,
             )
-            return
+            if (retriedEmpty) {
+                Diag.debug(
+                    TAG,
+                    "AMLL 接受空 path 兜底（$operation）：id=${selected.trackId} " +
+                        "（原 path 被拒，说明 AMLL 侧当前曲目 path 为空）",
+                )
+            } else {
+                // 真实 path 与空 path 都被拒。两种可能：
+                //   a) AMLL 侧 currentIdentity() 为 null（getCurrentMediaItem 拿不到曲目），
+                //      matches 根本没被调用 —— 上游缺陷，本地无解；
+                //   b) TTML 解析失败或 offset 越界 —— 已逐条排除，但保留日志以防回归。
+                // 不重试轰炸：下一轮若身份或选择变了自然会重新尝试。
+                Diag.debug(
+                    TAG,
+                    "AMLL 拒绝真实 path 与空 path（$operation）：id=${selected.trackId} " +
+                        "我方path=${identity.audioPath.describePath()}" +
+                        " TTML长度=${ttml.length}" +
+                        "（两条都拒 = AMLL 侧 currentIdentity 为 null，属上游缺陷）",
+                )
+                // 记下这一版，后续轮次不再重试（见 rejected 字段的说明）。
+                rejected = selected.trackId to selected.revision
+                return
+            }
+            rejected = null
         }
         Diag.debug(TAG, "已提交 TTML（$operation）：${selected.trackId} 长度=${ttml.length}")
 
