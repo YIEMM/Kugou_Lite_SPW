@@ -598,6 +598,17 @@ internal fun playSongsFromQueue(
     onUnplayable: ((Song, String) -> Unit)? = null,
 ) {
     val song = queue.getOrNull(index) ?: return
+    // D3（真机缺陷 2026-11-28）：同一次点击被 Compose 重组触发两次回调
+    // （21:52:36.058 与 .188 两条「点歌」日志），两条流水线并发跑：重复取流、
+    // 重复下载 24MB、并发收尾互相删文件、重复建队。窗口内重复调用直接忽略。
+    // 签名用首尾 hash + 尺寸 + 下标：同歌单同位置的重复点击才互斥，
+    // 不同歌单/不同歌不拦。
+    val pickKey = queue.size.toString() + ":" + (queue.firstOrNull()?.hash ?: "") +
+        ":" + (queue.lastOrNull()?.hash ?: "") + ":" + index
+    if (!PickGuard.shouldProceed(pickKey)) {
+        Diag.info("[page] 忽略重复点歌回调：「${song.title}」（防抖窗口内）")
+        return
+    }
     Diag.info("[page] 点歌「${song.title}」- ${song.singer}（${index + 1}/${queue.size}）")
     ApiExec.run({ result ->
         result.onFailure { Diag.warn("[page] 播放流程异常：${it.message}") }
@@ -652,7 +663,14 @@ internal fun playSongsFromQueue(
         )
         val local = AudioCache.ensureLocal(song, stream, lrc)
         if (local == null) {
-            Diag.warn("[page] 本地缓存失败，回退 HTTP 直链")
+            // D4（真机缺陷 2026-11-28）：HTTP 直链（酷狗 CDN）有时效/防盗链，
+            // 宿主播失败会静默跳下一首，用户只看到「没播出来」。这里把
+            // 回退事实与风险显式落日志（R22），真机排查不再断链。
+            Diag.warn(
+                "[page] 本地缓存失败，回退 HTTP 直链「${song.title}」：" +
+                    "CDN 直链有时效/防盗链，宿主播放失败会静默跳歌；" +
+                    "若复现请对照 [cache] 全部地址下载失败 / 等待并发下载超时",
+            )
         }
 
         val ok = PlaybackBridge.playQueue(queue, index, { s -> KugouApi.streamUrl(s) }, local)
