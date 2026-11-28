@@ -355,8 +355,6 @@ object TrackWatcher {
         }
 
         val previous = lastHandled.get()
-        if (currentId == previous && !retrying) return
-
         val song = queueMap[currentId] ?: run {
             // **不要**在这里标记 lastHandled（N10）：
             // 早期把 lastHandled.set(currentId) 放在本检查之前，未知曲目被记为
@@ -365,6 +363,23 @@ object TrackWatcher {
             Diag.warn(TAG, "切到未知曲目 $currentId（不在已登记队列里，稍后重试）")
             return
         }
+        // G6（A-1）：元信息补登提到「同一曲目」早退**之前**，且每轮幂等覆盖。
+        // 点歌首播那首的时序是 playQueue.markCurrent → （700ms 内）本轮询：
+        // 旧代码直接 return，putMeta 永远不跑 → feedBridge 推的是全空 Snapshot
+        //（G6MetaGapTest 的根因）。幂等覆盖无副作用；已经切走（currentId!=当前）
+        // 的旧数据会被下一次真正切歌覆盖。
+        runCatching {
+            LyricsRegistry.putMeta(
+                trackId = currentId,
+                title = song.title,
+                artist = song.singer,
+                album = song.albumName.orEmpty(),
+                durationMs = song.durationSec.toLong() * 1000L,
+                coverUrl = song.coverUrl(500),
+            )
+        }
+        if (currentId == previous && !retrying) return
+
 
         lastHandled.set(currentId)
 
@@ -387,22 +402,7 @@ object TrackWatcher {
         lastBoundAt[currentId] = nowMs
 
         // 记录当前曲目，供诊断与「正在下载的曲目」判定（不参与歌词匹配）。
-        //
-        // 顺带登记元信息：markCurrent 会把曲目推给 AMLL 的 External Playback 源，
-        // 那条通道要 title/artist/duration 用于显示。取不到就留空，AMLL 允许空。
-        runCatching {
-            LyricsRegistry.putMeta(
-                trackId = currentId,
-                title = song.title,
-                artist = song.singer,
-                // album 传真实专辑名（Models.albumName）：AMLL 显示与身份计算都可能用它，
-                // 传空会让外部模式的专辑栏永远空白。
-                album = song.albumName.orEmpty(),
-                durationMs = song.durationSec.toLong() * 1000L,
-                // ①封面直供：500px http 直链（Models.coverUrl 模板替换，非 http 的脏数据返回 null）
-                coverUrl = song.coverUrl(500),
-            )
-        }
+        // 元信息登记已提前到本轮开头（G6 A-1）——同曲早退路径也需要补登。
         LyricsRegistry.markCurrent(currentId)
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")

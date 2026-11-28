@@ -80,6 +80,13 @@ object LyricsRegistry {
         coverUrl: String? = null,
     ) {
         if (trackId.isBlank()) return
+        // G6：全空登记必须忽略。metaById 的「缺失」是 publishExternal 暂缓推送
+        // 的判据；若允许 putMeta(全空) 覆盖，任何调用方传空参（测试 tearDown、
+        // 未来调用点的兜底分支）都会让缺失语义失效，外部源重新拿到全空 Snapshot。
+        // title/artist/album 全空且时长为 0 的记录没有信息量，跳过是安全的
+        //（正常补登必带真实数据；带真实数据时不判空，幂等覆盖照常）。
+        if (title.isBlank() && artist.isBlank() && album.isBlank() &&
+            durationMs <= 0L && coverUrl.isNullOrBlank()) return
         metaById[trackId] = TrackMeta(title, artist, album, durationMs, coverUrl.orEmpty())
     }
 
@@ -307,8 +314,19 @@ object LyricsRegistry {
      */
     /** @return true = 这次推送换了曲目（AMLL 需要一轮轮询才能看见新身份） */
     private fun publishExternal(trackId: String): Boolean = runCatching {
-        val isNew = AmllExternalPlayback.currentUri() != trackId
         val meta = metaById[trackId]
+        // G6（A-3，真机 2026-11-28 案）：playQueue 的 markCurrent 先于 TrackWatcher
+        // 的 putMeta 到达（点歌首播那首必然如此），此时推全空 Snapshot——title 空、
+        // durationMs=0，AMLL 端进度钳制失效外推跑飞。缺 meta 就暂缓：下一次
+        // markCurrent（TrackWatcher 轮询 700ms 内会补登并重推）自然补上。
+        val metaBlank = meta == null || (meta.title.isBlank() && meta.artist.isBlank() &&
+            meta.album.isBlank() && meta.durationMs <= 0L && meta.coverUrl.isBlank())
+        if (metaBlank) {
+            cn.spw.kugou.lite.diag.Diag.debug(
+                "LyricsRegistry", "暂缓外部播放推送（元数据未登记，等补登）：$trackId")
+            return@runCatching false
+        }
+        val isNew = AmllExternalPlayback.currentUri() != trackId
         AmllExternalPlayback.publish(
             trackId = trackId,
             title = meta?.title.orEmpty(),

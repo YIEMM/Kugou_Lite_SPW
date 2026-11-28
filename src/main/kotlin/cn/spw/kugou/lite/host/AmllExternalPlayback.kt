@@ -340,10 +340,17 @@ internal object AmllExternalPlayback {
                 playing = playing, activatedAtNanos = System.nanoTime(),
             )
         } else {
+            // G6（C2，真机 2026-11-28「点歌首播那首元数据全空」案）：同曲补推发生在
+            // meta 补登之前时（playQueue markCurrent 先于 TrackWatcher putMeta），
+            // 本次参数是空串/0。空值不得覆盖已有非空值——否则先填好的元数据被
+            // 打回空白；durationMs=0 还会让 AMLL 端位置钳制失效、进度条跑飞。
             current = previous.copy(
-                title = title, artist = artist, album = album,
-                coverUrl = coverUrl.orEmpty(),
-                durationMs = durationMs.coerceAtLeast(0), positionMs = positionMs.coerceAtLeast(0),
+                title = title.ifBlank { previous.title },
+                artist = artist.ifBlank { previous.artist },
+                album = album.ifBlank { previous.album },
+                coverUrl = coverUrl?.takeIf { it.isNotBlank() } ?: previous.coverUrl,
+                durationMs = if (durationMs > 0) durationMs else previous.durationMs,
+                positionMs = positionMs.coerceAtLeast(0),
                 playing = playing,
             )
         }
