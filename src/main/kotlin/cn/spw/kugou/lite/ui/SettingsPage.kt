@@ -96,7 +96,7 @@ fun SettingsPage() {
         slots = listOf(
             { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 常规
-        SaltGroupTitle(SettingsGroups.General)
+        MasonryGroupTitle(SettingsGroups.General)
 
         SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
@@ -162,7 +162,7 @@ fun SettingsPage() {
             } },
             { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 播放
-        SaltGroupTitle(SettingsGroups.Playback)
+        MasonryGroupTitle(SettingsGroups.Playback)
 
         SaltCard(Modifier.fillMaxWidth()) {
             Settings.Quality.entries.forEach { q ->
@@ -182,7 +182,7 @@ fun SettingsPage() {
             } },
             { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 存储
-        SaltGroupTitle(SettingsGroups.Storage)
+        MasonryGroupTitle(SettingsGroups.Storage)
 
         SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
@@ -471,7 +471,7 @@ fun SettingsPage() {
             } },
             { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 账号
-        SaltGroupTitle(SettingsGroups.Account)
+        MasonryGroupTitle(SettingsGroups.Account)
 
         SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
@@ -519,7 +519,7 @@ fun SettingsPage() {
             } },
             { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 福利
-        SaltGroupTitle(SettingsGroups.Welfare)
+        MasonryGroupTitle(SettingsGroups.Welfare)
 
         SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
@@ -547,7 +547,7 @@ fun SettingsPage() {
             } },
             { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 关于
-        SaltGroupTitle(SettingsGroups.About)
+        MasonryGroupTitle(SettingsGroups.About)
 
         SaltCard(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {

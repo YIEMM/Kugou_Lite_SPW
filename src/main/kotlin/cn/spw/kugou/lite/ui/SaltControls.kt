@@ -16,12 +16,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.io.File
 
 /**
@@ -278,6 +282,29 @@ fun SaltSwitchRow(
         trailing = {
             SaltSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
         },
+    )
+}
+
+/**
+ * 设置分组标题（自绘，瀑布流专用）。
+ *
+ * ## 为什么不再用宿主 SaltGroupTitle（ItemOuterTitle）
+ *
+ * 宿主组件自带的水平缩进（实测 ~32px+）是按「单列 + 卡片自带 padding」的旧布局
+ * 调的；瀑布流把卡片边距收进 MasonryFlow 注入后，标题缩进与卡片左缘脱节
+ * （用户反馈 2026-11-28：标题要往左挪）。自绘后缩进固定 16dp——与左列卡片边框
+ * 精确对齐（右列卡片内缘 10dp，标题凸 6dp，深色下不可辨）。
+ *
+ * 垂直尺寸同步收紧：top 16dp 维持组间呼吸感（原来靠宿主组件的大内边距），
+ * bottom 2dp 让标题贴住它引导的卡片。
+ */
+@Composable
+internal fun MasonryGroupTitle(title: String, modifier: Modifier = Modifier) {
+    val c = KugouTheme.colors
+    BasicText(
+        text = title,
+        modifier = modifier.padding(start = 16.dp, top = 16.dp, bottom = 2.dp),
+        style = TextStyle(color = c.faint, fontSize = 12.sp, fontWeight = FontWeight.Medium),
     )
 }
 
