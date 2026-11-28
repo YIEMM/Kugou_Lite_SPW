@@ -72,9 +72,11 @@ class AmllCoverVolumeTest {
         AmllExternalPlayback.publish("kugou-C3", "t", "a", "al", 1000, 0, true, coverUrl = "http://x/1.jpg")
         AmllExternalPlayback.publish("kugou-C4", "t", "a", "al", 1000, 0, true, coverUrl = "http://x/2.jpg")
         assertEquals("http://x/2.jpg", snapshot()!!["coverUrl"], "换曲必须换成新封面")
-        // 同曲二次 publish 不带 coverUrl：保持空串（元信息可能来自无封面的补登记路径）
+        // 同曲二次 publish 不带 coverUrl：G6 起空值不覆盖非空——null 语义是
+        // 「本次没有新的封面信息」，保持旧值（http://x/2.jpg）。真机时序里
+        // 补登记（putMeta 晚到）先推过带封面的值，后续 meta 缺失的重推不得清掉它。
         AmllExternalPlayback.publish("kugou-C4", "t", "a", "al", 1000, 0, true)
-        assertEquals("", snapshot()!!["coverUrl"], "同曲重复 publish 以最新值为准")
+        assertEquals("http://x/2.jpg", snapshot()!!["coverUrl"], "同曲空值补推保持旧封面（G6）")
     }
 
     // ------------------------------------------------------------ ② 音量

@@ -456,6 +456,19 @@ object AudioCache {
     }
 
     fun ensureMetadata(song: Song, audioFile: File, lyrics: String?) {
+        // G6（A-5）：缓存命中/对端复用/下载完成三个出口都汇聚到这里——顺手把
+        // 元信息登记刷新一遍（幂等覆盖）。没有这步，缓存命中歌在 AMLL 端的
+        // coverUrl 停留在点歌时刻的旧值（G12 的 hash 补搜命中后不会回流）。
+        runCatching {
+            cn.spw.kugou.lite.host.LyricsRegistry.putMeta(
+                trackId = trackIdOf(song),
+                title = song.title,
+                artist = song.singer,
+                album = song.albumName.orEmpty(),
+                durationMs = song.durationSec.toLong() * 1000L,
+                coverUrl = song.coverUrl(500),
+            )
+        }
         val ext = audioFile.extension.lowercase()
         val (coverWritten, lyricsWritten) = if (ext == "flac") {
             // FLAC：封面走 PICTURE 块、歌词内嵌 Vorbis Comment ——

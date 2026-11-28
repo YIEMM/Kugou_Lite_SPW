@@ -123,6 +123,11 @@ class AmllWiringSmokeTest {
         identity = HostIdentity("kugou-SMOKE1", "C:\\cache\\smoke.flac")
         // 门禁前提：put 只对「当前曲目」投喂（预取污染修复，见 AmllCurrentGatingTest）。
         // 这里显式把它标成当前曲目，本用例要验的是接线本身，不是门禁。
+        // G6 起 publishExternal 对 meta 缺失的曲目暂缓推送（不再推全空 Snapshot），
+        // 所以补登元信息后 markCurrent 才会建立外部身份 → 提交身份才是 external: 前缀。
+        LyricsRegistry.putMeta(
+            trackId = "kugou-SMOKE1", title = "冒烟曲", artist = "测试",
+            album = "冒烟专辑", durationMs = 60_000, coverUrl = null)
         LyricsRegistry.markCurrent("kugou-SMOKE1")
 
         LyricsRegistry.put("kugou-SMOKE1", krc)
