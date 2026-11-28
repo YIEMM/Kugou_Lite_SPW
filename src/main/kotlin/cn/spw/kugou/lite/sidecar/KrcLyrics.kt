@@ -49,6 +49,16 @@ import java.util.Locale
 object KrcLyrics {
 
     private val LINE_PATTERN = Regex("""^\[(\d+),(\d+)](.*)$""")
+
+    /**
+     * 一个逐字单元：绝对开始时间、该词持续时长、文本。
+     *
+     * 为什么要把 duration 带出来：KRC 的 `<start,dur,0>` 本来就给了词级时长，
+     * 早期实现只取 start 就把它扔了，于是行末那个「末词到何时结束」的信息永远丢失。
+     * 用户要求产出对齐 Lyrico-Plugins 的形态 —— 每行末尾补一个只有时间的结束戳，
+     * 没有 duration 就算不出那个值。
+     */
+    private data class WordCell(val startMs: Long, val durationMs: Long, val text: String)
     private val WORD_PATTERN = Regex("""<(\d+),(\d+),(\d+)>""")
     private val LANGUAGE_PATTERN = Regex("""\[language:([A-Za-z0-9+/=]+)]\s*""")
     private val KANA_PATTERN = Regex("""\[kana:[^\]]*]\s*""")
@@ -269,9 +279,23 @@ object KrcLyrics {
             val cells = parseLine(body, lineStart)
             if (cells.isNotEmpty()) {
                 out.append(formatTime(lineStart))
-                for ((absMs, word) in cells) {
-                    out.append('<').append(formatTimeInner(absMs)).append('>').append(word)
+                for (cell in cells) {
+                    out.append('<').append(formatTimeInner(cell.startMs)).append('>').append(cell.text)
                 }
+                // 行尾孤立标签：只有时间、后面不带任何文本，表示末词的结束时刻。
+                //
+                // 为什么要写：Lyrico-Plugins 等歌词源的产出是这个形态，
+                //   [00:00:01]<00:00:01>1<00:00:02>2<00:00:03>3<00:00:04>4<00:00:05>
+                // 末尾的 <00:00:05> 明确给出最后一个词持续到何时。缺了它，
+                // 播放器只能靠「下一行开始」推断，遇到行间长间隙时末词会一直亮着。
+                //
+                // KRC 本身带词级时长（<start,dur,0>），此前被丢弃，
+                // 现在用它算出末词结束 = 末词开始 + 末词时长。
+                //
+                // 注意：只在**行末**补这一个戳，不给每个词成对写 begin/end ——
+                // 那是另一种格式，会破坏宿主现有解析。
+                val last = cells.last()
+                out.append('<').append(formatTimeInner(last.startMs + last.durationMs)).append('>')
                 out.appendLine()
             }
 
@@ -313,19 +337,23 @@ object KrcLyrics {
      *
      * 例：行首 23129ms 的那一行，首字输出应是 `<00:23.13>` 而不是 `<00:00.00>`。
      */
-    private fun parseLine(body: String, lineStartMs: Long): List<Pair<Long, String>> {
+    private fun parseLine(body: String, lineStartMs: Long): List<WordCell> {
         val matches = WORD_PATTERN.findAll(body).toList()
         if (matches.isEmpty()) return emptyList()
 
-        val result = ArrayList<Pair<Long, String>>(matches.size)
+        val result = ArrayList<WordCell>(matches.size)
 
         for ((idx, wm) in matches.withIndex()) {
             val offset = wm.groupValues[1].toLongOrNull() ?: continue
+            // groupValues[2] 是该词的时长（KRC 第三个字段是 0，不用）。
+            // 早期实现把它整个丢掉了，导致行末没有任何结束时间信息，
+            // 产出形如 <00:01>你<00:02>好 —— 末词「好」没有收尾时刻。
+            val duration = wm.groupValues[2].toLongOrNull() ?: 0L
             val textStart = wm.range.last + 1
             val textEnd = if (idx + 1 < matches.size) matches[idx + 1].range.first else body.length
             val word = if (textStart < textEnd) body.substring(textStart, textEnd) else ""
             if (word.isEmpty()) continue
-            result.add((lineStartMs + offset) to word)
+            result.add(WordCell(lineStartMs + offset, duration, word))
         }
         return result
     }
