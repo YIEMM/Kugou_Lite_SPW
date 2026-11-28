@@ -97,6 +97,25 @@ private fun loadFmBatch(session: PersonalFm.Session): List<Song> {
     return fresh
 }
 
+/**
+ * 刷歌推荐会话（跨路由保留）。
+ *
+ * ## 为什么存在
+ *
+ * DiscoverPage 的组合随宿主导航切换销毁重建：详情页往返后 `remember` 的区块
+ * 批次与换一批游标全部归零，LaunchedEffect 重拉 homeDiscover(0)——区块被刷新成
+ * 新一批（用户报告 2026-11-28「从列表返回到首页」）。state 与游标提升为全局
+ * 单例后，组合销毁不再丢失；配置变更（编辑面板）不影响批次内容，无需失效。
+ */
+object DiscoverSession {
+    /** 刷歌推荐当前批次 state（全局单例，跨路由保留）。 */
+    val discover: cn.spw.kugou.lite.sidecar.MutableAsyncState<List<Song>> =
+        cn.spw.kugou.lite.sidecar.MutableAsyncState()
+
+    /** 换一批消费游标（today_play_num），与 [discover] 同生命周期。 */
+    var playNum: Int = 0
+}
+
 @Composable
 fun DiscoverPage() {
     // 每次从编辑面板返回（discoverRefresh 递增）都重新读配置，
@@ -105,13 +124,12 @@ fun DiscoverPage() {
     var fmStation by remember { mutableStateOf(config.fmStationIndex) }
     var reloadTick by remember { mutableStateOf(0) }
 
-    // 刷歌推荐消费游标（today_play_num）：上游没有 page/offset，服务端拿它排除
-    // 已推过的歌；换一批时推进（homeDiscover 的 noCache 同时绕 apicache 回放）
-    var discoverPlayNum by remember { mutableStateOf(0) }
+    // 游标在 DiscoverSession.playNum（跨路由保留），本页读写它
 
     // 5 个区块各自的 state。用 remember 保证重组不丢。
     val daily = rememberAsyncState<List<Song>>()
-    val discover = rememberAsyncState<List<Song>>()
+    // 刷歌推荐用全局会话：路由往返（详情页进出）组合销毁后批次与游标不丢
+    val discover = DiscoverSession.discover
     val newSongs = rememberAsyncState<List<Song>>()
     val newAlbums = rememberAsyncState<List<AlbumBriefState>>()
     val fm = rememberAsyncState<List<Song>>()
@@ -139,9 +157,13 @@ fun DiscoverPage() {
             daily.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
         }
         if ("discover" in visible) {
-            // 局部捕获：load 的 block 跑在后台线程，不读 Compose 状态（同 fmSession 模式）
-            val playNum = discoverPlayNum
-            discover.load { runCatching { DiscoverApi.homeDiscover(playNum) }.getOrDefault(emptyList()) }
+            if (discover.value is Async.Success) {
+                // 路由往返（详情页进出）/配置重读：批次已在会话里，直接保留，不重拉——
+                // 重拉 homeDiscover 会拿新一批，区块被刷新替代（用户报告的回归）
+            } else {
+                val playNum = DiscoverSession.playNum
+                discover.load { runCatching { DiscoverApi.homeDiscover(playNum) }.getOrDefault(emptyList()) }
+            }
         }
         if ("newSongs" in visible) {
             newSongs.load { runCatching { DiscoverApi.newSongs() }.getOrDefault(emptyList()) }
@@ -248,8 +270,8 @@ fun DiscoverPage() {
                                             // 换一批：游标推进已消费总数（服务端据此排除已推过的歌）；
                                             // 空态 consumed=0 即不推进（discoverPlayNumAfter 的空批语义）
                                             val consumed = (discover.value as? Async.Success)?.value?.size ?: 0
-                                            val playNum = discoverPlayNum + consumed
-                                            discoverPlayNum = playNum
+                                            val playNum = DiscoverSession.playNum + consumed
+                                            DiscoverSession.playNum = playNum
                                             discover.load { runCatching { DiscoverApi.homeDiscover(playNum) }.getOrDefault(emptyList()) }
                                         },
                                     )
