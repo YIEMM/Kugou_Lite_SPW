@@ -199,21 +199,32 @@ object TrackWatcher {
      * 只读：不触碰 [lastHandled] 等监听状态，可在任意线程调用。
      */
     fun currentIdentity(): HostIdentity? {
+        // 优先队列状态：它能**成对**给出 (id, path)，且那个 path 就是宿主
+        // MediaItem 里存着的、我们入队时写入的同一个字符串。AMLL 端
+        // currentIdentity 取的也是它（AmllRuntime.hostIdentityFor），两边逐字符一致，
+        // matches 才能过 normalized 比较。
+        //
+        // 关键（amll-into-spw interop/TrackIdentity.kt:14-15）：任一端 path 为空时，
+        // 必须**两端都为空**且 id 相等才匹配。所以「我们传空、对方有值」会被整条拒收 ——
+        // 不能拿空串当万能降级，必须尽量交出与宿主一致的真实 path。
+        readIdentityFromQueueState()?.let { (queueId, queuePath) ->
+            if (queueId.isNotBlank() && queuePath.isNotBlank()) return HostIdentity(queueId, queuePath)
+        }
+
+        // 队列没给出 path（非当前曲目是空占位、或队列读取失败）时，退回老路：
+        // 官方 API 那条在真机常拿不到；实在没有就交出空串，让 AMLL 走
+        // 「两端都为空」分支按 id 比对（能否通过取决于 AMLL 侧是否也为空）。
         val id = readCurrentTrackId()?.takeIf { it.isNotBlank() } ?: return null
-        // path 读不到时传空串，**不是** return null。
+        // 补 path：先试官方 API，再退回空串。
         //
-        // 依据（读 amll-into-spw 0.10.0 源码 interop/TrackIdentity.kt:14-15）：
-        //   任一端 path 为空 => 只要求「两端都为空」且「id 非空且相等」才算匹配。
-        // 即协议**允许**调用方只给 trackId。我们不能凭空造 path：宿主 MediaItem.path
-        // 是我们自己入队时塞的本地缓存路径，而 AMLL 端 currentIdentity 取的是同一个
-        // media.path（AmllRuntime.hostIdentityFor），我们自拼一个形态不同的串只会让
-        // matches 走 normalized 比较然后不等 => 整条拒收。
+        // 退回空串而不是 return null，是因为「身份读不到就整轮跳过」曾让桥
+        // 在真机上一次都没投喂成功（日志长期是「当前=无」）。交出空串至少还能走
+        // TrackIdentity 的「两端都为空 ⇒ 按 id 比对」分支。
         //
-        // 实证：宿主 WorkshopApi.playback().getCurrentMediaItem() 在真机恒返回 null
-        // （同款反射 readFromWorkshopApi 的注释已写明「常返回 null，仅作兜底」），
-        // 所以这里几乎总是空串分支。空串让 AMLL 退化成纯 id 比对，正是想要的效果。
-        val path = readCurrentAudioPath().orEmpty()
-        return HostIdentity(id, path)
+        // 注意这条分支**不保证**能过：若 AMLL 侧拿到了非空 path，它会拒收
+        // （见 interop/TrackIdentity.kt:14-15，要求两端同时为空）。所以真正的
+        // 主力是上面那段队列状态 —— 那里才能拿到与宿主逐字符一致的 path。
+        return HostIdentity(id, readCurrentAudioPath().orEmpty())
     }
 
     /**
@@ -570,7 +581,15 @@ object TrackWatcher {
     }
 
     /** 路径 1：从 PlaybackController 的队列状态里取当前曲目。 */
-    private fun readFromQueueState(): String? = try {
+    private fun readFromQueueState(): String? = readIdentityFromQueueState()?.first
+
+    /**
+     * 路径 1 的完整形态：一次取回当前曲目的 (id, path)。
+     *
+     * [readFromQueueState] 只是它的 id 投影；AMLL 桥需要 path 时用本函数。
+     * path 可能是空串（非当前曲目是空占位），照实返回。
+     */
+    private fun readIdentityFromQueueState(): Pair<String, String>? = try {
         // R21：控制器实例与 getter 走缓存（实例判等失效），不再每轮全量重跑反射。
         val (ctrl, stateFlowMethod) = queueControllerCache.resolve()
         // 与原实现一致：getPlaybackQueueState 返回 null 时在解引用处 NPE，
@@ -616,7 +635,8 @@ object TrackWatcher {
         if (currentIndex < 0) return null
 
         val entry = list.getOrNull(currentIndex) ?: return null
-        val id = extractItemId(entry)
+        val identity = extractItemIdentity(entry)
+        val id = identity?.first
         if (!reportedQueueShape) {
             reportedQueueShape = true
             Diag.info(
@@ -625,7 +645,7 @@ object TrackWatcher {
                     "entry=${entry.javaClass.name.substringAfterLast('.')} id=$id",
             )
         }
-        id
+        identity
     } catch (t: Throwable) {
         val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
         if (!reportedQueueFailure) {
@@ -649,19 +669,28 @@ object TrackWatcher {
      * 模板是固定的 `PiscesMediaItem(id='...', title='...', ...)` ——
      * 这是最稳的取 id 方式（我们从常量池里确认过这个模板）。
      */
-    private fun extractItemId(entry: Any, depth: Int = 0): String? {
+    private fun extractItemId(entry: Any, depth: Int = 0): String? =
+        extractItemIdentity(entry, depth)?.first
+
+    /**
+     * 从队列条目里挖出 `PiscesMediaItem`，一次取回 (id, path)。
+     *
+     * 结构与 [extractItemId] 一致（后者现在只是本函数的薄封装），区别是
+     * **顺带把 path 也抠出来** —— AMLL 桥要 TrackIdentity(id, path)，而 path
+     * 必须与宿主 `MediaItem.path` 逐字符一致（见 [currentIdentity]）。
+     *
+     * 队列里非当前曲目的 path 是空占位（PlaybackBridge 的 QueueIndexPolicy），
+     * 此时照实返回空串，由调用方决定怎么用。
+     */
+    private fun extractItemIdentity(entry: Any, depth: Int = 0): Pair<String, String>? {
         if (depth > 3) return null
 
-        // 1) 本身是 PiscesMediaItem：从 toString 里抠 id
+        // 1) 本身是 PiscesMediaItem：从 toString 里抠 id 与 path
         runCatching {
             val s = entry.toString()
             if (s.startsWith("PiscesMediaItem(id='")) {
-                val start = s.indexOf("id='") + 4
-                val end = s.indexOf('\'', start)
-                if (end > start) {
-                    val id = s.substring(start, end)
-                    if (id.isNotBlank()) return id
-                }
+                val id = fieldOf(s, "id")
+                if (!id.isNullOrBlank()) return id to (fieldOf(s, "path") ?: "")
             }
         }
 
@@ -671,9 +700,25 @@ object TrackWatcher {
             f.isAccessible = true
             val v = runCatching { f.get(entry) }.getOrNull() ?: continue
             if (v is String || v is Number || v is Boolean) continue
-            extractItemId(v, depth + 1)?.let { return it }
+            extractItemIdentity(v, depth + 1)?.let { return it }
         }
         return null
+    }
+
+    /**
+     * 从 `PiscesMediaItem(id='...', title='...', path='...')` 里抠某个字段值。
+     *
+     * 只按模板里固定出现的 `名字='` 前缀定位，取到下一个单引号为止；
+     * 字段缺失或格式不符一律返回 null（不抛、不猜）。
+     */
+    private fun fieldOf(text: String, name: String): String? {
+        val marker = name + "='"
+        val start = text.indexOf(marker)
+        if (start < 0) return null
+        val from = start + marker.length
+        val end = text.indexOf('\'', from)
+        if (end < from) return null
+        return text.substring(from, end)
     }
 
     /** 路径 2：官方 API（常返回 null，仅作兜底）。 */

@@ -37,6 +37,14 @@ class AsyncStateGenerationTest {
             if (predicate(state.value)) done.countDown()
         }
         try {
+            // 挂上观察器之后必须再检查一次。
+            //
+            // 后台线程可能在「上面那次 predicate 检查」与「观察器真正生效」之间的
+            // 空档里完成写回：那一跳的写事件早于观察器注册，我们收不到，于是状态
+            // 其实已经是目标值却仍要白等到超时。
+            // 曾经表现为「最新请求仍能正常写回」稳定红灯，而报错里 value 明明是
+            // Success(ONLY) —— 值对，只是通知错过了。
+            if (predicate(state.value)) return
             if (!done.await(10, TimeUnit.SECONDS)) {
                 throw AssertionError("等待状态超时：${state.value}")
             }

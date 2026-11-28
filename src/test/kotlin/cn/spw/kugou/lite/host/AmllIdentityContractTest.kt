@@ -41,12 +41,17 @@ class AmllIdentityContractTest {
         assertTrue(matches("kugou-AAA", "", "kugou-AAA", ""), "两端都空 + id 相等 → 应匹配")
     }
 
-    /** 这是真机实际形态：我们空 path，AMLL 端从宿主拿到真实 path。 */
+    /**
+     * 这是必须避开的形态：我们空 path、AMLL 端有真实 path。
+     *
+     * 判据要求「两端同时为空」才按 id 比，所以这一档会被整条拒收 ——
+     * 正是 [TrackWatcher.currentIdentity] 优先走队列状态拿真实 path 的原因。
+     */
     @Test
     fun `我方无 path 但对方有 path 时拒收`() {
         assertFalse(
             matches("kugou-AAA", "", "kugou-AAA", "C:\\cache\\AAA.flac"),
-            "一端空一端非空 → 协议不收（所以我们绝不能自拼路径去凑）",
+            "一端空一端非空 → 协议不收（所以不能只传空串了事，要尽量拿到真实 path）",
         )
     }
 
