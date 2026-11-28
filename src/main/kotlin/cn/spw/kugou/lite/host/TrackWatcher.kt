@@ -318,7 +318,24 @@ object TrackWatcher {
 
     private fun pollOnce() {
         val currentId = readCurrentTrackId() ?: return
-        if (!currentId.startsWith(ID_PREFIX)) return
+        if (!currentId.startsWith(ID_PREFIX)) {
+            // ⑥本地文件残留修复：播非酷歌曲目（本地文件）时，没有任何路径会调
+            // AmllExternalPlayback.clear()，而 getSnapshot 的 updatedAtNanos 此前每次
+            // 读取现取 → 15s 过期判定永不触发 → AMLL 外部模式卡死在上一首酷狗歌。
+            // 现在检测到非 kugou 曲目就清掉外部源（若 active），让 AMLL 退回原生。
+            runCatching {
+                if (AmllExternalPlayback.currentUri() != null) {
+                    AmllExternalPlayback.clear()
+                    Diag.info(TAG, "当前曲目非酷狗来源（$currentId），已清外部播放源")
+                }
+            }
+            return
+        }
+        // ④进度采样：每个轮询周期取一次真实进度喂给 AMLL 外部源。
+        // 反射目标 PlaybackMonitor.getLyricsTime(): StateFlow<Long> 与
+        // PlaybackController.getPlaybackSpeed(): float（javap 证实均未混淆）；
+        // 定位缓存 + 失败降级占位（R18-R22），读不到就不更新样本（快照保持旧值）。
+        runCatching { sampleProgress() }
 
         val nowMs = System.currentTimeMillis()
 
@@ -763,6 +780,66 @@ object TrackWatcher {
 
     private fun trackIdOf(song: Song): String =
         "$ID_PREFIX${song.hash.ifBlank { song.albumAudioId }}"
+
+    // ----------------------------------------------------------------
+    // ④进度采样：PlaybackMonitor.getLyricsTime() / PlaybackController.getPlaybackSpeed()
+    //
+    // 两个反射目标均经 javap 证实 public 未混淆：
+    //   PlaybackMonitor.INSTANCE.getLyricsTime(): StateFlow<Long>
+    //   PlaybackController.INSTANCE.getPlaybackSpeed(): float
+    // 定位结果缓存（R21，复用 SingletonMethodCache 判等失效模式），失败记一次性
+    // 中文日志并降级为「不采样」（快照保持占位值，R22），绝不让轮询线程崩溃。
+    @Volatile
+    private var lyricsTimeCache: SingletonMethodCache? = null
+
+    @Volatile
+    private var speedCache: SingletonMethodCache? = null
+
+    @Volatile
+    private var progressLookupFailed = false
+
+    /** 采一次进度喂给 AMLL 外部源；任何失败静默降级（不采样=快照保持旧值）。 */
+    private fun sampleProgress() {
+        if (progressLookupFailed) return
+        val positionMs = readLyricsTime() ?: return
+        val speed = readPlaybackSpeed() ?: 1f
+        AmllExternalPlayback.reportProgress(positionMs, speed)
+    }
+
+    /** PlaybackMonitor.getLyricsTime().value（毫秒）；失败返回 null（一次性告警，R22）。 */
+    private fun readLyricsTime(): Long? = try {
+        val cache = lyricsTimeCache ?: SingletonMethodCache(
+            className = "com.xuncorp.voxzen.service.PlaybackMonitor",
+            instanceFieldName = "INSTANCE",
+            methodName = "getLyricsTime",
+            loader = javaClass.classLoader,
+        ).also { lyricsTimeCache = it }
+        val (monitor, method) = cache.resolve()
+        val flow = method.invoke(monitor) ?: return null
+        val valueMethod = stateFlowValueMethod(flow)
+        (valueMethod.invoke(flow) as? Long)?.coerceAtLeast(0)
+    } catch (t: Throwable) {
+        if (!progressLookupFailed) {
+            progressLookupFailed = true
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            Diag.warn(TAG, "采样进度失败（降级占位，不再重试）：${cause.javaClass.simpleName}: ${cause.message}")
+        }
+        null
+    }
+
+    /** PlaybackController.getPlaybackSpeed()（float）；失败返回 null（按 1.0 处理，非关键路径）。 */
+    private fun readPlaybackSpeed(): Float? = try {
+        val cache = speedCache ?: SingletonMethodCache(
+            className = "com.xuncorp.voxzen.service.PlaybackController",
+            instanceFieldName = "INSTANCE",
+            methodName = "getPlaybackSpeed",
+            loader = javaClass.classLoader,
+        ).also { speedCache = it }
+        val (ctrl, method) = cache.resolve()
+        (method.invoke(ctrl) as? Float)?.takeIf { it.isFinite() && it > 0 }
+    } catch (t: Throwable) {
+        null
+    }
 }
 
 /**

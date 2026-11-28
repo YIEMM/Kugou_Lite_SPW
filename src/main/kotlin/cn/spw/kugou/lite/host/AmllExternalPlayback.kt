@@ -105,6 +105,51 @@ internal object AmllExternalPlayback {
     )
 
     // ----------------------------------------------------------------
+    // ④进度：真实播放进度采样
+    //
+    // 为什么不由 publish 直传：publish 只在切歌/元信息变化时被调，而进度每秒都在走。
+    // TrackWatcher 轮询（700ms）采到 PlaybackMonitor.getLyricsTime()（javap 证实
+    // public StateFlow<Long> 未混淆）后调 [reportProgress]，这里只存「最新采样」。
+    // AMLL 端 currentPosition() = positionMs + (now - sampledAtNanos) * speed 外推，
+    // 所以样本越新进度越准；无样本时降级 0/false/1.0（可解析占位，不崩溃）。
+    @Volatile
+    private var lastProgressMs: Long = 0L
+
+    @Volatile
+    private var lastProgressAtNanos: Long = 0L
+
+    @Volatile
+    private var lastProgressSpeed: Double = 1.0
+
+    /** 上一次采样的位置：用于「位置推进判定 playing」。 */
+    @Volatile
+    private var previousProgressMs: Long = -1L
+
+    /**
+     * TrackWatcher 轮询采样回调：位置 + 速度。
+     *
+     * playing 判定用两次采样位置推进（任务书要求）：位置在动=在播。
+     * 单次采样无法区分「暂停」与「刚 seek 回原位」，推进判定是可得的
+     * 最稳信号；宿主 AMLL 端还有 sampledAtNanos 外推兜底，误差可控。
+     */
+    fun reportProgress(positionMs: Long, speed: Float) {
+        synchronized(this) {
+            previousProgressMs = lastProgressMs
+            lastProgressMs = positionMs.coerceAtLeast(0)
+            lastProgressAtNanos = System.nanoTime()
+            lastProgressSpeed = if (speed.isFinite() && speed in 0.1f..8.0f) speed.toDouble() else 1.0
+        }
+    }
+
+    /** playing 判定：有两次采样且位置推进 → 在播。 */
+    private fun playingByProgress(): Boolean {
+        // 读到的两个值可能跨一次采样更新，但误差方向只会更保守（不会谎报在播）。
+        val prev = previousProgressMs
+        val cur = lastProgressMs
+        return prev >= 0 && cur > prev
+    }
+
+    // ----------------------------------------------------------------
     // Lyrics 属性（P0）：外部模式下 AMLL 的唯一歌词来源
     //
     // 为什么必须有：_amllsrc AmllRuntime.externalDocument —— externalTrack 非空时
@@ -418,15 +463,18 @@ internal object AmllExternalPlayback {
             track?.album ?: "",             // album
             track?.coverUrl ?: "",          // coverUrl（①封面直供）
             track?.durationMs ?: 0L,        // durationMs
-            track?.positionMs ?: 0L,        // positionMs
-            System.nanoTime(),              // sampledAtNanos
-            track?.playing ?: false,        // playing
+            // ④进度：经 reportProgress 采样的真实值；无宿主样本时降级占位（可解析不崩溃）。
+            lastProgressMs,                 // positionMs
+            lastProgressAtNanos.takeIf { it > 0 } ?: System.nanoTime(),  // sampledAtNanos
+            playingByProgress(),            // playing（两次采样位置推进判定）
             track?.activatedAtNanos ?: 0L,  // activatedAtNanos
-            System.nanoTime(),              // updatedAtNanos（>15s 丢弃）
+            // updatedAtNanos 改为「采样时打点」：读快照现取会让 15s 过期判定永不触发，
+            // 停止采样后（播本地文件等）外部源会卡死在上一首（真机缺陷，第 ⑥ 项同步修）。
+            lastProgressAtNanos.takeIf { it > 0 } ?: System.nanoTime(),  // updatedAtNanos（>15s 丢弃）
             // ②音量：读宿主 AppConfig.getVolume()（javap 证实未混淆，float 0..1），
             // 失败降级 100（R22：中文日志一次性诊断，绝不抛出拖垮 Snapshot）。
             hostVolumePercent(),            // volumePercent
-            1.0,                            // playbackSpeed
+            lastProgressSpeed,              // playbackSpeed（④：PlaybackController.getPlaybackSpeed 采样）
         )
         return CompositeDataSupport(snapshotType, SNAPSHOT_KEYS, values)
     }
@@ -505,12 +553,46 @@ internal object AmllExternalPlayback {
          * 百分比语义（0..100），转发 PlaybackController.changeVolume(pct/100f)。
          */
         fun setVolume(percent: Int)
+
+        /**
+         * ③播放控制：AMLL 端 supportsTransport（ExternalPlaybackClient :70-77）要求
+         * control(String,long,String,String,long) 或 play/pause/previous/next
+         * 四个**无参**操作齐备，否则把外部源判为不可控制，AmllRuntime.transport
+         * 回退宿主（:178-181）——底栏播放键全部失效。我们选四操作形态：
+         * 转发宿主 PlaybackController 同名方法（javap 证实 public 未混淆），
+         * 与 seekTo 一样只在本 MBean 注册（amllBridge 开关之下）时存在。
+         */
+        fun play()
+        fun pause()
+        fun previous()
+        fun next()
     }
 
     private class Receiver : ExternalPlaybackMBean {
         override fun getProtocolVersion(): Int = 1
         override fun getSnapshot(): CompositeData = snapshotData()
         override fun getLyrics(): CompositeData? = runCatching { lyricsData() }.getOrNull()
+
+        // ③播放控制：统一走「宿主控制器按名反射调用」。转发失败只记中文日志降级
+        //（R22）：单测/宿主未就绪时安静返回 void，绝不能打断 AMLL 的轮询线程。
+        private fun forwardTransport(name: String) {
+            val ok = runCatching {
+                PlaybackBridge.volumeForwarder()?.let { ctrl ->
+                    val m = ctrl.javaClass.methods.firstOrNull {
+                        it.name == name && it.parameterCount == 0
+                    } ?: return
+                    m.isAccessible = true
+                    m.invoke(ctrl)
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (!ok) Diag.debug(TAG, "转发 $name 失败（忽略）：控制器未就绪或方法缺失")
+        }
+
+        override fun play() = forwardTransport("play")
+        override fun pause() = forwardTransport("pause")
+        override fun previous() = forwardTransport("previous")
+        override fun next() = forwardTransport("next")
 
         override fun setVolume(percent: Int) {
             // ②音量：转发宿主 PlaybackController.changeVolume(float 0..1)。
