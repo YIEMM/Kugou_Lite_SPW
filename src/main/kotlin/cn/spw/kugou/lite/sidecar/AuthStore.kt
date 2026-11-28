@@ -32,6 +32,7 @@ object AuthStore {
     private const val FILE_NAME = "auth.properties"
     private const val KEY_TOKEN = "token"
     private const val KEY_TOKEN_ENC = "tokenEnc"
+    private const val KEY_VIP_TOKEN_ENC = "vipTokenEnc"
     private const val KEY_USERID = "userid"
     private const val KEY_NICKNAME = "nickname"
 
@@ -55,6 +56,17 @@ object AuthStore {
 
     @Volatile
     var nickname: String? = null
+        private set
+
+    /**
+     * vip_token（P0 token 刷新带回，可选）。
+     *
+     * 上游 md3 会把 vip_token 一并写入请求凭证（kugou_api_client.dart:227），
+     * 缺了它 VIP 账号的取流音质拿不到 hi-res。同为敏感凭证，与 token 一样
+     * AES 加密落盘；旧版 auth.properties 没有该键，load 时自然为 null（完全兼容）。
+     */
+    @Volatile
+    var vipToken: String? = null
         private set
 
     fun configure(dataDir: File) {
@@ -87,7 +99,11 @@ object AuthStore {
                     plain
                 } else null
             }
-            Diag.info(TAG, "已载入登录态：登录=${isLoggedIn} 用户=${nickname ?: userId}")
+            // P0：vip_token 可选键；旧文件没有该键 → null（完全兼容）
+            vipToken = props.getProperty(KEY_VIP_TOKEN_ENC)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { cryptor?.decrypt(it) }
+            Diag.info(TAG, "已载入登录态：登录=${isLoggedIn} 用户=${nickname ?: userId} vip=${vipToken != null}")
         } catch (e: Exception) {
             Diag.warn(TAG, "读取登录态失败：${e.message}")
         }
@@ -104,10 +120,19 @@ object AuthStore {
         }
     }
 
-    fun save(token: String, userId: String, nickname: String?) {
+    /**
+     * 保存登录态。
+     *
+     * @param vipToken 可选；null = 保留现有值（旧调用方零影响），空串 = 清除。
+     *                 P0 token 刷新会带回新 vip_token，一并加密落盘。
+     */
+    fun save(token: String, userId: String, nickname: String?, vipToken: String? = null) {
         this.token = token
         this.userId = userId
         this.nickname = nickname
+        if (vipToken != null) {
+            this.vipToken = vipToken.takeIf { it.isNotBlank() }
+        }
 
         val f = file ?: run {
             Diag.warn(TAG, "未配置数据目录，登录态仅保存在内存")
@@ -124,6 +149,10 @@ object AuthStore {
                 setProperty(KEY_TOKEN_ENC, enc)
                 setProperty(KEY_USERID, userId)
                 nickname?.let { setProperty(KEY_NICKNAME, it) }
+                // vip_token 同为敏感凭证，同样加密后落盘
+                this@AuthStore.vipToken?.let { v ->
+                    cryptor?.encrypt(v)?.let { setProperty(KEY_VIP_TOKEN_ENC, it) }
+                }
             }
             f.outputStream().use { props.store(it, "Kugou Lite login state") }
             Diag.info(TAG, "登录态已保存（token 加密）：用户 ${nickname ?: userId}")
@@ -136,6 +165,7 @@ object AuthStore {
         token = null
         userId = null
         nickname = null
+        vipToken = null
         runCatching { file?.delete() }
         Diag.info(TAG, "登录态已清除")
     }

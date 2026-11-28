@@ -1233,6 +1233,120 @@ object KugouApi {
         )
     }
 
+    // ------------------------------------------------- 登录态维护（P0/P1）
+
+    /**
+     * 刷新登录态得到的登录信息。
+     *
+     * `login_by_token` 响应不带昵称，[nickname] 恒为 null；字段保留是为与
+     * 扫码成功路径的结构对齐，调用方（[tryRefreshLogin]）负责保留现有昵称。
+     */
+    data class RefreshedLogin(
+        val token: String,
+        val userId: String,
+        val vipToken: String?,
+        val nickname: String?,
+    )
+
+    /**
+     * 解析 `GET /login/token`（rust 边车 handle_token → 酷狗 /v5/login_by_token）的响应。
+     *
+     * 上游约定（md3 `_tryRefreshToken`，kugou_api_client.dart:3977）：
+     * `status==1` 且 `data.token` 与 `data.userid` 同时存在才算刷新成功；
+     * `vip_token` 缺失不影响。业务失败被 rust 包成 `status:0`（HTTP 502），
+     * 本函数对 HTTP 状态不敏感——只看 JSON 内容。
+     * 纯函数不触网，单测直接喂 [JsonLite.parse] 的结果。
+     */
+    internal fun parseRefreshResponse(json: Any?): RefreshedLogin? {
+        val obj = JsonLite.asObject(json) ?: return null
+        if (JsonLite.asInt(obj["status"]) != 1) return null
+        val data = JsonLite.asObject(obj["data"]) ?: return null
+        val token = JsonLite.asString(data["token"])?.takeIf { it.isNotBlank() } ?: return null
+        val userId = JsonLite.asString(data["userid"])?.takeIf { it.isNotBlank() } ?: return null
+        val vipToken = JsonLite.asString(data["vip_token"])?.takeIf { it.isNotBlank() }
+        return RefreshedLogin(token, userId, vipToken, nickname = null)
+    }
+
+    /**
+     * 响应体是否为「登录态失效」。纯函数，供 [get] 与单测共用。
+     *
+     * - `20028`：本次请求需要验证（行为指纹反爬，未登录时取流就是它）
+     * - `20017` / `20018`：登录态失效（token 过期或被踢）
+     */
+    internal fun needsLoginBody(body: String): Boolean =
+        body.contains("\"errcode\":20028") ||
+            body.contains("本次请求需要验证") ||
+            body.contains("\"error_code\":20017") ||
+            body.contains("\"error_code\":20018")
+
+    /**
+     * 用现有 token 换新 token（P0 自动刷新 / P1 手动导入共用）。
+     *
+     * 显式传参而不是读 [AuthStore]：手动导入要校验的是**用户输入**的
+     * token/userid 真伪，不是当前登录态。noCache=true：刷新结果绝不能吃
+     * 边车 apicache 的旧响应。
+     */
+    fun refreshLogin(token: String, userId: String): RefreshedLogin? {
+        if (token.isBlank() || userId.isBlank()) return null
+        val body = getJsonAllowBizError(
+            "/login/token",
+            mapOf("token" to token, "userid" to userId),
+            noCache = true,
+        ) ?: return null
+        return parseRefreshResponse(body.body)
+    }
+
+    /** 刷新防并发重入：多个线程同时撞上 20017 时只发一次刷新请求。 */
+    private val refreshLock = Any()
+
+    /**
+     * 自动刷新当前登录态：成功则重写 [AuthStore]（保留昵称）并返回 true。
+     * synchronized + 双检查：另一线程刚刷新过（token 已变）时直接视为成功。
+     */
+    private fun tryRefreshLogin(): Boolean = synchronized(refreshLock) {
+        val oldToken = AuthStore.token?.takeIf { it.isNotBlank() } ?: return false
+        val oldUserId = AuthStore.userId?.takeIf { it.isNotBlank() } ?: return false
+        if (AuthStore.token != oldToken) return true // 别的线程刚刷完
+        val refreshed = refreshLogin(oldToken, oldUserId)
+        if (refreshed == null) {
+            Diag.info(TAG, "token 自动刷新失败（上游拒绝或边车无响应），保持需要登录状态")
+            return false
+        }
+        AuthStore.save(refreshed.token, refreshed.userId, AuthStore.nickname, refreshed.vipToken)
+        Diag.info(TAG, "token 自动刷新成功：用户 ${AuthStore.nickname ?: refreshed.userId}")
+        return true
+    }
+
+    /**
+     * 手动导入 token（P1）：保存前先经 [refreshLogin] 校验真伪。
+     *
+     * 校验失败**绝不落盘**（返回 null，[lastError] 置「token 无效」供 UI 展示）；
+     * 校验通过时落盘的是**刷新后的新 token**（服务端可能下发了新凭证），
+     * 并返回 userid 供 UI 展示。
+     *
+     * @param verify 注入点：默认打真实接口，单测传假实现秒级验证编排逻辑。
+     */
+    fun importManualToken(
+        token: String,
+        userId: String,
+        verify: (String, String) -> RefreshedLogin? = ::refreshLogin,
+    ): String? {
+        if (token.isBlank() || userId.isBlank()) {
+            lastError = "token 与 userid 不能为空"
+            return null
+        }
+        val refreshed = verify(token.trim(), userId.trim()) ?: run {
+            lastError = "token 无效"
+            Diag.warn(TAG, "手动导入校验失败，不落盘")
+            return null
+        }
+        AuthStore.save(refreshed.token, userId.trim(), AuthStore.nickname, refreshed.vipToken)
+        lastNeedsLogin = false
+        lastError = null
+        Diag.info(TAG, "手动导入 token 已通过校验并保存：用户 ${AuthStore.nickname ?: userId}")
+        return userId.trim()
+    }
+
     // ---------------------------------------------------------------- 底层
 
     /**
@@ -1688,7 +1802,12 @@ object KugouApi {
         return UpstreamBody(code, json)
     }
 
-    private fun get(path: String, params: Map<String, String>, noCache: Boolean = false): Any? {
+    private fun get(
+        path: String,
+        params: Map<String, String>,
+        noCache: Boolean = false,
+        allowRefresh: Boolean = true,
+    ): Any? {
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = "在线服务未启动"
@@ -1721,6 +1840,8 @@ object KugouApi {
                 val cookie = buildString {
                     AuthStore.token?.let { append("token=$it; ") }
                     AuthStore.userId?.let { append("userid=$it; ") }
+                    // vip_token：VIP 账号取流音质依赖它（上游 md3 同款，kugou_api_client.dart:227）
+                    AuthStore.vipToken?.let { append("vip_token=$it; ") }
                 }
                 if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
             }
@@ -1737,11 +1858,14 @@ object KugouApi {
             //
             // 早期只判 20028，导致 token 过期时 UI 显示「暂无歌单」，
             // 用户会以为账号里真的没有歌单。现在三种错误码都归为「需要登录」。
-            val needsLogin = body.contains("\"errcode\":20028") ||
-                body.contains("本次请求需要验证") ||
-                body.contains("\"error_code\":20017") ||
-                body.contains("\"error_code\":20018")
-            if (needsLogin) {
+            if (needsLoginBody(body)) {
+                // P0 token 自动刷新：失效时先用现有 token 换新一次。成功 → 重写
+                // AuthStore 并重试原请求（allowRefresh=false 防递归）；失败 → 保持
+                // 原「需要登录」行为，由 UI 引导重新扫码。
+                if (allowRefresh && tryRefreshLogin()) {
+                    Diag.info(TAG, "$path 登录态已自动刷新，重试原请求")
+                    return get(path, params, noCache, allowRefresh = false)
+                }
                 lastNeedsLogin = true
                 lastError = "登录已失效，请重新扫码登录"
                 Diag.warn(TAG, "$path 需要重新登录（HTTP $code）")
