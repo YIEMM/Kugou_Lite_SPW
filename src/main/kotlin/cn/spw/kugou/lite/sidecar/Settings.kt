@@ -40,6 +40,8 @@ object Settings {
     private const val KEY_AMLL_BRIDGE = "amllBridge"
     private const val KEY_PRELOAD_AHEAD = "preloadAhead"
     private const val KEY_PRELOAD_AHEAD_COUNT = "preloadAheadCount"
+    private const val KEY_LISTEN_REPORT_ENABLED = "listenReportEnabled"
+    private const val KEY_LISTEN_REPORT_THRESHOLD = "listenReportThresholdSec"
 
     /**
      * 封面请求限流（次/秒，用户需求 2026-11-21：视图内 5~8、视图外 2）。
@@ -228,6 +230,8 @@ object Settings {
         amllBridge = false
         preloadAhead = true
         preloadAheadCount = 7
+        listenReportEnabled = true
+        listenReportThresholdSec = 60
         // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
         Diag.debugEnabled = false
     }
@@ -254,6 +258,8 @@ object Settings {
             amllBridge = amllBridgeFrom(props.getProperty(KEY_AMLL_BRIDGE))
             preloadAhead = preloadAheadFrom(props.getProperty(KEY_PRELOAD_AHEAD))
             preloadAheadCount = preloadAheadCountFrom(props.getProperty(KEY_PRELOAD_AHEAD_COUNT))
+            listenReportEnabled = listenReportEnabledFrom(props.getProperty(KEY_LISTEN_REPORT_ENABLED))
+            listenReportThresholdSec = listenReportThresholdFrom(props.getProperty(KEY_LISTEN_REPORT_THRESHOLD))
             // 推送调试日志开关（Diag 不反向读 Settings，依赖方向 sidecar → diag）
             Diag.debugEnabled = logDebug
             Diag.info(
@@ -341,11 +347,20 @@ object Settings {
         Diag.info(TAG, "AMLL适配已${if (v) "开启" else "关闭"}（歌词/底栏重启插件后生效，外部播放源即时生效）")
     }
     /** G10：预载设置一并落盘（开关与数量同改一次 IO）。 */
-    /** G15：开关与阈值（coerce 10..300；0 由调用方表达禁用）。 */
+    /** G15：开关与阈值（coerce 10..300；0 由调用方表达禁用）。必须 save()——
+     * 二轮审查：这是隐私开关，不落盘的话用户关掉后插件重启会被静默重开。 */
     fun setListenReport(enabled: Boolean, thresholdSec: Int) {
         listenReportEnabled = enabled
         listenReportThresholdSec = if (thresholdSec == 0) 0 else thresholdSec.coerceIn(10, 300)
+        save()
     }
+
+    /** G15 开关解析：null/非法回退默认开（正向功能，用户可显式关）。 */
+    fun listenReportEnabledFrom(raw: String?): Boolean = raw?.toBooleanStrictOrNull() ?: true
+
+    /** G15 阈值解析：0=禁用放行，其余夹 10..300，默认 60。 */
+    fun listenReportThresholdFrom(raw: String?): Int =
+        raw?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(10, 300) } ?: 60
 
     fun setPreload(ahead: Boolean, count: Int) {
         preloadAhead = ahead
@@ -371,6 +386,8 @@ object Settings {
                 setProperty(KEY_AMLL_BRIDGE, amllBridge.toString())
             setProperty(KEY_PRELOAD_AHEAD, preloadAhead.toString())
             setProperty(KEY_PRELOAD_AHEAD_COUNT, preloadAheadCount.toString())
+                setProperty(KEY_LISTEN_REPORT_ENABLED, listenReportEnabled.toString())
+                setProperty(KEY_LISTEN_REPORT_THRESHOLD, listenReportThresholdSec.toString())
             }
             f.outputStream().use { props.store(it, "Kugou Lite settings") }
         } catch (e: Exception) {

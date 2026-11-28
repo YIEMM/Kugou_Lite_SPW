@@ -1881,14 +1881,16 @@ object KugouApi {
 
     /**
      * G15：上报一条「真实播放结束」事件到 /user/listen/report（CSCC）。
-     * trackId 形如 kugou-<mixsongid>；playedMs 为本会话累计真实播放毫秒。
+     * mixsongid 必须是 Song.mixSongId 真字段（二轮审查：trackId 在 hash 缺失
+     * 时回退 album_audio_id，纯数字但不是 mixsongid，直接上报必错账）；
+     * playedMs 为本会话累计真实播放毫秒。
      * R17：网络与 CSCC 三段式签名全在 rust 侧，这里只拼 query 经边车 HTTP。
      * 失败返回 false（ListenReporter 保留累计值下轮重试），不抛异常。
      */
-    fun reportListenEnd(trackId: String, playedMs: Long): Boolean {
-        val mixsongid = trackId.removePrefix("kugou-")
+    fun reportListenEnd(mixsongid: String, playedMs: Long): Boolean {
+        // 调用方（TrackWatcher.feedListenReporter）已按 Song.mixSongId 分路；此守卫兜底
         if (mixsongid.isBlank() || !mixsongid.all { it.isDigit() }) {
-            lastError = "上报跳过：trackId 无 mixsongid（" + trackId + "）"
+            lastError = "上报跳过：mixsongid 无效（" + mixsongid + "）"
             Diag.warn(TAG, lastError!!)
             return false
         }

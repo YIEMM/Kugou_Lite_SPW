@@ -105,6 +105,21 @@ object PreloadScheduler {
         if (downloaded.isNotEmpty()) {
             Diag.info(TAG, "预载完成 $downloaded")
         }
+        // 小修⑤（二轮审查）：一轮预载最多 ~15 首 × 20MB ≈ 300MB+，而 CacheQuota
+        // 只在插件启动跑——运行期配额失守。批次结束后按当前设置触发一次
+        // enforce（ApiExec 外的调度线程可接受：纯删除、有上限，且 batch 本就
+        // 串行低频）。注意：正在播放的文件不在本目录豁免清单里也不会被删错——
+        // 宿主播放走的是已打开的文件句柄，Windows/Linux 都允许删除已打开文件。
+        runCatching {
+            val dir = cn.spw.kugou.lite.sidecar.AudioCache.audioDirForTest() ?: return
+            val limit = cn.spw.kugou.lite.sidecar.Settings.cacheLimitGb * 1024L * 1024L * 1024L
+            val dropped = cn.spw.kugou.lite.sidecar.CacheQuota.enforce(dir, limit)
+            if (dropped.isNotEmpty()) {
+                Diag.info(TAG, "预载后配额维护：淘汰 ${dropped.size} 个文件（LRU）")
+            }
+        }.onFailure {
+            Diag.warn(TAG, "预载后配额维护失败（下次预载再试）：${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
     private const val FORWARD_FIXED = 7

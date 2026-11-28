@@ -411,6 +411,11 @@ object TrackWatcher {
         // G15：切歌重置位置基准——上一首的位置对新歌无意义，留着会把
         // 「旧曲末尾→新曲开头」算成负增量（截 0，无害）或拖动跨曲灌时长。
         lastSeenPositionMs = -1L
+        // 小修②（二轮审查）：B-1 的引擎时长同样属于上一首，不重置的话
+        // 新歌前 1-2 个周期 AMLL 会短暂错标上一首的总时长。
+        // 跨周期采样基准一并丢弃（上一首的样本对新歌无意义）。
+        engineDurationMs = 0L
+        piscesPrevSample = null
 
         // G10：切歌触发预载（非阻塞，单线程执行器串行；开关关时零动作）。
         // 放在歌词抢跑之后：歌词是宿主必问的（优先），预载是尽力而为。
@@ -882,7 +887,21 @@ object TrackWatcher {
         val delta = (positionMs - last).coerceIn(0L, POLL_MS * 2)
         if (delta <= 0L) return // 暂停/原地，不喂（也省掉循环里的空转）
         runCatching {
-            if (rep.onSample(id, playing = true, deltaMs = delta)) {
+            // 必须②（二轮审查）：mixsongid 必须取 Song 层真字段——trackId 在
+            // hash 缺失时回退 album_audio_id（buildTrackId 语义），后者纯数字但
+            // 不是 mixsongid，直接上报必错账。分路：queueMap 查到 Song 且
+            // mixSongId 非空 → 正常上报；查不到 / mixSongId 空 / trackId 本身
+            // 是十六进制 hash（含非数字字符）→ 永久跳过（skip 锁一次性，只
+            // INFO 一条），与瞬态网络失败（保留重试）严格区分。
+            val song = queueMap[id]
+            val mix = song?.mixSongId.orEmpty()
+            if (mix.isBlank() || !mix.all { it.isDigit() }) {
+                if (rep.skip(id)) {
+                    Diag.info(TAG, "播放历史上报跳过（无有效 mixsongid，本会话不再尝试）：$id")
+                }
+                return
+            }
+            if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
                 Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
             }
         }.onFailure {
@@ -890,13 +909,14 @@ object TrackWatcher {
         }
     }
 
+
     /** G15：上报判定器（进程级一次性；测试可整体替换或置 null 关闭）。 */
     @Volatile
     var listenReporterForTest: ListenReporter? =
         ListenReporter(
             thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
-            reportFn = { trackId, playedMs ->
-                cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(trackId, playedMs)
+            reportFn = { mixsongid, playedMs ->
+                cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(mixsongid, playedMs)
             },
         )
 
@@ -908,14 +928,18 @@ object TrackWatcher {
             if (!cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled) null
             else ListenReporter(
                 thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
-                reportFn = { trackId, playedMs ->
-                    cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(trackId, playedMs)
+                reportFn = { mixsongid, playedMs ->
+                    cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(mixsongid, playedMs)
                 },
             )
     }
 
     /** PiscesMediaMonitor 缓存（R21）；Progress 的 value 取法复用 stateFlowValueMethod。 */
     private var piscesMonitorCache: PiscesHandle? = null
+
+    /** 上一周期的 Progress long 字段样本（跨周期双采样，见 readPiscesProgress 注释）。 */
+    @Volatile
+    private var piscesPrevSample: List<LongFieldSnapshot>? = null
 
     /** B-2/B-1：Pisces 引擎采到的真实时长（毫秒）；>0 时 putMeta 优先采用。 */
     @Volatile
@@ -948,12 +972,16 @@ object TrackWatcher {
             val method = handle.method
             val flow = method.invoke(monitor) ?: return null
             val valueMethod = stateFlowValueMethod(flow)
-            val progress1 = valueMethod.invoke(flow) ?: return null
-            val fields1 = longFieldsOf(progress1)
-            Thread.sleep(700)
-            val progress2 = valueMethod.invoke(flow) ?: return null
-            val fields2 = longFieldsOf(progress2)
-            PiscesProgressSorter.sort(fields1, fields2)
+            val now = valueMethod.invoke(flow) ?: return null
+            val fields = longFieldsOf(now)
+            // 小修①（二轮审查）：双采样改跨周期——本周期存样本、下周期比对。
+            // 旧实现 Thread.sleep(700) 睡在轮询线程里，实际周期翻倍到 ~1.4s，
+            // 连带切歌检测/预载/G15 增量封顶全部延迟。上一份样本属于上一周期，
+            // 间隔天然是 POLL_MS，语义与原 700ms 等价且零额外等待。
+            val prev = piscesPrevSample
+            piscesPrevSample = fields
+            if (prev == null) return null // 首个周期只有一份样本，下周期再分拣
+            return PiscesProgressSorter.sort(prev, fields)
         } catch (t: Throwable) {
             if (!piscesLookupFailed) {
                 piscesLookupFailed = true

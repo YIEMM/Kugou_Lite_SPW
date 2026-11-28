@@ -149,6 +149,9 @@ object AudioCache {
     @Volatile
     private var dir: File? = null
 
+    /** 仅供测试/配额维护：当前音频缓存目录（未 configure 时 null）。 */
+    fun audioDirForTest(): File? = dir
+
     fun configure(baseDir: File) {
         val cacheDir = File(baseDir, "audio-cache").apply { mkdirs() }
         dir = cacheDir

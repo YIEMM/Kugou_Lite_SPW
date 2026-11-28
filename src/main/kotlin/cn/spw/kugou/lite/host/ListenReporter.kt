@@ -14,9 +14,9 @@ class ListenReporter(
     /** 触发阈值（秒）；0 = 禁用。合法域 10..300 由 Settings 侧 coerce。 */
     private val thresholdSec: Int,
     /** 上报通道（生产为 KugouApi end 事件调用；测试注入 mock）。true = 成功。 */
-    private val reportFn: (trackId: String, playedMs: Long) -> Boolean,
+    private val reportFn: (mixsongid: String, playedMs: Long) -> Boolean,
 ) {
-    /** 同会话已成功上报的曲目（一次性）。 */
+    /** 同会话已成功上报/永久跳过的曲目（一次性集合，两种终态共用）。 */
     private val reported = HashSet<String>()
 
     /** 每曲累计真实播放毫秒（暂停不计）。 */
@@ -26,17 +26,25 @@ class ListenReporter(
     fun reportedOnce(trackId: String): Boolean = trackId in reported
 
     /**
+     * 必须②（二轮审查）：永久跳过某曲目（如 album_audio_id 型——纯数字但不是
+     * mixsongid，上报必错账）。返回是否首次（供调用方只 INFO 一条，不刷屏）。
+     * 与「瞬态网络失败保留重试」严格区分：这是不可重试的终态。
+     */
+    fun skip(trackId: String): Boolean = reported.add(trackId)
+
+    /**
      * 喂一次采样（播放心跳）。返回是否触发了上报。
      * 暂停（playing=false）不累计时长——「播放时长」按真实播放算（规格原文）。
+     * [mixsongid] 必须来自 Song.mixSongId（调用方已解析）；触发上报时用它。
      */
-    fun onSample(trackId: String, playing: Boolean, deltaMs: Long): Boolean {
+    fun onSample(trackId: String, mixsongid: String, playing: Boolean, deltaMs: Long): Boolean {
         if (thresholdSec <= 0) return false // 0=禁用
         if (trackId in reported) return false
         if (playing) {
             val total = (accumulated[trackId] ?: 0L) + deltaMs.coerceAtLeast(0L)
             accumulated[trackId] = total
             if (total >= thresholdSec * 1000L) {
-                if (reportFn(trackId, total)) {
+                if (reportFn(mixsongid, total)) {
                     reported.add(trackId)
                     accumulated.remove(trackId)
                     return true

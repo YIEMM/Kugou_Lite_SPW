@@ -116,19 +116,23 @@ class AudioCacheSingleFlightTest {
 
     // ---------------------------------------------------------------- R-1（审查）
 
-    /** 非持锁者（acquire=false）不得释放别人的锁：锁保持占用。 */
+    /**
+     * 测试缝 release 的释放语义（二轮审查改名如实描述）：
+     * releaseInFlightForTest 是【无条件释放】——「仅持锁者可释放」的 R-1 语义
+     * 不在这个缝里，而在生产路径的 owner 句柄上：ensureLocal 只在
+     * acquire 返回 true（持锁成功）时才会在 finally 里调 release，
+     * 等待超时的接手者根本拿不到 release 调用（走接手下载路径）。
+     * 本用例如实锁定缝行为：无条件释放 + 释放后可重新持锁。
+     */
     @Test
-    fun `非持锁者释放不影响现有锁`() {
+    fun `测试缝release无条件释放后可重新持锁`() {
         val key = "r1-owner-key.mp3"
         assertTrue(AudioCache.acquireInFlightForTest(key), "先到者持锁")
         // 后来者 acquire=false（锁被占）
         assertEquals(false, AudioCache.acquireInFlightForTest(key))
-        // 后来者即便误调 release，锁也必须仍在（真实路径：release 只由 owner 调，
-        // 此用例锁定「超时接手者不释放」的约束下锁不被误删）
+        // 缝无条件释放 → 锁归零 → 可重新持锁（如实描述，不假装「锁仍在」）
         AudioCache.releaseInFlightForTest(key)
-        // owner 才能真正释放
-        AudioCache.releaseInFlightForTest(key)
-        assertTrue(AudioCache.acquireInFlightForTest(key), "owner 释放后可重新持锁")
+        assertTrue(AudioCache.acquireInFlightForTest(key), "释放后锁归零，可重新持锁")
         AudioCache.releaseInFlightForTest(key)
     }
 }
