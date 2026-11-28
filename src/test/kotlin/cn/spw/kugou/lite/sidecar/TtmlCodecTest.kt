@@ -221,4 +221,145 @@ class TtmlCodecTest {
         assertNull(roleSpan(ps[1], "x-translation"), "第 2 行无译文，不得越界取值")
         assertNull(roleSpan(ps[0], "x-roman"))
     }
+
+    // ---------------------------------------------------------------- 用例 8
+
+    /**
+     * 把 p 的 `HH:MM:SS.mmm` 属性解析成毫秒，便于断言「时长」而不只是字面时间戳。
+     */
+    private fun msOf(p: Element, attr: String): Long {
+        val v = p.getAttribute(attr) // HH:MM:SS.mmm
+        val hms = v.substringBefore('.')
+        val ms = v.substringAfter('.', "0").toLong()
+        val hh = hms.substringBefore(':').toLong()
+        val mm = hms.substringAfter(':').substringBefore(':').toLong()
+        val ss = hms.substringAfterLast(':').toLong()
+        return ((hh * 60 + mm) * 60 + ss) * 1_000 + ms
+    }
+
+    /**
+     * 与 KrcLyrics.toEnhancedLrc 真实输出同形的增强 LRC：
+     * 行头方括号时间戳 + `<mm:ss.cc>` 逐字标记，译文行**紧随其后且时间戳完全相同**（R6）。
+     *
+     * 宿主缓存重放路径（AudioCache 写盘 → PlaybackBridge 注册表未命中时原样读回）
+     * 读到的就是这个形状；它不含 `<ms,ms,0>` 词元，所以走 fromLrc 的 Line 模式。
+     */
+    private val ENHANCED_LRC = """
+        [offset:0]
+        [00:12.34]<00:12.34>不<00:12.60>小<00:12.90>心
+        [00:12.34]不小心说出
+        [00:15.00]<00:15.00>想
+        [00:15.00]想留在你身边
+    """.trimIndent()
+
+    @Test
+    fun `增强 LRC 同 ts 的译文行合入主行后主行时长正常`() {
+        val ttml = TtmlCodec.toTtml(ENHANCED_LRC) ?: error("增强 LRC 应产出 TTML")
+        val ps = pList(parse(ttml))
+
+        // 同 ts 的译文行不得再各建一条 <p>：那样原文行 begin == end（零时长），
+        // 译文行反而占满整段。
+        assertEquals(2, ps.size, "同 ts 的译文行应合入原文行，而不是独立成行")
+
+        // 主行 end = 下一个**严格大于**本行起点的时间戳（15.000），不是同 ts 的译文行。
+        assertEquals("00:00:12.340", ps[0].getAttribute("begin"))
+        assertEquals("00:00:15.000", ps[0].getAttribute("end"))
+
+        val duration = msOf(ps[0], "end") - msOf(ps[0], "begin")
+        assertEquals(2_660L, duration, "主行时长应为 12.340 → 15.000")
+        assertTrue(duration > 1L, "主行不得被压成零时长（上游 TtmlReader 的 maxOf(start+1, end) 会兜底成 1ms）")
+
+        // 正文 span = 剥掉 <mm:ss.cc> 词元后的原文
+        assertEquals("不小心", contentSpans(ps[0]).single().textContent)
+
+        // 末行（15.000）仍是起点 + 3000ms 兜底
+        assertEquals("00:00:15.000", ps[1].getAttribute("begin"))
+        assertEquals("00:00:18.000", ps[1].getAttribute("end"))
+        assertEquals("想", contentSpans(ps[1]).single().textContent)
+    }
+
+    // ---------------------------------------------------------------- 用例 9
+
+    @Test
+    fun `增强 LRC 的译文只作为行内 x-translation span 不产生独立 p 行`() {
+        val ttml = TtmlCodec.toTtml(ENHANCED_LRC) ?: error("增强 LRC 应产出 TTML")
+        val ps = pList(parse(ttml))
+
+        // 译文是行内 role span，挂在原文行上，无独立时间轴。
+        val tr0 = roleSpan(ps[0], "x-translation")
+        assertEquals("不小心说出", tr0?.textContent, "同 ts 的第二条应作为该行译文")
+        assertNull(tr0?.getAttributeNode("begin"), "译文 span 不得有独立时间轴")
+        assertNull(tr0?.getAttributeNode("end"), "译文 span 不得有独立时间轴")
+
+        assertEquals("想留在你身边", roleSpan(ps[1], "x-translation")?.textContent)
+
+        // 译文不得出现在正文 span 里（否则就是主副文本倒置）。
+        val mainTexts = ps.map { p -> contentSpans(p).joinToString("") { it.textContent } }
+        assertTrue(mainTexts.none { it.contains("不小心说出") }, "译文不能留在正文 span，实际：$mainTexts")
+        assertTrue(mainTexts.none { it.contains("想留在你身边") }, "译文不能留在正文 span，实际：$mainTexts")
+
+        // 译文只出现一次：整份输出里没有第二条独立 <p> 承载它。
+        assertEquals(
+            1,
+            Regex(Regex.escape("不小心说出")).findAll(ttml).count(),
+            "译文文本在输出里只应出现一次（行内 span）",
+        )
+    }
+
+    // ---------------------------------------------------------------- 用例 10
+
+    @Test
+    fun `无译文的普通 LRC 行为不变`() {
+        val lrc = """
+            [00:01.00]第一行
+            [00:04.50]第二行
+        """.trimIndent()
+
+        val doc = parse(TtmlCodec.toTtml(lrc) ?: error("LRC 应产出 TTML"))
+        assertEquals("Line", doc.documentElement.getAttributeNS(ITUNES_NS, "timing"))
+
+        val ps = pList(doc)
+        assertEquals(2, ps.size, "无译文的普通 LRC 仍是一行一个 <p>")
+        assertEquals("00:00:01.000", ps[0].getAttribute("begin"))
+        assertEquals("00:00:04.500", ps[0].getAttribute("end"), "行 end 仍取下一行起点")
+        assertEquals("第一行", contentSpans(ps[0]).single().textContent)
+
+        // 没有同 ts 的第二条时不得凭空长出译文 span。
+        assertTrue(ps.all { roleSpan(it, "x-translation") == null }, "无译文输入不得产出 x-translation")
+        assertTrue(ps.all { roleSpan(it, "x-roman") == null }, "无罗马音输入不得产出 x-roman")
+    }
+
+    // ---------------------------------------------------------------- 用例 11
+
+    @Test
+    fun `末行无后继时仍按 3000ms 兜底`() {
+        val ps = pList(parse(TtmlCodec.toTtml("[00:10.00]唯一一行") ?: error("应产出 TTML")))
+        assertEquals(1, ps.size)
+        assertEquals("00:00:10.000", ps[0].getAttribute("begin"))
+        assertEquals("00:00:13.000", ps[0].getAttribute("end"), "末行 end = 起点 + 3000ms")
+        assertEquals(3_000L, msOf(ps[0], "end") - msOf(ps[0], "begin"))
+    }
+
+    // ---------------------------------------------------------------- 用例 12
+
+    @Test
+    fun `一行多时间戳仍展开为多行且不互相吞并`() {
+        val lrc = """
+            [00:01.00][00:02.00]同一句
+            [00:05.00]末行
+        """.trimIndent()
+
+        val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")))
+        assertEquals(3, ps.size, "两个时间戳应展开成两条 <p>")
+
+        assertEquals("00:00:01.000", ps[0].getAttribute("begin"))
+        assertEquals("00:00:02.000", ps[0].getAttribute("end"), "end 取下一个严格更大的 ts")
+        assertEquals("00:00:02.000", ps[1].getAttribute("begin"))
+        assertEquals("00:00:05.000", ps[1].getAttribute("end"))
+        assertEquals("同一句", contentSpans(ps[1]).single().textContent)
+        assertEquals("00:00:08.000", ps[2].getAttribute("end"))
+
+        // 时间戳重复但内容相同的同一句不得被当成译文。
+        assertTrue(ps.all { roleSpan(it, "x-translation") == null }, "多时间戳展开不得产出译文 span")
+    }
 }

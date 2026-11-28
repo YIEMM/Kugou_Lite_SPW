@@ -138,15 +138,71 @@ object TtmlCodec {
         }
         if (entries.isEmpty()) return null
 
-        // 稳定排序：多时间戳行展开后保持原有先后。
+        // 稳定排序：多时间戳行展开后保持原有先后。同一时间戳内「谁先出现」
+        // 靠这个稳定性决定——KrcLyrics.toEnhancedLrc 正是「原文行在前、
+        // 译文行紧随其后」，排序不稳定就会把主副文本认反。
         val sorted = entries.sortedBy { it.first }
-        val lines = ArrayList<Line>()
-        for ((idx, e) in sorted.withIndex()) {
-            // 行 end = 下一行起点；末行 +3000ms（上游 parseLrc 同款兜底）。
-            val end = if (idx + 1 < sorted.size) sorted[idx + 1].first else e.first + 3_000
-            lines.add(Line(e.first, end, listOf(Word(-1L, -1L, e.second)), lines.size))
+
+        // ------------------------------------------------------------------
+        // 为什么要按时间戳归并（R6 留下的伤疤，务必别再拆开）
+        //
+        // 增强 LRC 的译文行**复用原文行的时间戳**，这是宿主歌词模型的硬性要求：
+        // 宿主靠「相同时间戳」把紧随其后的一行识别成上一行的副文本
+        // （pureSubText），逐字单元来自主文本行。所以 AudioCache 写出的 .lrc
+        // 里，每对有译文的歌词都是这样紧挨着的两条：
+        //
+        //     [00:12.34]<00:12.34>不<00:12.60>小<00:12.90>心
+        //     [00:12.34]不小心说出
+        //
+        // 这种 .lrc 只有 <mm:ss.xx> 词元、没有 <ms,ms,0> 词元，
+        // KrcLyrics.isKrc 判 false，App 重启后从缓存重放时**必然**走到本函数
+        // （PlaybackBridge 注册表未命中就把这个文件原样读回来）——生产常态路径。
+        //
+        // 旧实现在这里「同 ts 各建一行」，行 end 又取「下一条记录的起点」：
+        // 原文行的 end 等于它自己的 begin（零时长），译文行反而吃满整段，
+        // 主副文本倒置；上游 TtmlReader 再用 maxOf(start + 1, end) 兜底，
+        // 把原文行压成 1ms —— 真机表现就是「原文闪一下、译文占满整个时长」。
+        //
+        // 正确形状：同一时间戳的第一条是**正文行**，其余几条合并成该行的
+        // **行内译文**（render 输出的 ttm:role="x-translation" span，无独立
+        // 时间轴），译文不再独立成 <p>。
+        // ------------------------------------------------------------------
+
+        /** 同一时间戳归并后的一组：第一条为正文，其余为行内译文（按出现顺序）。 */
+        data class Group(val ts: Long, val mainText: String, val subTexts: List<String>)
+
+        val groups = ArrayList<Group>()
+        var i = 0
+        while (i < sorted.size) {
+            val ts = sorted[i].first
+            val mainText = sorted[i].second
+            val subs = ArrayList<String>()
+            var j = i + 1
+            while (j < sorted.size && sorted[j].first == ts) {
+                val sub = sorted[j].second
+                // 与正文一字不差（同一句被重复打了两个相同时间戳）不算译文，
+                // 否则内容会在行内凭空出现第二遍。
+                if (sub != mainText) subs.add(sub)
+                j++
+            }
+            groups.add(Group(ts, mainText, subs))
+            i = j
         }
-        return render(lines, "Line", emptyList(), emptyList())
+
+        val lines = ArrayList<Line>(groups.size)
+        // 与 lines 下标对齐（render 按 line.lineIndex 取用）；空串 = 该行无译文。
+        val translation = ArrayList<String>(groups.size)
+        for ((idx, g) in groups.withIndex()) {
+            // 行 end = 下一个**严格大于**本行起点的时间戳。取「下一条记录」会
+            // 撞上同 ts 的译文行，把正文行压成零时长（见上面的说明）。
+            // 末行 +3000ms（上游 parseLrc 同款兜底）。
+            val end = if (idx + 1 < groups.size) groups[idx + 1].ts else g.ts + 3_000
+            lines.add(Line(g.ts, end, listOf(Word(-1L, -1L, g.mainText)), lines.size))
+            // 增强 LRC 正常只有一条译文；若同一 ts 上还堆了多条（异常输入），
+            // 按出现顺序用空格连成一段，避免丢内容。
+            translation.add(g.subTexts.joinToString(" "))
+        }
+        return render(lines, "Line", translation, emptyList())
     }
 
     // ------------------------------------------------------------ 渲染
