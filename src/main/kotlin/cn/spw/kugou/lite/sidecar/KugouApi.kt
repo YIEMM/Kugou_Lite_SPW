@@ -239,8 +239,14 @@ object KugouApi {
             val fail = JsonLite.asArray(JsonLite.dig(json, "fail_process")).orEmpty()
                 .mapNotNull { JsonLite.asString(it) }
             val status = JsonLite.asInt(JsonLite.dig(json, "status"))
+            // 审查 ②（agent-24）：status=3 有两副面孔——fail_process 带 buy/pkg 标记
+            // 是真版权/会员（确定性，重试无用）；标记为空则高度疑似**频控**（本文件
+            // :1030 自证：连续取流全部返回 status=3，4 秒 20 次即触发）。频控是
+            // 瞬态，冷却后重试能恢复——文案必须区分，否则 TrackWatcher 的确定性
+            // 失败分类会把频控也判死（弱网下行为退化）。
             lastError = when {
                 fail.contains("buy") || fail.contains("pkg") -> "该曲目需要酷狗会员"
+                status == 3 && fail.isEmpty() -> "取流疑似被频控（稍后自动重试）"
                 // status=3 + privilege=5 是版权/地区限制，不是会员问题
                 status == 3 -> "该曲目受版权限制（可尝试收藏后再播放）"
                 else -> "无可用地址"

@@ -29,7 +29,29 @@ internal class StreamRetryPolicy(
     companion object {
         /** 重试次数上限（G11：确定性失败按此置满直接放弃）。 */
         const val MAX_RETRIES = 3
+
+        /**
+         * 补流失败分类（审查 ②：纯函数，可测）。
+         *
+         * DETERMINISTIC：真版权/会员/缺标识——重试同路必败，判死不浪费时间
+         *   （G-4/G11，真机「5:20AM」案 3 次重试 3 次同路）。
+         * TRANSIENT：网络/频控——重试冷却后可恢复。
+         *
+         * ⚠️ 「频控」必须归 TRANSIENT：酷狗连续取流会让 status=3 全量返回
+         *（KugouApi.probePlayability 注释自证，4 秒 20 次即触发），表现为
+         * 文案「疑似被频控」。若误判成版权，弱网/连续切歌下整张歌单被判死，
+         * 行为比旧版（3 次重试冷却恢复）退化。
+         */
+        fun classify(err: String): RetryClass = when {
+            err.contains("频控") -> RetryClass.TRANSIENT
+            err.contains("版权") || err.contains("会员") || err.contains("取流标识") ->
+                RetryClass.DETERMINISTIC
+            else -> RetryClass.TRANSIENT
+        }
     }
+
+    /** 补流失败类别（见 [classify]）。 */
+    enum class RetryClass { DETERMINISTIC, TRANSIENT }
 
     /** 待重试的曲目 id；null = 无待重试。 */
     @Volatile
