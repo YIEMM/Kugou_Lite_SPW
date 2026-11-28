@@ -150,7 +150,24 @@ object AudioCache {
     private var dir: File? = null
 
     fun configure(baseDir: File) {
-        dir = File(baseDir, "audio-cache").apply { mkdirs() }
+        val cacheDir = File(baseDir, "audio-cache").apply { mkdirs() }
+        dir = cacheDir
+        sweepDownloadResidue(cacheDir)
+    }
+
+    /**
+     * R-2（审查）：清扫下载中断残留（`*.part` / `*.flactmp`）。
+     *
+     * listAudioFiles 已排除这些扩展名（不进缓存表、不参与 LRU），所以它们只是
+     * **白白占盘**：进程被杀/断电时 ensureLocal 正在写的 part、FlacTagWriter
+     * 正在写的 flactmp 都会残留，且没有任何清理面回收。装机后首次启动
+     * configure 时扫一次即可——那时绝无并发下载（播放器尚未开播），删除安全。
+     */
+    private fun sweepDownloadResidue(cacheDir: File) {
+        val swept = cacheDir.listFiles { f ->
+            f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".flactmp"))
+        }?.onEach { runCatching { it.delete() } }?.count { !it.exists() } ?: 0
+        if (swept > 0) Diag.info(TAG, "启动清扫下载残留：$swept 个文件")
     }
 
     /**
