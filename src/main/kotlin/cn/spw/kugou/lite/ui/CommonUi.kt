@@ -263,6 +263,11 @@ internal fun DataTableRow(
     /** 行尾小标签，如「无版权」；null 表示不显示。 */
     badge: String? = null,
     /**
+     * 传入时在行尾渲染队列操作入口（G18：「加入队列 / 插入下一首」菜单）。
+     * null 表示不渲染（历史调用点零改动）。
+     */
+    queueActions: (@Composable () -> Unit)? = null,
+    /**
      * 传入时在行尾显示收藏按钮（N11）。
      *
      * 早期收藏按钮只存在于 `SongRow`，而 `SongRow` **全项目没有调用点** ——
@@ -356,6 +361,8 @@ internal fun DataTableRow(
                 Text3(text = resolvedBadge, color = c.faint, maxLines = 1)
             }
         }
+        // 队列操作入口（G18）：菜单自己管显隐（点开弹 Popup）
+        queueActions?.invoke()
         // 收藏按钮（N11）：只有传了 favorite 的行才显示
         if (favorite != null) FavoriteButton(favorite)
         Text3(

@@ -267,6 +267,8 @@ private fun SongResultList(
                                     album = song.albumName,
                                     duration = song.durationText,
                                     showAlbum = showAlbum,
+                                    // G18：行级队列操作（加入队列 / 插入下一首）
+                                    queueActions = { QueueRowMenu(song) },
                                     onRowClick = { onPick(song, result.songs, index) },
                                     favorite = song,
                                 )

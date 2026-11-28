@@ -70,6 +70,7 @@ object Settings {
         "home", "search", "playlists", "ranks", "daily", "songlist",
         "login", "artist", "album", "settings", "cachemanage",
         "square", "history", "welfare", "discoverdetail", "discovereditor",
+        "queuewall",
         "discover",
     )
 

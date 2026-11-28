@@ -307,4 +307,7 @@ enum class KugouLiteTab {
 
     /** 发现页编辑面板。 */
     DiscoverEditor,
+
+    /** 队列拼贴墙（G18，Folia Lattice 的原生复刻）。 */
+    QueueWall,
 }

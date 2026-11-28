@@ -91,6 +91,7 @@ internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().low
     "welfare" -> KugouLiteTab.Welfare
     "discoverdetail" -> KugouLiteTab.DiscoverDetail
     "discovereditor" -> KugouLiteTab.DiscoverEditor
+    "queuewall" -> KugouLiteTab.QueueWall
     else -> KugouLiteTab.Home // home / discover 别名 / 未知值
 }
 
@@ -180,6 +181,11 @@ private fun KugouLiteBody() {
             onBack = { PageNav.backHome() },
         ) {
             AlbumPage()
+        }
+
+        // 队列拼贴墙（G18）：封面瓷砖网格 + 当前曲放大卡
+        KugouLiteTab.QueueWall -> SubPage(title = "队列拼贴", onBack = { PageNav.backHome() }) {
+            QueueWallPage()
         }
     }
 }
