@@ -374,7 +374,8 @@ object TrackWatcher {
                 title = song.title,
                 artist = song.singer,
                 album = song.albumName.orEmpty(),
-                durationMs = song.durationSec.toLong() * 1000L,
+                // B-1：引擎真实时长（Pisces 采样）优先于接口元数据；0 = 尚未采到，回退接口值
+                durationMs = (engineDurationMs.takeIf { it > 0 } ?: song.durationSec.toLong() * 1000L),
                 coverUrl = song.coverUrl(500),
             )
         }
@@ -834,10 +835,124 @@ object TrackWatcher {
             }
             return
         }
-        val positionMs = readLyricsTime() ?: return
         val speed = readPlaybackSpeed() ?: 1f
+        // B-2（agent-23 配方）：优先 PiscesMediaMonitor.getProgress()——引擎层
+        // 连续位置（非歌词行时间轴），且 position/duration 一体；duration 顺带
+        // 回填 Snapshot（B-1：宿主真实时长优先于接口元数据）。
+        val pisces = readPiscesProgress()
+        if (pisces != null) {
+            AmllExternalPlayback.reportProgress(pisces.positionMs, speed)
+            // duration 回填：记下引擎真实时长，markCurrent 的 putMeta（每轮幂等）
+            // 会用它覆盖 LyricsRegistry metaById 的 durationMs → 下次 publishExternal
+            // 推出正确时长（B-1：宿主真实时长优先于接口元数据）。
+            if (pisces.durationMs > 0) engineDurationMs = pisces.durationMs
+            return
+        }
+        // 降级：歌词行时间轴（现状，S5 迟滞兜底）
+        val positionMs = readLyricsTime() ?: return
         AmllExternalPlayback.reportProgress(positionMs, speed)
     }
+
+    /** PiscesMediaMonitor 缓存（R21）；Progress 的 value 取法复用 stateFlowValueMethod。 */
+    private var piscesMonitorCache: PiscesHandle? = null
+
+    /** B-2/B-1：Pisces 引擎采到的真实时长（毫秒）；>0 时 putMeta 优先采用。 */
+    @Volatile
+    private var engineDurationMs: Long = 0L
+    @Volatile
+    private var piscesLookupFailed = false
+
+    /**
+     * PiscesMediaMonitor.getProgress().value 双采样（间隔 700ms ≈ 轮询周期）：
+     * 引擎 Progress 数据类含 position/duration 两个 long 字段（agent-23 扫描证实
+     * toString 模板 "Progress(position=…, duration=…)"，且无独立 volume 成员）。
+     * 双采样分拣出 position（变化）与 duration（恒定），交 [PiscesProgressSorter]。
+     *
+     * 定位特征（R18-R20）：类 FQN 前缀 com.xuncorp.pisces. + 简单名含
+     * PiscesMediaMonitor；决定性判据 = 类内存在返回 StateFlow 形态且 value 是
+     * 「toString 以 Progress( 开头」对象的方法。失败一次性告警（R22）并永久
+     * 回退歌词轴采样。
+     */
+    private fun readPiscesProgress(): PiscesProgress? {
+        if (piscesLookupFailed) return null
+        return try {
+            val handle: PiscesHandle = piscesMonitorCache ?: findPiscesMonitor().also {
+                if (it == null) {
+                    piscesLookupFailed = true
+                    Diag.warn(TAG, "PiscesMediaMonitor 特征探测失败（降级歌词轴采样，不再重试）")
+                }
+            } ?: return null
+            piscesMonitorCache = handle
+            val monitor = handle.instance.get(null)
+            val method = handle.method
+            val flow = method.invoke(monitor) ?: return null
+            val valueMethod = stateFlowValueMethod(flow)
+            val progress1 = valueMethod.invoke(flow) ?: return null
+            val fields1 = longFieldsOf(progress1)
+            Thread.sleep(700)
+            val progress2 = valueMethod.invoke(flow) ?: return null
+            val fields2 = longFieldsOf(progress2)
+            PiscesProgressSorter.sort(fields1, fields2)
+        } catch (t: Throwable) {
+            if (!piscesLookupFailed) {
+                piscesLookupFailed = true
+                val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                Diag.warn(TAG, "Pisces 进度采样失败（降级歌词轴，不再重试）：${cause.javaClass.simpleName}: ${cause.message}")
+            }
+            null
+        }
+    }
+
+    /**
+     * 特征探测 PiscesMediaMonitor 单例与 getProgress 方法（一次性，结果缓存 R21）。
+     * 判据：类名前缀 com.xuncorp.pisces. + 简单名含 PiscesMediaMonitor（双确认），
+     * 且存在无参方法返回带 Progress(position= 模板 toString 的 StateFlow。
+     */
+    private fun findPiscesMonitor(): PiscesHandle? = runCatching {
+        val loader = javaClass.classLoader
+        val candidates = buildSet {
+            // 常见包路径逐一尝试（R20：前缀匹配编译后不变的特征）
+            listOf(
+                "com.xuncorp.pisces.PiscesMediaMonitor",
+                "com.xuncorp.pisces.core.PiscesMediaMonitor",
+                "com.xuncorp.pisces.service.PiscesMediaMonitor",
+            ).forEach { fqn -> runCatching { loader.loadClass(fqn) }.getOrNull()?.let { add(it) } }
+        }
+        val cls = candidates.firstOrNull { c ->
+            c.name.startsWith("com.xuncorp.pisces.") && c.simpleName.contains("PiscesMediaMonitor")
+        } ?: return null
+        val method = cls.declaredMethods.firstOrNull { m ->
+            m.parameterCount == 0 && runCatching {
+                m.isAccessible = true
+                val inst = cls.declaredFields.firstOrNull { fld ->
+                    java.lang.reflect.Modifier.isStatic(fld.modifiers) && fld.type == cls
+                } ?: return@runCatching false
+                inst.isAccessible = true
+                val flow = m.invoke(inst.get(null)) ?: return@runCatching false
+                val vm = stateFlowValueMethod(flow)
+                val v = vm.invoke(flow) ?: return@runCatching false
+                v.toString().startsWith("Progress(")
+            }.getOrDefault(false)
+        } ?: return null
+        // 构造固定句柄（字段+方法均一次性解析缓存，R21）：
+        // SingletonMethodCache 是 final 不可继承，这里用轻量 PiscesHandle 表达同语义。
+        val instField = cls.declaredFields.firstOrNull { f ->
+            java.lang.reflect.Modifier.isStatic(f.modifiers) && f.type == cls
+        } ?: return null
+        instField.isAccessible = true
+        method.isAccessible = true
+        PiscesHandle(cls.name, instField, method)
+    }.getOrNull()
+
+    /** Progress 实例上的非静态 long 字段（R20：形态特征，名字不参与分拣判据）。 */
+    private fun longFieldsOf(progress: Any): List<LongFieldSnapshot> = runCatching {
+        progress.javaClass.declaredFields
+            .filter { !java.lang.reflect.Modifier.isStatic(it.modifiers) && it.type == Long::class.javaPrimitiveType }
+            .map { f ->
+                f.isAccessible = true
+                LongFieldSnapshot(f.name, (f.get(progress) as? Long) ?: 0L)
+            }
+    }.getOrDefault(emptyList())
 
     /** PlaybackMonitor.getLyricsTime().value（毫秒）；失败返回 null（一次性告警，R22）。 */
     private fun readLyricsTime(): Long? = try {
@@ -955,3 +1070,10 @@ internal class SingletonMethodCache(
         return current to m
     }
 }
+
+/** PiscesMediaMonitor 的固定反射句柄（字段 + 方法一次性解析，R21）。 */
+private class PiscesHandle(
+    val className: String,
+    val instance: java.lang.reflect.Field,
+    val method: java.lang.reflect.Method,
+)
