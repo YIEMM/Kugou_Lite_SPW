@@ -323,8 +323,10 @@ object AudioCache {
         // 宿主播放失败静默跳歌（用户看到「整首播不出来」）。
         // 所以：后来者直接等先到者落盘复用；自己下载的收尾交给
         // [finalizeDownload]，它绝不删除对端的完好文件。
-        val inFlight = acquireInFlightForTest(target.name)
-        if (!inFlight) {
+        // R-1（审查）：acquire 返回 owner 句柄，仅持锁者可释放——超时接手者
+        // 未持锁，无条件 release 会误删先到者的锁，让第三者插进并发下载。
+        val owner = acquireInFlightForTest(target.name)
+        if (!owner) {
             awaitPeerDownload(target, timeoutMs = INFLIGHT_WAIT_MS)?.let { local ->
                 ensureMetadata(song, local, lyrics)
                 return local
@@ -337,23 +339,27 @@ object AudioCache {
         val part = File(cacheDir, "${target.name}." + Thread.currentThread().id + ".part")
         part.delete()
 
-        for (url in stream.allUrls) {
-            if (download(url, part)) {
-                val result = finalizeDownload(part, target)
-                if (result != null) {
-                    Diag.info(TAG, "已缓存 ${target.name}（" + (result.length() / 1024) + " KB）")
-                    ensureMetadata(song, result, lyrics)
-                    releaseInFlightForTest(target.name)
-                    return result
+        // R-1：释放挪进 finally——ensureMetadata 抛异常时旧代码的 release
+        // 不可达，锁泄漏会让后来者空等满 [INFLIGHT_WAIT_MS]。
+        try {
+            for (url in stream.allUrls) {
+                if (download(url, part)) {
+                    val result = finalizeDownload(part, target)
+                    if (result != null) {
+                        Diag.info(TAG, "已缓存 ${target.name}（" + (result.length() / 1024) + " KB）")
+                        ensureMetadata(song, result, lyrics)
+                        return result
+                    }
+                    // finalize 返回 null = 本线程的 part 也不可用（下载内容损坏等）
                 }
-                // finalize 返回 null = 本线程的 part 也不可用（下载内容损坏等）
             }
-        }
 
-        part.delete()
-        releaseInFlightForTest(target.name)
-        Diag.warn(TAG, "全部地址下载失败")
-        return null
+            part.delete()
+            Diag.warn(TAG, "全部地址下载失败")
+            return null
+        } finally {
+            if (owner) releaseInFlightForTest(target.name)
+        }
     }
 
     /**
@@ -377,7 +383,12 @@ object AudioCache {
      */
     internal fun acquireInFlightForTest(key: String): Boolean = inFlightKeys.add(key)
 
-    /** 退出单飞（下载结束/失败都要调，否则后来者白等 [INFLIGHT_WAIT_MS]）。 */
+    /**
+     * 退出单飞（下载结束/失败都要调，否则后来者白等 [INFLIGHT_WAIT_MS]）。
+     * R-1：调用方必须确认自己是 owner（acquire 返回 true）再释放——超时接手者
+     * 没持锁，无条件释放会误删先到者的锁。此约束由调用方保证（release 不校验，
+     * 保留 ForTest 直接驱动测试时序的能力）。
+     */
     internal fun releaseInFlightForTest(key: String) {
         inFlightKeys.remove(key)
     }

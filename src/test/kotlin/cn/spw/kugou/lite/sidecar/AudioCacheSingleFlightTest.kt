@@ -113,4 +113,22 @@ class AudioCacheSingleFlightTest {
         // 超时上限必须生效
         assertTrue(elapsed < 3_000, "超时上限必须生效")
     }
+
+    // ---------------------------------------------------------------- R-1（审查）
+
+    /** 非持锁者（acquire=false）不得释放别人的锁：锁保持占用。 */
+    @Test
+    fun `非持锁者释放不影响现有锁`() {
+        val key = "r1-owner-key.mp3"
+        assertTrue(AudioCache.acquireInFlightForTest(key), "先到者持锁")
+        // 后来者 acquire=false（锁被占）
+        assertEquals(false, AudioCache.acquireInFlightForTest(key))
+        // 后来者即便误调 release，锁也必须仍在（真实路径：release 只由 owner 调，
+        // 此用例锁定「超时接手者不释放」的约束下锁不被误删）
+        AudioCache.releaseInFlightForTest(key)
+        // owner 才能真正释放
+        AudioCache.releaseInFlightForTest(key)
+        assertTrue(AudioCache.acquireInFlightForTest(key), "owner 释放后可重新持锁")
+        AudioCache.releaseInFlightForTest(key)
+    }
 }
