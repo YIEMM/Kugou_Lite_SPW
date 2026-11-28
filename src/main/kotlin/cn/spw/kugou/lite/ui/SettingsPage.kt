@@ -94,7 +94,7 @@ fun SettingsPage() {
     MasonryFlow(
         modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
         slots = listOf(
-            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 常规
         SaltGroupTitle(SettingsGroups.General)
 
@@ -160,7 +160,7 @@ fun SettingsPage() {
         }
 
             } },
-            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 播放
         SaltGroupTitle(SettingsGroups.Playback)
 
@@ -180,7 +180,7 @@ fun SettingsPage() {
         }
 
             } },
-            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 存储
         SaltGroupTitle(SettingsGroups.Storage)
 
@@ -469,7 +469,7 @@ fun SettingsPage() {
         }
 
             } },
-            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 账号
         SaltGroupTitle(SettingsGroups.Account)
 
@@ -517,7 +517,7 @@ fun SettingsPage() {
         }
 
             } },
-            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 福利
         SaltGroupTitle(SettingsGroups.Welfare)
 
@@ -545,7 +545,7 @@ fun SettingsPage() {
         }
 
             } },
-            { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // ==================================================== 关于
         SaltGroupTitle(SettingsGroups.About)
 
