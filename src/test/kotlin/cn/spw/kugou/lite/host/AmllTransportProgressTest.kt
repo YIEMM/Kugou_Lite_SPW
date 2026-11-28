@@ -102,12 +102,20 @@ class AmllTransportProgressTest {
     }
 
     @Test
-    fun `位置停滞判定为暂停`() {
+    fun `位置停滞连续三次才判定为暂停（迟滞）`() {
         AmllExternalPlayback.start()
         AmllExternalPlayback.publish("kugou-P3", "t", "a", "al", 200_000, 0, true)
+        // S5（审查）迟滞：getLyricsTime 按歌词行更新时行间隔可超轮询周期，
+        // 两次停滞就判暂停会让播放中 playing 反复翻转。
         AmllExternalPlayback.reportProgress(10_000, 1.0f)
         AmllExternalPlayback.reportProgress(10_000, 1.0f)
-        assertEquals(false, snapshot()!!["playing"], "位置不动=暂停（两次轮询推进判定）")
+        assertEquals(true, snapshot()!!["playing"], "停滞不足阈值必须仍判在播（迟滞防抖）")
+        AmllExternalPlayback.reportProgress(10_000, 1.0f)
+        AmllExternalPlayback.reportProgress(10_000, 1.0f)
+        assertEquals(false, snapshot()!!["playing"], "连续停滞达阈值（≈2.1s）才判暂停")
+        // 恢复推进立即回到在播
+        AmllExternalPlayback.reportProgress(11_000, 1.0f)
+        assertEquals(true, snapshot()!!["playing"], "位置恢复推进必须立即判回在播")
     }
 
     private companion object {

@@ -125,6 +125,9 @@ internal object AmllExternalPlayback {
     @Volatile
     private var previousProgressMs: Long = -1L
 
+    /** 连续停滞计数（S5 迟滞）：getLyricsTime 按歌词行更新时粒度可超 700ms， */
+    private var stallCount: Int = 0
+
     /**
      * TrackWatcher 轮询采样回调：位置 + 速度。
      *
@@ -138,15 +141,23 @@ internal object AmllExternalPlayback {
             lastProgressMs = positionMs.coerceAtLeast(0)
             lastProgressAtNanos = System.nanoTime()
             lastProgressSpeed = if (speed.isFinite() && speed in 0.1f..8.0f) speed.toDouble() else 1.0
+            // S5（审查）迟滞：位置推进立即判在播；位置相等只累计停滞，连续
+            // STALL_THRESHOLD_FOR_PAUSE 次（≈2.1s @700ms 轮询）才判暂停。
+            // 背景：getLyricsTime 可能按歌词行更新（行间隔可超一个轮询周期），
+            // 无迟滞时播放中会反复翻转 playing。
+            stallCount = if (positionMs.coerceAtLeast(0) > previousProgressMs && previousProgressMs >= 0) 0 else stallCount + 1
         }
     }
 
-    /** playing 判定：有两次采样且位置推进 → 在播。 */
+    /** playing 判定：位置推进 → 在播；连续 [STALL_THRESHOLD_FOR_PAUSE] 次停滞 → 暂停。 */
     private fun playingByProgress(): Boolean {
         // 读到的两个值可能跨一次采样更新，但误差方向只会更保守（不会谎报在播）。
         val prev = previousProgressMs
         val cur = lastProgressMs
-        return prev >= 0 && cur > prev
+        if (prev < 0) return false
+        if (cur > prev) return true
+        // 停滞：只有累计满阈值才判暂停（采样尚无历史时 stallCount 已含首次采样计数）
+        return stallCount < STALL_THRESHOLD_FOR_PAUSE
     }
 
     // ----------------------------------------------------------------
@@ -166,6 +177,9 @@ internal object AmllExternalPlayback {
 
     /** 一份待取歌词；trackId 是 Snapshot 的 uri（raw kugou-xxx，非 external 形态）。 */
     private data class PendingLyrics(val trackId: String, val ttml: String, val revision: Long)
+
+    /** S5 迟滞阈值：连续停滞这么多次采样（@700ms 轮询 ≈2.1s）才判暂停。 */
+    private const val STALL_THRESHOLD_FOR_PAUSE = 3
 
     /**
      * AMLL 端限额：content/spl 各 <= 2_000_000 字符（ExternalPlaybackClient.lyrics），
@@ -254,7 +268,11 @@ internal object AmllExternalPlayback {
                 // 方法表，不受 MBeanInfo 呈现影响，行为不变。
                 override fun getMBeanInfo(): javax.management.MBeanInfo {
                     val info = super.getMBeanInfo()
-                    val attrs = info.attributes.filterNot { it.name == "setVolume" }
+                    // S2（审查）：JMX 对纯 setter 的属性命名是去 set 前缀并 decapitalize，
+                    // 即 setVolume(int) 登记为属性 "Volume" 而非 "setVolume"——按 "setVolume"
+                    // 过滤永远落空（死代码）。按属性名 "Volume" 过滤：AMLL 只查 operations，
+                    // 移除可写属性不影响任何读取路径，还能避免客户端把它当可写属性误用。
+                    val attrs = info.attributes.filterNot { it.name == "Volume" }
                     val ops = info.operations + javax.management.MBeanOperationInfo(
                         "setVolume",
                         "音量百分比（0..100），转发宿主 PlaybackController",
@@ -306,6 +324,15 @@ internal object AmllExternalPlayback {
         // 每次进度更新都抬会让它把同一首歌当成新歌反复重载歌词。
         if (previous?.uri != trackId) {
             trackRevision.incrementAndGet()
+            // S6（审查，顺手）：换曲清进度采样——旧歌的 positionMs 会随新歌 Snapshot
+            // 泄漏一个轮询周期（≤700ms），清掉更干净。
+            synchronized(this) {
+                lastProgressMs = 0L
+                previousProgressMs = -1L
+                lastProgressAtNanos = 0L
+                lastProgressSpeed = 1.0
+                stallCount = 0
+            }
             current = Track(
                 uri = trackId, title = title, artist = artist, album = album,
                 coverUrl = coverUrl.orEmpty(),
@@ -555,7 +582,12 @@ internal object AmllExternalPlayback {
             ((m.invoke(i) as Float) * 100).toInt().coerceIn(0, 100)
         } catch (t: Throwable) {
             // R22：定位失败必须可诊断。用只记一次的告警，避免 AMLL 每秒轮询刷屏。
-            volumeLookupFailed = true
+            // S3（审查）：宿主类还没加载（ClassNotFoundException）是时序问题而非缺陷，
+            // 不能置永久降级标志——否则注释里说的「下一轮自然恢复」永不发生；
+            // 其他异常（如方法签名变更）才是真失败，保持永久降级防刷屏。
+            if (t !is ClassNotFoundException) {
+                volumeLookupFailed = true
+            }
             Diag.debug(TAG, "读宿主音量失败（降级 100）：${t.javaClass.simpleName}: ${t.message}")
             100
         }
@@ -617,14 +649,18 @@ internal object AmllExternalPlayback {
         // ③播放控制：统一走「宿主控制器按名反射调用」。转发失败只记中文日志降级
         //（R22）：单测/宿主未就绪时安静返回 void，绝不能打断 AMLL 的轮询线程。
         private fun forwardTransport(name: String) {
+            // S1（审查）：原实现「?: return」在方法缺失时直接退出，失败日志一行不打（R22）。
+            // 改为「?: false」把缺失折算成失败，统一走下方日志。
             val ok = runCatching {
                 PlaybackBridge.volumeForwarder()?.let { ctrl ->
                     val m = ctrl.javaClass.methods.firstOrNull {
                         it.name == name && it.parameterCount == 0
-                    } ?: return
-                    m.isAccessible = true
-                    m.invoke(ctrl)
-                    true
+                    } ?: false
+                    if (m is java.lang.reflect.Method) {
+                        m.isAccessible = true
+                        m.invoke(ctrl)
+                        true
+                    } else false
                 } ?: false
             }.getOrDefault(false)
             if (!ok) Diag.debug(TAG, "转发 $name 失败（忽略）：控制器未就绪或方法缺失")
@@ -640,16 +676,19 @@ internal object AmllExternalPlayback {
             // 优先复用 PlaybackBridge 已缓存的控制器句柄（它切歌时已解析好，R21）；
             // 桥还没就绪时按名反射定位（javap 证实 changeVolume(float) 未混淆），
             // 失败记中文日志降级（R22）：音量调不动只影响 AMLL 滑块，绝不能抛异常。
+            // S1（审查）：方法缺失时原「?: return」跳过日志，改「?: false」统一走失败日志。
             val clamped = percent.coerceIn(0, 100)
             val value = clamped / 100f
             val ok = runCatching {
                 PlaybackBridge.volumeForwarder()?.let { ctrl ->
                     val m = ctrl.javaClass.methods.firstOrNull {
                         it.name == "changeVolume" && it.parameterCount == 1 && it.parameterTypes[0] == Float::class.javaPrimitiveType
-                    } ?: return
-                    m.isAccessible = true
-                    m.invoke(ctrl, value)
-                    true
+                    } ?: false
+                    if (m is java.lang.reflect.Method) {
+                        m.isAccessible = true
+                        m.invoke(ctrl, value)
+                        true
+                    } else false
                 } ?: false
             }.getOrDefault(false)
             if (ok) {
