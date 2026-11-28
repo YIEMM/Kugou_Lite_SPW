@@ -261,31 +261,12 @@ internal object AmllExternalPlayback {
             // 真机表现会是「AMLL 音量滑块一动就报未接受」。所以这里用 customizeMBeanInfo
             // 把 setVolume 从 attributes 挪进 operations —— invoke 的路由走 StandardMBean
             // 的接口方法表，不受 MBeanInfo 呈现影响，行为不变、可被发现。
-            val bean = object : StandardMBean(Receiver(), ExternalPlaybackMBean::class.java, false) {
-                // StandardMBean 没有 customizeMBeanInfo 钩子（javap 证实）；可覆写点是
-                // getMBeanInfo()。这里直接构造改好的 MBeanInfo：setVolume 从 attributes
-                // 移除、以 operation 形态补回。invoke 路由走 StandardMBean 内部的接口
-                // 方法表，不受 MBeanInfo 呈现影响，行为不变。
-                override fun getMBeanInfo(): javax.management.MBeanInfo {
-                    val info = super.getMBeanInfo()
-                    // S2（审查）：JMX 对纯 setter 的属性命名是去 set 前缀并 decapitalize，
-                    // 即 setVolume(int) 登记为属性 "Volume" 而非 "setVolume"——按 "setVolume"
-                    // 过滤永远落空（死代码）。按属性名 "Volume" 过滤：AMLL 只查 operations，
-                    // 移除可写属性不影响任何读取路径，还能避免客户端把它当可写属性误用。
-                    val attrs = info.attributes.filterNot { it.name == "Volume" }
-                    val ops = info.operations + javax.management.MBeanOperationInfo(
-                        "setVolume",
-                        "音量百分比（0..100），转发宿主 PlaybackController",
-                        arrayOf(javax.management.MBeanParameterInfo("percent", "int", "音量百分比")),
-                        "void",
-                        javax.management.MBeanOperationInfo.ACTION,
-                    )
-                    return javax.management.MBeanInfo(
-                        info.className, info.description,
-                        attrs.toTypedArray(), info.constructors, ops, info.notifications,
-                    )
-                }
-            }
+            // G13：setVolume 返回 Boolean 后，StandardMBean 自省自动把它归为
+            // operation（非 void 返回 = 方法而非可写属性），无需手造 MBeanInfo。
+            // 旧的手造覆写（S2 按属性名 "Volume" 过滤 + 补 "void" operation）
+            // 从根上删除——改返回类型是唯一正确解，任何 MBeanInfo 改写都有
+            // 与 StandardMBean 缓存行为不一致的风险。
+            val bean = StandardMBean(Receiver(), ExternalPlaybackMBean::class.java, false)
             if (server.isRegistered(name)) server.unregisterMBean(name)
             server.registerMBean(bean, name)
             registered = true
@@ -447,6 +428,15 @@ internal object AmllExternalPlayback {
 
     /** 测试缝：不经 MBean 直接读 Snapshot（AmllLyricsIdentitySyncTest 校验字段同源）。 */
     internal fun getSnapshotPublicForTest(): javax.management.openmbean.CompositeData = snapshotData()
+
+    /**
+     * 测试缝（G13）：把同一份 Receiver 注册到测试指定的 server/name，
+     * 让 AmllVolumeContractTest 按真机注册路径（StandardMBean + 接口反射自省）
+     * 走 AMLL 的两步契约（operations 发现 → invoke 验返回值）。
+     */
+    internal fun registerMBeanForTest(server: javax.management.MBeanServer, name: javax.management.ObjectName) {
+        server.registerMBean(StandardMBean(Receiver(), ExternalPlaybackMBean::class.java, false), name)
+    }
 
     /** external 身份五元组（endpoint/playbackProvider/sessionId/trackRevision/uri）；未推送时 null。 */
     data class ExternalIdentity(
@@ -631,11 +621,18 @@ internal object AmllExternalPlayback {
         fun getLyrics(): CompositeData?
 
         /**
-         * ②音量：AMLL 端 ExternalPlaybackClient.volume 按 MBeanInfo.operations 找
-         * setVolume(int)（找不到返回 false → AmllRuntime 抛「未接受音量调节」）。
-         * 百分比语义（0..100），转发 PlaybackController.changeVolume(pct/100f)。
+         * ②音量：百分比语义（0..100），转发 PlaybackController.changeVolume(pct/100f)。
+         * 成功转发返回 true，失败返回 false。
+         *
+         * ## 为什么必须返回 Boolean（G13 根因，真机 2026-11-28 音量条拖动无效）
+         *
+         * AMLL 端 ExternalPlaybackClient.kt:86 要求 MBean invoke("setVolume") 的
+         * **返回值 == true** 才算接受；旧签名 void → JMX invoke 返回 null →
+         * null == true 恒 false → AMLL 抛「外部音源未接受音量操作」并被它自己
+         * 吞进 stderr（不进 kugou-lite.log）。Boolean 化后 JMX 自省自动把它归为
+         * operation（不再当可写属性），手造 MBeanInfo 覆写一并删除。
          */
-        fun setVolume(percent: Int)
+        fun setVolume(percent: Int): Boolean
 
         /**
          * ③播放控制：AMLL 端 supportsTransport（ExternalPlaybackClient :70-77）要求
@@ -681,12 +678,12 @@ internal object AmllExternalPlayback {
         override fun previous() = forwardTransport("previous")
         override fun next() = forwardTransport("next")
 
-        override fun setVolume(percent: Int) {
+        override fun setVolume(percent: Int): Boolean {
             // ②音量：转发宿主 PlaybackController.changeVolume(float 0..1)。
             // 优先复用 PlaybackBridge 已缓存的控制器句柄（它切歌时已解析好，R21）；
             // 桥还没就绪时按名反射定位（javap 证实 changeVolume(float) 未混淆），
             // 失败记中文日志降级（R22）：音量调不动只影响 AMLL 滑块，绝不能抛异常。
-            // S1（审查）：方法缺失时原「?: return」跳过日志，改「?: false」统一走失败日志。
+            // G13：返回值是 AMLL 的验收依据（invoke 结果 == true），失败必须 false。
             val clamped = percent.coerceIn(0, 100)
             val value = clamped / 100f
             val ok = runCatching {
@@ -704,8 +701,9 @@ internal object AmllExternalPlayback {
             if (ok) {
                 Diag.debug(TAG, "已转发音量：$clamped%")
             } else {
-                Diag.debug(TAG, "转发音量失败（忽略）：控制器未就绪或 changeVolume(float) 缺失")
+                Diag.debug(TAG, "转发音量失败：控制器未就绪或 changeVolume(float) 缺失")
             }
+            return ok
         }
 
         override fun seekTo(uri: String, positionMs: Long): Boolean = runCatching {
