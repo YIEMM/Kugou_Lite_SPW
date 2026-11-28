@@ -82,23 +82,32 @@ object Settings {
         private set
 
     /**
-     * AMLL into SPW 桥开关，键 amllBridge，**默认 true**。
+     * 用户可见名「**AMLL适配**」的总开关，键沿用 amllBridge，**默认 false（关闭）**。
      *
-     * ## 为什么默认开
+     * 一个开关管住本插件与 AMLL 插件的**全部**互通：
      *
-     * 桥只在**两个条件同时成立**时才真的干活：宿主进程里存在 AMLL 注册的 MBean 接收器，
-     * 且当前曲目身份（[cn.spw.kugou.lite.host.TrackWatcher.currentIdentity]）读得到。
-     * 没装 AMLL 的用户得到的是「每 500ms 一次 isRegistered 查询」这种廉价 no-op，
-     * 所以默认开 = 装上就好用，用户不必先找到这个开关。
+     * 1. TTML 歌词投喂（[cn.spw.kugou.lite.host.AmllBridge]）；
+     * 2. 底栏信息；
+     * 3. 外部播放源（[cn.spw.kugou.lite.host.AmllExternalPlayback]）。
      *
-     * 真出问题（例如与某个 AMLL 版本不兼容）可以在设置里关掉：关闭后
-     * [cn.spw.kugou.lite.KugouLitePlugin.start] 不再给桥接线身份来源，
-     * 桥自然空转（一个字节的 TTML 都不会投喂）。**重启插件后生效**。
+     * ## 为什么默认关（用户要求 2026-11-28：「默认情况下有关 AMLL 兼容有关的全部关闭」）
      *
-     * 非法值一律回退 true（见 [amllBridgeFrom]）。
+     * 早期默认开，理由是「装上就好用」。真机反馈说明这个代价太大：外部播放源一旦
+     * 注册 MBean，AMLL 就整体进入「外部播放」模式，界面全由插件驱动 ——
+     * 歌词能显示了，但封面 / 进度 / 播放控制 / 播放列表都异常。对没装 AMLL
+     * 或只想用原生界面的用户，这属于「默认改变了别人的播放器行为」。
+     * 所以改成默认关：想要增强的用户主动打开，出问题也知道是这里。
+     *
+     * ## 关闭时做什么
+     *
+     * [cn.spw.kugou.lite.KugouLitePlugin.start] 不再给桥接线身份来源（桥空转，
+     * 一字节 TTML 都不投喂），并连带注销 ExternalPlayback MBean，
+     * 让 AMLL 立刻退回原生界面。
+     *
+     * 非法值 / 缺失一律回退 false（见 [amllBridgeFrom]）：与出厂默认一致。
      */
     @Volatile
-    var amllBridge: Boolean = true
+    var amllBridge: Boolean = false
         private set
 
     // ------------------------------------------------ 纯函数解析（供测试与 load 复用）
@@ -117,14 +126,17 @@ object Settings {
         raw?.trim()?.equals("true", ignoreCase = true) == true
 
     /**
-     * 解析 AMLL 桥开关：仅 "false"（忽略大小写）为 false。
+     * 解析「AMLL适配」总开关：仅明确写了 true 才算开。
      *
-     * 与 [logDebugFrom] 反着写：本键默认 **true**，所以只有用户明确存了 false 才关。
-     * null（老配置文件里没有这一项）与手改乱的值都回退 true ——
-     * 「解析不了」不该等于「静默关掉一个默认开启的能力」。
+     * 与 [logDebugFrom] 同向（默认关）：null（老配置文件里没有这一项）、空串、
+     * 手改乱的值一律回退 **false**，与出厂默认保持一致。
+     *
+     * 为什么反着改回「解析不了 = 关」：本能力默认关闭，且开着会接管 AMLL 的
+     * 整个界面。解析失败时宁可少开一个增强，也不要替用户把播放器界面改掉。
+     * 用户主动打开会写入 true，不受这条回退影响。
      */
     fun amllBridgeFrom(raw: String?): Boolean =
-        raw?.trim()?.equals("false", ignoreCase = true) != true
+        raw?.trim()?.equals("true", ignoreCase = true) == true
 
     /**
      * 缓存容量上限（GB，用户需求：默认 1 GB）。
@@ -191,7 +203,7 @@ object Settings {
         coverRateInvisible = 2
         startupTab = DEFAULT_STARTUP_TAB
         logDebug = false
-        amllBridge = true
+        amllBridge = false
         // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
         Diag.debugEnabled = false
     }
@@ -220,7 +232,7 @@ object Settings {
             Diag.debugEnabled = logDebug
             Diag.info(
                 TAG,
-                "已载入设置：音质=${quality.label} 启动页=$startupTab 调试日志=$logDebug AMLL桥=$amllBridge",
+                "已载入设置：音质=${quality.label} 启动页=$startupTab 调试日志=$logDebug AMLL适配=$amllBridge",
             )
         } catch (e: Exception) {
             Diag.warn(TAG, "读取设置失败：${e.message}")
@@ -279,19 +291,28 @@ object Settings {
     }
 
     /**
-     * 设置 AMLL 桥开关；**重启插件后生效**。
+     * 保存「AMLL适配」总开关。
      *
-     * ## 为什么不做运行中动态拆线
+     * ## 生效时机（两半，不要混）
      *
-     * 身份来源是 KugouLitePlugin.start() 一次性 configure 给桥的。运行中拆线只能
-     * 调 AmllBridge.close()，那会连带撤回已经投喂给 AMLL 的 TTML 与底栏 ——
-     * 用户看起来就是「歌词突然全没了」。与其猜他想立刻生效还是留着现状，
-     * 不如记下设置、下次启动按新值接线（日志里明确写「重启后生效」）。
+     * - **外部播放源**：调用方（设置页）紧接着调
+     *   [cn.spw.kugou.lite.host.AmllExternalPlayback.setEnabled] —— 关闭即刻注销
+     *   MBean，AMLL 立刻退回原生界面，**不用重启**。这是用户最在意的副作用，
+     *   必须立刻生效。
+     * - **TTML 投喂 / 底栏**：[cn.spw.kugou.lite.KugouLitePlugin.start] 一次性把
+     *   身份来源 configure 给桥，运行中拆线只能 close()，那会连带撤回已投喂的
+     *   TTML 与底栏 —— 用户看起来就是「歌词突然全没了」。所以这一半留给下次
+     *   启动按新值接线（日志里明确写「重启后生效」）。
+     *
+     * ## 为什么本方法不直接调 setEnabled
+     *
+     * 依赖方向是 host → sidecar，sidecar 不得反向 import host 包（同本文件
+     * LEGAL_STARTUP_TABS 不回引 ui 枚举的理由）。让 UI 层同时调两处，边界干净。
      */
     fun setAmllBridge(v: Boolean) {
         amllBridge = v
         save()
-        Diag.info(TAG, "AMLL 桥已${if (v) "开启" else "关闭"}（重启插件后生效）")
+        Diag.info(TAG, "AMLL适配已${if (v) "开启" else "关闭"}（歌词/底栏重启插件后生效，外部播放源即时生效）")
     }
 
     private fun save() {

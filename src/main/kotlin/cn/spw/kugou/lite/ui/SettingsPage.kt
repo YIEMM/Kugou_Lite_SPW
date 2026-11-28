@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import cn.spw.kugou.lite.BuildInfo
 import cn.spw.kugou.lite.diag.Diag
+import cn.spw.kugou.lite.host.AmllExternalPlayback
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.AuthStore
@@ -70,8 +71,10 @@ fun SettingsPage() {
     // 启动页：本地镜像 Settings.startupTab（点选后立刻反映选中态）
     var startupTabRaw by remember { mutableStateOf(Settings.startupTab) }
     var startupText by remember { mutableStateOf<String?>(null) }
-    // 调试日志 / 自动签到（布尔项统一走 SaltSwitchRow + 自绘 SaltSwitch）
+    // 调试日志 / AMLL适配 / 自动签到（布尔项统一走 SaltSwitchRow + 自绘 SaltSwitch）
     var logDebug by remember { mutableStateOf(Settings.logDebug) }
+    // 「AMLL适配」总开关：镜像 Settings.amllBridge（默认 false）
+    var amllBridge by remember { mutableStateOf(Settings.amllBridge) }
     var autoSign by remember { mutableStateOf(WelfareApi.autoSignIn) }
     // 待二次确认的缓存目录变更（null = 无；存储层文档要求迁移/删除二选一后才落盘）
     var dirConfirm by remember { mutableStateOf<DirChange?>(null) }
@@ -143,6 +146,30 @@ fun SettingsPage() {
                 onCheckedChange = { next ->
                     Settings.setLogDebug(next)
                     logDebug = next
+                },
+            )
+
+            // 「AMLL适配」总开关（R23）：一个开关管住全部 AMLL 互通。
+            //
+            // ## 为什么保存时要调两个地方
+            //
+            // - Settings.setAmllBridge：落盘，下次启动按新值决定桥是否接线；
+            // - AmllExternalPlayback.setEnabled：外部播放源**即时**装卸 ——
+            //   AMLL 一旦看见这个 MBean 就整体切到「外部播放」模式，界面全由插件
+            //   驱动（用户反馈：封面 / 进度 / 播放控制 / 播放列表都会异常）。
+            //   所以关掉时必须当场注销，不能等重启 —— 否则用户以为关掉了，
+            //   界面却还是错乱的。
+            //
+            // 依赖方向 ui → host / sidecar，两处都能直接 import，不需要中转。
+            SaltSwitchRow(
+                title = "AMLL适配",
+                subtitle = "控制本插件与 AMLL 插件的全部互通（歌词投喂、底栏信息、外部播放源）。关闭后 AMLL 恢复原生界面",
+                checked = amllBridge,
+                onCheckedChange = { next ->
+                    Settings.setAmllBridge(next)
+                    AmllExternalPlayback.setEnabled(next)
+                    amllBridge = next
+                    Diag.info("[settings] AMLL适配已${if (next) "开启" else "关闭"}")
                 },
             )
 

@@ -94,7 +94,7 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             }
         }.onFailure { Diag.warn("[welfare] 自动签到跳过：${it.message}") }
 
-        // AMLL into SPW 桥接线（Task 3）。
+        // 「AMLL适配」总开关接线（R23）。
         //
         // ## 为什么在这里 configure
         //
@@ -103,9 +103,21 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // - Settings 已 configure，开关读得到；
         // - 走到这里插件本体已经能正常工作，桥出问题只影响 AMLL 增强。
         //
-        // 开关关闭时**不接线**：identityProvider 保持 null，桥的 worker 即便
-        // 被后面的 offer 唤醒，也只会每轮读到「无身份」而静默空转 —— 一字节
-        // TTML 都不会投喂（改设置后需重启插件，见 Settings.setAmllBridge）。
+        // ## 开关管住全部 AMLL 互通（歌词投喂 + 底栏 + 外部播放源）
+        //
+        // 打开时：桥接线；外部播放源不在这里注册（等第一次 publish 才注册，
+        // 避免还没播歌就抢走 AMLL 的界面控制权）。
+        //
+        // 关闭时做两件事：
+        // 1. 不接线：identityProvider 保持 null，桥的 worker 即便被 offer 唤醒，
+        //    也只会每轮读到「无身份」而静默空转 —— 一字节 TTML 都不会投喂；
+        // 2. **必须**调 AmllExternalPlayback.setEnabled(false)（内部会 close()）。
+        //    这是 R23 的核心：
+        //    只关桥不注销外部播放源的话，上一轮会话（或本次启动更早的某条路径）
+        //    注册的 MBean 会继续挂着，AMLL 仍停在「外部播放」模式 ——
+        //    用户反馈过这个副作用：歌词能显示，但封面 / 进度 / 播放控制 /
+        //    播放列表全异常。注销后 AMLL 立刻恢复原生界面。
+        //    同时把门闩关掉，防止后续切歌的 publish() 又把它注册回来。
         //
         // ## 为什么 fail-safe
         //
@@ -114,17 +126,21 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // 的理由一致。
         runCatching {
             if (Settings.amllBridge) {
+                // 先把门闩打开：本次是「允许互通」，后续切歌 publish 才能注册。
+                cn.spw.kugou.lite.host.AmllExternalPlayback.setEnabled(true)
                 cn.spw.kugou.lite.host.AmllBridge.configure(
                     object : cn.spw.kugou.lite.host.HostIdentityProvider {
                         override fun current(): cn.spw.kugou.lite.host.HostIdentity? =
                             cn.spw.kugou.lite.host.TrackWatcher.currentIdentity()
                     },
                 )
-                Diag.info("[amll] 桥已接线：身份来源=TrackWatcher.currentIdentity")
+                Diag.info("[amll] AMLL适配已开启：桥已接线（身份来源=TrackWatcher.currentIdentity），外部播放源待点歌后注册")
             } else {
-                Diag.info("[amll] 桥已关闭（设置 amllBridge=false），不接线")
+                // 关闸 + 注销：两步都要，缺一步 MBean 就会复活或残留。
+                cn.spw.kugou.lite.host.AmllExternalPlayback.setEnabled(false)
+                Diag.info("[amll] AMLL适配已关闭（设置 amllBridge=false）：不接线，外部播放源已注销，AMLL 走原生界面")
             }
-        }.onFailure { Diag.warn("[amll] 桥接线失败（不影响插件）：${it.message}") }
+        }.onFailure { Diag.warn("[amll] AMLL适配接线失败（不影响插件）：${it.message}") }
 
         Diag.info("=== start 完成 ===")
     }
@@ -176,6 +192,12 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // close() 本身也是 fail-safe（内部全 runCatching）：AMLL 没装时它就是
         // 一次空操作，绝不能因此中断后续 stop 流程。
         runCatching { cn.spw.kugou.lite.host.AmllBridge.close() }
+        // 同时注销外部播放源（R23）：插件卸载后若 MBean 还挂着，AMLL 会一直
+        // 认为「有个外部音源在播」，界面停留在外部播放模式（封面/进度/播放
+        // 控制异常），而我们已经不再推送 —— 那是最坏的状态：既没增强，又坏了原生。
+        // 走 setEnabled(false) 而不是裸 close()：顺手关闸，防止 daemon 线程里
+        // 还在路上的 publish 把它注册回来。
+        runCatching { cn.spw.kugou.lite.host.AmllExternalPlayback.setEnabled(false) }
         // 必须停掉切歌监听：它是 daemon 线程，插件停止后仍会按 700ms 轮询，
         // 直到宿主进程退出（N18 附带问题 / BUG-31 家族）。
         runCatching { cn.spw.kugou.lite.host.TrackWatcher.stop() }
