@@ -404,6 +404,14 @@ object AmllBridge : AutoCloseable {
         }
         Diag.debug(TAG, "已提交 TTML（$operation）：${selected.trackId} 长度=${ttml.length}")
 
+        // P0：外部模式下 AMLL 的歌词文档只来自我们 MBean 的 Lyrics 属性
+        //（AmllRuntime.externalDocument），selectLyrics 通道被绕过 —— 所以 TTML
+        // 转换成功后必须同步挂进 ExternalPlayback 的缓存，换曲时由 publish/clear
+        // 的身份门禁自动失效。这与 selectLyrics 投喂不冲突：两通道并存，老版 AMLL
+        //（无 External Playback）仍走 selectLyrics。
+        runCatching { AmllExternalPlayback.offerLyrics(selected.trackId, ttml) }
+            .onFailure { Diag.debug(TAG, "Lyrics 缓存异常（忽略）：${it.message}") }
+
         // 提交途中宿主可能又切歌了：这时不能把「已提交」记在当前选择名下，
         // 否则这份内容永远不会被撤回（漏清 = AMLL 里挂着上一首的歌词）。
         val stillCurrent = currentIdentity()?.trackId == selected.trackId
