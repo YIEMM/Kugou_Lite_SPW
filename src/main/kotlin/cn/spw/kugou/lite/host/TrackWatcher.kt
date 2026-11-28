@@ -200,7 +200,19 @@ object TrackWatcher {
      */
     fun currentIdentity(): HostIdentity? {
         val id = readCurrentTrackId()?.takeIf { it.isNotBlank() } ?: return null
-        val path = readCurrentAudioPath()?.takeIf { it.isNotBlank() } ?: return null
+        // path 读不到时传空串，**不是** return null。
+        //
+        // 依据（读 amll-into-spw 0.10.0 源码 interop/TrackIdentity.kt:14-15）：
+        //   任一端 path 为空 => 只要求「两端都为空」且「id 非空且相等」才算匹配。
+        // 即协议**允许**调用方只给 trackId。我们不能凭空造 path：宿主 MediaItem.path
+        // 是我们自己入队时塞的本地缓存路径，而 AMLL 端 currentIdentity 取的是同一个
+        // media.path（AmllRuntime.hostIdentityFor），我们自拼一个形态不同的串只会让
+        // matches 走 normalized 比较然后不等 => 整条拒收。
+        //
+        // 实证：宿主 WorkshopApi.playback().getCurrentMediaItem() 在真机恒返回 null
+        // （同款反射 readFromWorkshopApi 的注释已写明「常返回 null，仅作兜底」），
+        // 所以这里几乎总是空串分支。空串让 AMLL 退化成纯 id 比对，正是想要的效果。
+        val path = readCurrentAudioPath().orEmpty()
         return HostIdentity(id, path)
     }
 
