@@ -98,7 +98,7 @@ fun SettingsPage() {
         // ==================================================== 常规
         SaltGroupTitle(SettingsGroups.General)
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
                 "启动页",
                 subtitle = "打开插件页面时默认进入的页面",
@@ -164,7 +164,7 @@ fun SettingsPage() {
         // ==================================================== 播放
         SaltGroupTitle(SettingsGroups.Playback)
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
             Settings.Quality.entries.forEach { q ->
                 SaltSettingRow(
                     q.label,
@@ -184,7 +184,7 @@ fun SettingsPage() {
         // ==================================================== 存储
         SaltGroupTitle(SettingsGroups.Storage)
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
                 "音频缓存",
                 subtitle = "已下载的歌曲与封面 · 点按可逐条管理",
@@ -210,9 +210,7 @@ fun SettingsPage() {
                     }
                 },
             )
-        }
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             // 容量上限（F36 R5 文案）：上限按目录分别 enforce（音频与封面各一份配额），
             // 合计占用可达 2 倍——必须如实说「每类各 X GB」，不能让用户以为总共 1 GB
             SaltSettingRow(
@@ -475,7 +473,7 @@ fun SettingsPage() {
         // ==================================================== 账号
         SaltGroupTitle(SettingsGroups.Account)
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
                 if (AuthStore.isLoggedIn) {
                     "已登录：${AuthStore.nickname ?: AuthStore.userId}"
@@ -523,7 +521,7 @@ fun SettingsPage() {
         // ==================================================== 福利
         SaltGroupTitle(SettingsGroups.Welfare)
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
                 "签到日历",
                 subtitle = "每日签到 / 听歌领取 / 广告领取 · 打卡记录",
@@ -551,7 +549,7 @@ fun SettingsPage() {
         // ==================================================== 关于
         SaltGroupTitle(SettingsGroups.About)
 
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Text3("Kugou Lite", color = c.text)
                 Text3(

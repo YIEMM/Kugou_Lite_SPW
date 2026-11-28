@@ -205,4 +205,23 @@ class SaltControlsTest {
         assertEquals(listOf(0, 0), assignMasonryColumns(listOf(1, 2), 0))
         assertEquals(listOf(0, 1), assignMasonryColumns(listOf(10, 20), 5))
     }
+
+    /**
+     * 槽内容缩进（用户反馈 2026-11-28：列距要从 32px 压到 ~20px）。
+     *
+     * 卡片水平边距从调用方挪进 MasonryFlow 统一注入：外缘 16dp（窗口边距不变）、
+     * 内缘 10dp（两列列距 = 10+10 = 20px）。**两列的左右 inset 总和必须相等**
+     * （16+10 = 10+16 = 26）：测量约束按总 inset 计算，与「卡进哪列」无关，
+     * 否则先有鸡还是先有蛋（高度依赖宽度，分配依赖高度）。
+     */
+    @Test
+    fun `瀑布流槽内容缩进`() {
+        assertEquals(16, masonryInsetStart(0, 1))
+        assertEquals(16, masonryInsetStart(0, 2), "左列外缘=窗口边距 16dp")
+        assertEquals(10, masonryInsetStart(1, 2), "右列内缘=10dp（列距 20px）")
+        // 右列外缘：槽宽 - 起点 inset - 内容宽 = 16（代入 slotW=1000 验证恒等式）
+        assertEquals(16, 1000 - masonryInsetStart(1, 2) - (1000 - masonryContentInset(2)))
+        assertEquals(32, masonryContentInset(1), "单列：左右各 16dp，与原布局一致")
+        assertEquals(26, masonryContentInset(2), "两列：16+10=10+16，总和相等是测量前提")
+    }
 }

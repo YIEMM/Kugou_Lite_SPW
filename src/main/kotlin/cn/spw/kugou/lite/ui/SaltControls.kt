@@ -308,6 +308,28 @@ internal fun assignMasonryColumns(heights: List<Int>, columns: Int): List<Int> {
     }
 }
 
+// 槽内容缩进（dp）。卡片水平边距由 MasonryFlow 统一注入（SettingsPage 的 SaltCard
+// 不再自带 padding(horizontal)）：外缘 16dp 保持窗口边距不变；两列时内缘 10dp，
+// 列距 = 10+10 = 20px（用户反馈 32px 横向过松，2026-11-28）。
+private const val MASONRY_INSET_OUTER = 16
+private const val MASONRY_INSET_INNER = 10
+
+/**
+ * 第 [col] 列的槽内容**起始**缩进（dp）。
+ * 单列 = 16（窗口边距）；两列左列 = 16、右列 = 10。
+ * 注意右列分组标题（宿主组件自带 16dp 缩进）会比卡片边框凸出 6dp，深色主题下不可辨。
+ */
+internal fun masonryInsetStart(col: Int, cols: Int): Int =
+    if (cols == 2 && col == 1) MASONRY_INSET_INNER else MASONRY_INSET_OUTER
+
+/**
+ * 该列数下槽内容的**总**水平 inset（dp）：测量约束宽 = 槽宽 - 总 inset。
+ * 两列必须 16+10 = 10+16 = 26 —— 左右列总 inset 相等，测量宽度才与
+ * 「卡进哪列」无关（高度依赖宽度、分配依赖高度，不能互相依赖）。
+ */
+internal fun masonryContentInset(cols: Int): Int =
+    if (cols == 2) MASONRY_INSET_OUTER + MASONRY_INSET_INNER else 2 * MASONRY_INSET_OUTER
+
 /**
  * 设置页瀑布流容器：把 [slots]（每个 = 一个分组的标题 + 卡片）按宽度自适应排成
  * 1~2 列，每张卡进当前最矮的列（[assignMasonryColumns]）。
@@ -318,39 +340,37 @@ internal fun assignMasonryColumns(heights: List<Int>, columns: Int): List<Int> {
  * （KugouLitePage 布局硬约束），再套自己的滚动会让滚动范围归零。这里用
  * SubcomposeLayout 一次性量出每槽高度再排布：六个分组都是小卡，急切测量无性能问题。
  *
- * ## 缩进语义（P3 布局硬约束）
+ * ## 缩进语义（P3 布局硬约束的瀑布流适配）
  *
- * 本容器**不加水平 padding**：槽内的 SaltGroupTitle（宿主 ItemOuterTitle 自带
- * 16dp 缩进）与 SaltCard（自带 padding(horizontal = 16.dp)）保持与单列布局
- * 完全相同的相对关系，窗口边距与标题对齐行为不变。
+ * 卡片的水平边距**由本容器统一注入**（[masonryInsetStart]/[masonryContentInset]），
+ * SettingsPage 的 SaltCard **不再自带** padding(horizontal = 16.dp)。外缘 16dp 保持
+ * 窗口边距与「分组标题（宿主组件自带 16dp 缩进）对齐卡片左缘」的原观感；两列时
+ * 内缘 10dp 使视觉列距 = 10+10 = 20px（用户反馈 32px 横向过松、与纵向不成比例，
+ * 2026-11-28 截图）。仅右列标题会凸出卡片边框 6dp，深色下不可辨。
  *
  * @param slots 每个槽 = 一个分组的完整内容（标题 + 卡片），槽内自带垂直间距
  * @param verticalGap 槽间垂直间距（与页面原 spacedBy(12.dp) 一致）
- * @param horizontalGap 两列之间的**额外**间距。默认 0：槽内卡片自带
- *   padding(horizontal = 16.dp)（P3 约定），两列卡片的视觉列距 = 16+0+16 = 32dp，
- *   与垂直组距（12dp gap + 分组标题自带顶距 ≈ 28dp）基本对称。曾默认 12dp，
- *   真机反馈列距 44dp 横向过松、与纵向不成比例（用户截图 2026-11-28）。
- * @param twoColumnMinWidth 出两列的最小内容宽度（两列各半后仍需能容纳
- *   容量快捷档/限流行，640dp 保证每槽 ≥ 320dp）
+ * @param twoColumnMinWidth 出两列的最小内容宽度（640dp 保证每槽内容 ≥ 300dp，
+ *   能容纳容量快捷档/限流行）
  */
 @Composable
 internal fun MasonryFlow(
     slots: List<@Composable () -> Unit>,
     modifier: Modifier = Modifier,
     verticalGap: Dp = 12.dp,
-    horizontalGap: Dp = 0.dp,
     twoColumnMinWidth: Dp = 640.dp,
 ) {
     SubcomposeLayout(modifier) { constraints ->
         val maxW = constraints.maxWidth
         val cols = masonryColumnCount(maxW, twoColumnMinWidth.roundToPx())
         val vGap = verticalGap.roundToPx()
-        val hGap = horizontalGap.roundToPx()
-        val slotWidth = if (cols == 2) (maxW - hGap) / 2 else maxW
+        val slotWidth = maxW / cols
+        // 测量宽度按「总 inset」收缩——与卡进哪列无关（见 masonryContentInset 文档）
+        val contentW = (slotWidth - masonryContentInset(cols).dp.roundToPx()).coerceAtLeast(0)
 
         val placeables = slots.map { slot ->
             subcompose(slot) { slot() }.map {
-                it.measure(Constraints(minWidth = slotWidth, maxWidth = slotWidth))
+                it.measure(Constraints(minWidth = contentW, maxWidth = contentW))
             }
         }
         val heights = placeables.map { ps -> ps.maxOf { it.height } }
@@ -364,7 +384,7 @@ internal fun MasonryFlow(
         layout(maxW, totalH) {
             val y = IntArray(cols)
             colOf.forEachIndexed { i, col ->
-                val x = col * (slotWidth + hGap)
+                val x = col * slotWidth + masonryInsetStart(col, cols).dp.roundToPx()
                 placeables[i].forEach { p -> p.place(x = x, y = y[col]) }
                 y[col] += heights[i] + vGap
             }
