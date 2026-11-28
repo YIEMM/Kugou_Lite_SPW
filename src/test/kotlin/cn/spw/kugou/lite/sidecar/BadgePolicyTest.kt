@@ -18,64 +18,58 @@ import kotlin.test.assertNull
  */
 class BadgePolicyTest {
 
-    @Test
-    fun `privilege为0不标任何标签`() {
-        // displayFlag=1（正常展示）才与 privilege=0/payType=0 一起构成「干净」
+    @org.junit.jupiter.api.Test
+    fun `声明字段只认payType非0为付费`() {
+        assertEquals(BadgePolicy.Badge.PAID, BadgePolicy.badgeOf(payType = 1, mediaPrivilege = 0, displayFlag = 1))
         assertEquals(BadgePolicy.Badge.NONE, BadgePolicy.badgeOf(payType = 0, mediaPrivilege = 0, displayFlag = 1))
         assertNull(BadgePolicy.badgeText(BadgePolicy.Badge.NONE))
     }
 
-    @Test
-    fun `privilege非0标疑似受限`() {
-        // 实测无版权歌 privilege=5（Models.kt 注释）；8/10 等也存在但与可播性
-        // 无相关性——统一标「疑似受限」弱提示，不标死「无版权」
-        assertEquals(BadgePolicy.Badge.RESTRICTED, BadgePolicy.badgeOf(0, 5, 0))
-        assertEquals(BadgePolicy.Badge.RESTRICTED, BadgePolicy.badgeOf(0, 8, 0))
-        assertEquals(BadgePolicy.Badge.RESTRICTED, BadgePolicy.badgeOf(0, 10, 0))
-        assertEquals("受限", BadgePolicy.badgeText(BadgePolicy.Badge.RESTRICTED))
+    @org.junit.jupiter.api.Test
+    fun `privilege非0不再产出受限标签`() {
+        // 真机复测（G16 误报修复）：privilege=8 既有真无版权也有真能播（playabilityOf
+        // 反证表），media_privilege 与实际可播性无相关性——声明字段撑不起「受限」
+        // 结论（R7 未验证不标）。收藏页 44-51 首几乎全标「受限」即是此规则误报。
+        assertEquals(BadgePolicy.Badge.NONE, BadgePolicy.badgeOf(payType = 0, mediaPrivilege = 5, displayFlag = 1))
+        assertEquals(BadgePolicy.Badge.NONE, BadgePolicy.badgeOf(payType = 0, mediaPrivilege = 8, displayFlag = 1))
+        assertEquals(BadgePolicy.Badge.NONE, BadgePolicy.badgeOf(payType = 0, mediaPrivilege = 10, displayFlag = 1))
     }
 
-    @Test
-    fun `displayFlag为0平台不展示也标受限`() {
-        assertEquals(BadgePolicy.Badge.RESTRICTED, BadgePolicy.badgeOf(0, 0, 0), "display=0 单独出现即平台不展示 → 受限")
-        assertEquals(BadgePolicy.Badge.RESTRICTED, BadgePolicy.badgeOf(0, 8, 0))
+    @org.junit.jupiter.api.Test
+    fun `displayFlag为0也不再产出受限标签`() {
+        // 同上：display=0 与不可播的相关性未经真机验证，宁缺毋滥
+        assertEquals(BadgePolicy.Badge.NONE, BadgePolicy.badgeOf(payType = 0, mediaPrivilege = 0, displayFlag = 0))
     }
 
-    @Test
-    fun `payType非0标付费`() {
-        // pay_type：0=免费；非 0 通常含付费/会员标记（vip/album 价）
-        assertEquals(BadgePolicy.Badge.PAID, BadgePolicy.badgeOf(1, 0, 1))
-        assertEquals("付费", BadgePolicy.badgeText(BadgePolicy.Badge.PAID))
+    @org.junit.jupiter.api.Test
+    fun `受限优先于付费规则已随受限删除`() {
+        // privilege!=0 且 payType!=0：只剩付费标注（受限枚举已废）
+        assertEquals(BadgePolicy.Badge.PAID, BadgePolicy.badgeOf(payType = 2, mediaPrivilege = 5, displayFlag = 1))
     }
 
-    @Test
-    fun `受限优先于付费`() {
-        // privilege!=0 且 payType!=0：受限提示更影响「能不能听」，优先展示
-        assertEquals(BadgePolicy.Badge.RESTRICTED, BadgePolicy.badgeOf(2, 5, 1))
-    }
-
-    @Test
-    fun `探测结果总是优先于声明字段`() {
-        // 声明受限但探测能播（收藏解锁）→ 标签消失（降级修正）
-        assertEquals(
-            BadgePolicy.Badge.NONE,
-            BadgePolicy.effectiveBadge(declared = BadgePolicy.Badge.RESTRICTED, probed = cn.spw.kugou.lite.sidecar.Playability.Ok),
-        )
-        // 声明无异常但探测无版权 → 标无版权（升级修正）
+    @org.junit.jupiter.api.Test
+    fun `探测结果仍然生效`() {
+        // NoCopyright 探测 → 无版权（唯一可靠来源）
         assertEquals(
             BadgePolicy.Badge.NO_COPYRIGHT,
             BadgePolicy.effectiveBadge(declared = BadgePolicy.Badge.NONE, probed = cn.spw.kugou.lite.sidecar.Playability.NoCopyright),
         )
-        // 探测 Unknown → 用声明值
+        // Ok 探测 → 不标（声明已不产出受限，此路径退化为 NONE）
         assertEquals(
-            BadgePolicy.Badge.RESTRICTED,
-            BadgePolicy.effectiveBadge(declared = BadgePolicy.Badge.RESTRICTED, probed = cn.spw.kugou.lite.sidecar.Playability.Unknown),
+            BadgePolicy.Badge.NONE,
+            BadgePolicy.effectiveBadge(declared = BadgePolicy.Badge.NONE, probed = cn.spw.kugou.lite.sidecar.Playability.Ok),
+        )
+        // Unknown 探测 → 不标（原「回退声明受限值」的路径随受限删除一并废除）
+        assertEquals(
+            BadgePolicy.Badge.NONE,
+            BadgePolicy.effectiveBadge(declared = BadgePolicy.Badge.NONE, probed = cn.spw.kugou.lite.sidecar.Playability.Unknown),
         )
     }
 
-    @Test
-    fun `badgeText映射完整`() {
+    @org.junit.jupiter.api.Test
+    fun `badgeText映射`() {
         assertEquals("无版权", BadgePolicy.badgeText(BadgePolicy.Badge.NO_COPYRIGHT))
+        assertEquals("付费", BadgePolicy.badgeText(BadgePolicy.Badge.PAID))
         assertNull(BadgePolicy.badgeText(BadgePolicy.Badge.NONE))
     }
 }

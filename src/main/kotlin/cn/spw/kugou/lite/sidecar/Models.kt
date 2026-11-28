@@ -445,14 +445,17 @@ fun playabilityOf(mediaPrivilege: Int, displayFlag: Int): Playability = Playabil
 /** 31833 = 无版权/已下架（取流接口实测返回 `illegal key`）。 */
 fun isNoCopyrightErrorCode(code: Int): Boolean = code == 31833
 /**
- * G16 列表自动标注：声明字段 → 行尾标签的纯函数判定（无网络、无副作用）。
+ * G16 列表自动标注：行尾标签的纯函数判定（无网络、无副作用）。
  *
- * 为什么 media_privilege!=0 只标「受限」而不标「无版权」：实测 privilege 与
- * 实际可播性无相关性（[playabilityOf] 的反证表——privilege=8 既有真无版权
- * 也有真能播，privilege=10 群青能播），所以声明字段只能给弱提示；
- * 「无版权」字样保留给唯一可靠来源——实际取流探测（probed）。
- * 点击探测照旧回写修正：声明受限+探测 Ok → 标签消失；声明干净+探测
- * NoCopyright → 升级为无版权。
+ * ## 为什么声明字段不再产出「受限」（G16 真机误报修复，2026-11-29）
+ *
+ * media_privilege 与实际可播性无相关性（[playabilityOf] 反证表：privilege=8
+ * 既有真无版权也有真能播）；首版把 privilege!=0 一刀切标「受限」导致收藏页
+ * 大面积误报（用户截图 44-51 首几乎全标，含多首实测可播的歌）。R7：未验证
+ * 的推断不标。收紧后标签只来自两类可信证据：
+ * - 「付费」= payType 声明值（酷狗 media_pay_type，信息性标注）
+ * - 「无版权」= 仅 [KugouApi.probePlayability] 探测结果（唯一可靠来源）
+ * 宁缺毋滥：拿不准就不标。
  */
 object BadgePolicy {
 
@@ -460,33 +463,25 @@ object BadgePolicy {
     enum class Badge {
         /** 不标。 */
         NONE,
-        /** 声明字段疑似受限（privilege!=0 / display=0）。 */
-        RESTRICTED,
-        /** 付费/会员标记（pay_type!=0）。 */
+        /** 付费/会员标记（pay_type 声明值，信息性）。 */
         PAID,
         /** 探测确认无版权。 */
         NO_COPYRIGHT,
     }
 
-    /** 声明字段判定：受限 > 付费 > 不标（零网络请求，列表渲染直接用）。 */
-    fun badgeOf(payType: Int, mediaPrivilege: Int, displayFlag: Int): Badge = when {
-        // display=0：平台明确不展示播放（trans_param.display 实测语义）
-        mediaPrivilege != 0 || displayFlag == 0 -> Badge.RESTRICTED
-        payType != 0 -> Badge.PAID
-        else -> Badge.NONE
-    }
+    /** 声明字段判定：只有 payType 产出「付费」；privilege/display 已证实撑不起结论，不标。 */
+    fun badgeOf(payType: Int, mediaPrivilege: Int, displayFlag: Int): Badge =
+        if (payType != 0) Badge.PAID else Badge.NONE
 
-    /** 探测结果优先于声明：Ok 抹掉受限提示，NoCopyright 升级为无版权。 */
+    /** 探测结果覆盖声明：NoCopyright → 无版权；Ok/Unknown → 不标（宁可漏标不误标）。 */
     fun effectiveBadge(declared: Badge, probed: Playability): Badge = when (probed) {
-        Playability.Ok -> Badge.NONE
         Playability.NoCopyright -> Badge.NO_COPYRIGHT
-        Playability.Unknown -> declared
+        Playability.Ok, Playability.Unknown -> Badge.NONE
     }
 
     /** 标签 → 行尾文案（DataTableRow.badge，沿用现有小标签样式）。 */
     fun badgeText(badge: Badge): String? = when (badge) {
         Badge.NONE -> null
-        Badge.RESTRICTED -> "受限"
         Badge.PAID -> "付费"
         Badge.NO_COPYRIGHT -> "无版权"
     }
