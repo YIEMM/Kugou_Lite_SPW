@@ -732,6 +732,15 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /** 清掉登记的外部音频源。离开页面时调用，避免影响宿主自己的播放。 */
+    /**
+     * ②音量：把已缓存的 PlaybackController 实例借给 AMLL 外部播放源做 setVolume 转发。
+     *
+     * 为什么不直接把 controller 设为 public：桥的控制器句柄有自己的生命周期
+     * （ensureController 失败返回 null、切歌时可能重建），外部只读借用即可；
+     * 为测试与降级留 null 出口（宿主未就绪时 AMLL 侧记日志降级，R22）。
+     */
+    fun volumeForwarder(): Any? = runCatching { controller }.getOrNull()
+
     fun clearSource() {
         runCatching {
             sourceRegistry?.javaClass?.methods

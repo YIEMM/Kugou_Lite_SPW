@@ -378,8 +378,12 @@ object TrackWatcher {
                 trackId = currentId,
                 title = song.title,
                 artist = song.singer,
-                album = "",
+                // album 传真实专辑名（Models.albumName）：AMLL 显示与身份计算都可能用它，
+                // 传空会让外部模式的专辑栏永远空白。
+                album = song.albumName.orEmpty(),
                 durationMs = song.durationSec.toLong() * 1000L,
+                // ①封面直供：500px http 直链（Models.coverUrl 模板替换，非 http 的脏数据返回 null）
+                coverUrl = song.coverUrl(500),
             )
         }
         LyricsRegistry.markCurrent(currentId)

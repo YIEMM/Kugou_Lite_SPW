@@ -66,12 +66,21 @@ object LyricsRegistry {
         val artist: String,
         val album: String,
         val durationMs: Long,
+        // ①封面直供：http 直链（song.coverUrl(500)），AMLL 端空串=不加载封面。
+        val coverUrl: String = "",
     )
 
     /** 登记曲目元信息（切歌时调用，供外部播放源推送）。 */
-    fun putMeta(trackId: String, title: String, artist: String, album: String, durationMs: Long) {
+    fun putMeta(
+        trackId: String,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long,
+        coverUrl: String? = null,
+    ) {
         if (trackId.isBlank()) return
-        metaById[trackId] = TrackMeta(title, artist, album, durationMs)
+        metaById[trackId] = TrackMeta(title, artist, album, durationMs, coverUrl.orEmpty())
     }
 
     /** 已确认「这首没有歌词」的 id，避免等待者空等到超时。 */
@@ -294,6 +303,7 @@ object LyricsRegistry {
             durationMs = meta?.durationMs ?: 0L,
             positionMs = 0L,
             playing = true,
+            coverUrl = meta?.coverUrl,
         )
         isNew
     }.getOrDefault(false)

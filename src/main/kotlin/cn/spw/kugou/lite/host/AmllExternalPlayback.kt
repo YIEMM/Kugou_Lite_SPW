@@ -97,11 +97,91 @@ internal object AmllExternalPlayback {
         val title: String,
         val artist: String,
         val album: String,
+        val coverUrl: String,
         val durationMs: Long,
         val positionMs: Long,
         val playing: Boolean,
         val activatedAtNanos: Long,
     )
+
+    // ----------------------------------------------------------------
+    // Lyrics 属性（P0）：外部模式下 AMLL 的唯一歌词来源
+    //
+    // 为什么必须有：_amllsrc AmllRuntime.externalDocument —— externalTrack 非空时
+    // 歌词文档只来自本 MBean 的 Lyrics 属性（ExternalPlaybackClient.lyrics 读
+    // CompositeData），selectLyrics/TTML 投喂通道被整体绕过：提交再成功也不渲染。
+    // 属性缺失 => externalDocument(null) => 歌词整页空白。
+
+    /** 待取歌词缓存；换曲/clear 时清空，避免换歌窗口里 AMLL 拿到上一首的歌词。 */
+    @Volatile
+    private var pendingLyrics: PendingLyrics? = null
+
+    /** 歌词内容版本：AMLL 靠 revision 判断是否需要重载文档，换内容必须抬。 */
+    private val lyricsRevision = AtomicLong(0)
+
+    /** 一份待取歌词；trackId 是 Snapshot 的 uri（raw kugou-xxx，非 external 形态）。 */
+    private data class PendingLyrics(val trackId: String, val ttml: String, val revision: Long)
+
+    /**
+     * AMLL 端限额：content/spl 各 <= 2_000_000 字符（ExternalPlaybackClient.lyrics），
+     * 超限整条丢弃；与其递一份注定被丢的文档，不如在我们端就拒掉。
+     */
+    private val MAX_LYRICS_CHARS = 2_000_000
+
+    /**
+     * 缓存当前曲目的歌词（TTML 形态，由 AmllBridge 的 worker 在转换成功后调用）。
+     *
+     * 校验失败（超长 / 非 XML）不写入并记中文日志（R22 可诊断）：AMLL 对 null
+     * Lyrics 的处理是「歌词页空白但不崩溃」，属可接受降级，绝不能让它收到
+     * 解析必然失败的伪 TTML。
+     */
+    fun offerLyrics(trackId: String, ttml: String) {
+        if (trackId.isBlank() || ttml.isBlank()) return
+        val trimmed = ttml.trim()
+        // format="ttml" 要求 content 是 XML（AMLL 端 TtmlReader 直接 read(content)），
+        // 非 XML 文本谎报成 ttml 只会让 AMLL 解析抛异常，这里提前拦截。
+        if (!trimmed.startsWith("<")) {
+            Diag.debug(TAG, "歌词缓存被拒：非 TTML 内容（不以 < 开头）trackId=$trackId")
+            return
+        }
+        if (trimmed.length > MAX_LYRICS_CHARS) {
+            Diag.debug(TAG, "歌词缓存被拒：超长 content=${trimmed.length}（限额 $MAX_LYRICS_CHARS）")
+            return
+        }
+        synchronized(this) {
+            val existing = pendingLyrics
+            // 相同内容重复 offer（预取重复登记）不抬 revision：否则 AMLL 每轮都重载歌词。
+            if (existing?.trackId == trackId && existing.ttml == trimmed) return
+            pendingLyrics = PendingLyrics(trackId, trimmed, lyricsRevision.incrementAndGet())
+        }
+    }
+
+    /**
+     * 构造 AMLL 的 Lyrics 属性值；未在播 / 缓存为空 / 身份不匹配都返回 null。
+     *
+     * 身份门禁为什么必须：AMLL 端用 sessionId/trackRevision/uri 与 Snapshot 当前值
+     * 做数据类全等比较，不一致直接判 null。我们端先做同样校验，保证给出的
+     * CompositeData 不会被 AMLL 丢掉，也杜绝「换歌瞬间拿到上一首歌词」的错配
+     * （与 R5「歌词绝不错配到上一首」同一精神）。
+     */
+    private fun lyricsData(): CompositeData? {
+        val track = current ?: return null
+        val pending = pendingLyrics ?: return null
+        if (pending.trackId != track.uri) return null
+        return CompositeDataSupport(
+            lyricsType, LYRICS_KEYS,
+            arrayOf<Any?>(
+                "ttml",               // format
+                pending.ttml,         // content（XML，AMLL 端 TtmlReader 直读）
+                "",                   // spl（走 TTML 路线，恒空）
+                0L,                   // offsetMs（R6：时间轴一个都不改）
+                pending.revision,     // revision
+                sessionId,            // sessionId（与 Snapshot 同源，必然全等）
+                trackRevision.get(),  // trackRevision（同上）
+                track.uri,            // uri（同上）
+            ),
+        )
+    }
 
     /** sessionId：进程内稳定即可（AMLL 只要求非空且一致）。 */
     private val sessionId: String by lazy { "kugou-lite-${ProcessHandle.current().pid()}" }
@@ -115,7 +195,34 @@ internal object AmllExternalPlayback {
         // 此时标志仍为 true，会导致后续永远注册不上且不自知。
         if (registered && runCatching { server.isRegistered(name) }.getOrDefault(false)) return
         try {
-            val bean = StandardMBean(Receiver(), ExternalPlaybackMBean::class.java, false)
+            // 为什么不用 StandardMBean 裸构造（踩坑记录，R15）：
+            // JMX 规范把「setXxx 单参数且无对应 getter」的接口方法登记为**可写属性**，
+            // 不进 MBeanInfo.operations。而 AMLL 端 ExternalPlaybackClient.volume 只在
+            // operations 里找 setVolume(int)（找不到返回 false → 音量调节直接失效）。
+            // 真机表现会是「AMLL 音量滑块一动就报未接受」。所以这里用 customizeMBeanInfo
+            // 把 setVolume 从 attributes 挪进 operations —— invoke 的路由走 StandardMBean
+            // 的接口方法表，不受 MBeanInfo 呈现影响，行为不变、可被发现。
+            val bean = object : StandardMBean(Receiver(), ExternalPlaybackMBean::class.java, false) {
+                // StandardMBean 没有 customizeMBeanInfo 钩子（javap 证实）；可覆写点是
+                // getMBeanInfo()。这里直接构造改好的 MBeanInfo：setVolume 从 attributes
+                // 移除、以 operation 形态补回。invoke 路由走 StandardMBean 内部的接口
+                // 方法表，不受 MBeanInfo 呈现影响，行为不变。
+                override fun getMBeanInfo(): javax.management.MBeanInfo {
+                    val info = super.getMBeanInfo()
+                    val attrs = info.attributes.filterNot { it.name == "setVolume" }
+                    val ops = info.operations + javax.management.MBeanOperationInfo(
+                        "setVolume",
+                        "音量百分比（0..100），转发宿主 PlaybackController",
+                        arrayOf(javax.management.MBeanParameterInfo("percent", "int", "音量百分比")),
+                        "void",
+                        javax.management.MBeanOperationInfo.ACTION,
+                    )
+                    return javax.management.MBeanInfo(
+                        info.className, info.description,
+                        attrs.toTypedArray(), info.constructors, ops, info.notifications,
+                    )
+                }
+            }
             if (server.isRegistered(name)) server.unregisterMBean(name)
             server.registerMBean(bean, name)
             registered = true
@@ -139,6 +246,9 @@ internal object AmllExternalPlayback {
         durationMs: Long,
         positionMs: Long,
         playing: Boolean,
+        // ①封面直供：AMLL 端 artworkKey = trackId + coverUrl，空串=不加载封面（可接受）。
+        // TrackWatcher 传 song.coverUrl(500)（http 直链），经 TrackMeta 随切歌登记。
+        coverUrl: String? = null,
     ) {
         if (trackId.isBlank()) return
         // 总开关关着，连快照都不更新：留着 current 会让 currentExternalTrackId()
@@ -153,12 +263,14 @@ internal object AmllExternalPlayback {
             trackRevision.incrementAndGet()
             current = Track(
                 uri = trackId, title = title, artist = artist, album = album,
+                coverUrl = coverUrl.orEmpty(),
                 durationMs = durationMs.coerceAtLeast(0), positionMs = positionMs.coerceAtLeast(0),
                 playing = playing, activatedAtNanos = System.nanoTime(),
             )
         } else {
             current = previous.copy(
                 title = title, artist = artist, album = album,
+                coverUrl = coverUrl.orEmpty(),
                 durationMs = durationMs.coerceAtLeast(0), positionMs = positionMs.coerceAtLeast(0),
                 playing = playing,
             )
@@ -169,6 +281,9 @@ internal object AmllExternalPlayback {
     /** 停止推送（没在播 / 插件卸载）。AMLL 会退回宿主原生曲目。 */
     fun clear() {
         current = null
+        // 歌词缓存一并清：clear 之后的窗口里 AMLL 若仍活跃会反复读 Lyrics，
+        // 旧词必须立即消失（lyricsData 的身份门禁也会兜底，这里双保险）。
+        pendingLyrics = null
         revision.incrementAndGet()
     }
 
@@ -184,8 +299,10 @@ internal object AmllExternalPlayback {
     internal fun reset() {
         enabled = true
         current = null
+        pendingLyrics = null
         trackRevision.set(0)
         revision.set(0)
+        lyricsRevision.set(0)
     }
 
     /**
@@ -272,6 +389,20 @@ internal object AmllExternalPlayback {
         }
     }
 
+    /** Lyrics 属性键集：ExternalPlaybackClient.lyrics 逐项读取，缺键按空值处理。 */
+    private val LYRICS_KEYS = arrayOf(
+        "format", "content", "spl", "offsetMs", "revision", "sessionId", "trackRevision", "uri",
+    )
+
+    private val LYRICS_TYPES: Array<OpenType<*>> = arrayOf(
+        SimpleType.STRING, SimpleType.STRING, SimpleType.STRING, SimpleType.LONG,
+        SimpleType.LONG, SimpleType.STRING, SimpleType.LONG, SimpleType.STRING,
+    )
+
+    private val lyricsType: CompositeType by lazy {
+        CompositeType("ExternalPlaybackLyrics", "Kugou Lite 外部歌词文档", LYRICS_KEYS, LYRICS_KEYS, LYRICS_TYPES)
+    }
+
     /** 构造 AMLL 能解析的 Snapshot。字段名必须与 ExternalPlaybackClient 读的一致。 */
     private fun snapshotData(): CompositeData {
         val track = current
@@ -285,17 +416,60 @@ internal object AmllExternalPlayback {
             track?.title ?: "",             // title
             track?.artist ?: "",            // artist
             track?.album ?: "",             // album
-            "",                             // coverUrl
+            track?.coverUrl ?: "",          // coverUrl（①封面直供）
             track?.durationMs ?: 0L,        // durationMs
             track?.positionMs ?: 0L,        // positionMs
             System.nanoTime(),              // sampledAtNanos
             track?.playing ?: false,        // playing
             track?.activatedAtNanos ?: 0L,  // activatedAtNanos
             System.nanoTime(),              // updatedAtNanos（>15s 丢弃）
-            100,                            // volumePercent
+            // ②音量：读宿主 AppConfig.getVolume()（javap 证实未混淆，float 0..1），
+            // 失败降级 100（R22：中文日志一次性诊断，绝不抛出拖垮 Snapshot）。
+            hostVolumePercent(),            // volumePercent
             1.0,                            // playbackSpeed
         )
         return CompositeDataSupport(snapshotType, SNAPSHOT_KEYS, values)
+    }
+
+    // ----------------------------------------------------------------
+    // ②音量：宿主音量反射读取（R18-R21）
+    //
+    // AppConfig.getVolume(): float（javap 证实 public 未混淆，范围 0..1）。
+    // 定位结果必须缓存（R21）：Snapshot 每秒被 AMLL 轮询一次，不能每轮重跑
+    // Class.forName。失败记一次中文日志并降级 100（R22），不缓存失败——
+    // 宿主类加载好后下一轮自然恢复。
+    @Volatile
+    private var appConfigMethod: java.lang.reflect.Method? = null
+
+    @Volatile
+    private var appConfigInstance: Any? = null
+
+    @Volatile
+    private var volumeLookupFailed = false
+
+    /** 读宿主音量百分比（0..100）；读不到降级 100（等于「不知道就显示满格」的旧行为）。 */
+    private fun hostVolumePercent(): Int {
+        val method = appConfigMethod
+        val inst = appConfigInstance
+        if (method != null && inst != null) {
+            return runCatching { ((method.invoke(inst) as Float) * 100).toInt().coerceIn(0, 100) }
+                .getOrDefault(100)
+        }
+        if (volumeLookupFailed) return 100
+        return try {
+            val cls = Class.forName("com.xuncorp.voxzen.util.AppConfig", true, AmllExternalPlayback::class.java.classLoader)
+            val m = cls.getMethod("getVolume").apply { isAccessible = true }
+            val i = cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+                ?: return 100
+            appConfigMethod = m
+            appConfigInstance = i
+            ((m.invoke(i) as Float) * 100).toInt().coerceIn(0, 100)
+        } catch (t: Throwable) {
+            // R22：定位失败必须可诊断。用只记一次的告警，避免 AMLL 每秒轮询刷屏。
+            volumeLookupFailed = true
+            Diag.debug(TAG, "读宿主音量失败（降级 100）：${t.javaClass.simpleName}: ${t.message}")
+            100
+        }
     }
 
     /**
@@ -317,11 +491,50 @@ internal object AmllExternalPlayback {
 
         /** AMLL 优先用这个签名（SEEK_SIGNATURE = [String, long]）。 */
         fun seekTo(uri: String, positionMs: Long): Boolean
+
+        /**
+         * 外部模式歌词文档（P0）：externalTrack 非空时 AMLL 只从这里拿歌词
+         * （AmllRuntime.externalDocument → ExternalPlaybackClient.lyrics），
+         * selectLyrics/TTML 通道被绕过。null = 暂无可用文档，AMLL 按空歌词处理。
+         */
+        fun getLyrics(): CompositeData?
+
+        /**
+         * ②音量：AMLL 端 ExternalPlaybackClient.volume 按 MBeanInfo.operations 找
+         * setVolume(int)（找不到返回 false → AmllRuntime 抛「未接受音量调节」）。
+         * 百分比语义（0..100），转发 PlaybackController.changeVolume(pct/100f)。
+         */
+        fun setVolume(percent: Int)
     }
 
     private class Receiver : ExternalPlaybackMBean {
         override fun getProtocolVersion(): Int = 1
         override fun getSnapshot(): CompositeData = snapshotData()
+        override fun getLyrics(): CompositeData? = runCatching { lyricsData() }.getOrNull()
+
+        override fun setVolume(percent: Int) {
+            // ②音量：转发宿主 PlaybackController.changeVolume(float 0..1)。
+            // 优先复用 PlaybackBridge 已缓存的控制器句柄（它切歌时已解析好，R21）；
+            // 桥还没就绪时按名反射定位（javap 证实 changeVolume(float) 未混淆），
+            // 失败记中文日志降级（R22）：音量调不动只影响 AMLL 滑块，绝不能抛异常。
+            val clamped = percent.coerceIn(0, 100)
+            val value = clamped / 100f
+            val ok = runCatching {
+                PlaybackBridge.volumeForwarder()?.let { ctrl ->
+                    val m = ctrl.javaClass.methods.firstOrNull {
+                        it.name == "changeVolume" && it.parameterCount == 1 && it.parameterTypes[0] == Float::class.javaPrimitiveType
+                    } ?: return
+                    m.isAccessible = true
+                    m.invoke(ctrl, value)
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (ok) {
+                Diag.debug(TAG, "已转发音量：$clamped%")
+            } else {
+                Diag.debug(TAG, "转发音量失败（忽略）：控制器未就绪或 changeVolume(float) 缺失")
+            }
+        }
 
         override fun seekTo(uri: String, positionMs: Long): Boolean = runCatching {
             // 只接受「当前正在推的那首」：AMLL 可能因为时序错位把上一首的跳转发过来，
