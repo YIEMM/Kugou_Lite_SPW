@@ -39,6 +39,21 @@ fun interface HostIdentityProvider {
 data class HostIdentity(val trackId: String, val audioPath: String)
 
 /**
+ * 诊断用：把 path 显示成「可判断但不刷屏」的形式。
+ *
+ * 为什么需要：AMLL 的 TrackIdentity.matches 同时比较 id 与 path ——
+ * 只要有一端 path 为空、或两端 normalized 后不等，就直接判不匹配、拒收 TTML。
+ * 而 path 常常是长绝对路径，原样打日志会淹没每 500ms 一轮的输出，
+ * 这里只保留「空/非空」与首尾片段，既能判断是不是空、也能比对是否同一文件。
+ */
+internal fun String.describePath(): String {
+    if (isBlank()) return "<空>"
+    val t = trim()
+    if (t.length <= 72) return t
+    return t.take(40) + "…" + t.takeLast(28)
+}
+
+/**
  * AMLL into SPW 的进程内 JMX 客户端 —— TTML 投喂 + 底部信息栏（JDK-only）。
  *
  * ## 为什么是 JMX 而不是依赖 AMLL 的 JAR
@@ -285,7 +300,12 @@ object AmllBridge : AutoCloseable {
         // R5：id 必须精确相等。identity 追不上（切歌瞬间）时这一轮什么都不做，
         // 下一轮再看——绝不拿 identity 兜底 selected.trackId。
         if (identity == null || identity.trackId != selected.trackId) {
-            Diag.debug(TAG, "身份未就绪或已切歌，暂不提交：选择=${selected.trackId} 当前=${identity?.trackId ?: "无"}")
+            Diag.debug(
+                TAG,
+                "身份未就绪或已切歌，暂不提交：选择=${selected.trackId} " +
+                    "当前=${identity?.trackId ?: "无"} " +
+                    "当前path=${identity?.audioPath?.describePath() ?: "无"}",
+            )
             return
         }
         // 同版本 + 同路径 = 接收器已持有正确内容，不重复投喂（AMLL 每次都会重新解析 XML）。
@@ -309,7 +329,15 @@ object AmllBridge : AutoCloseable {
         if (!accepted) {
             // 返回 false：AMLL 拒绝（不是当前歌 / 参数越界 / 正在停用）。保留普通歌词流程，
             // 不重试轰炸——下一轮若身份或选择变了自然会重新尝试。
-            Diag.debug(TAG, "AMLL 拒收 TTML（$operation）：${selected.trackId}")
+            // path 必须一起打：AMLL 的 TrackIdentity.matches 不只看 id，还看 path。
+            // 真机若「选择==当前」却仍被拒收，十有八九是两边 path 有一个为空或不等
+            // （AMLL 侧取宿主 media.path，我们传队列里取到的 path）。
+            Diag.debug(
+                TAG,
+                "AMLL 拒收 TTML（$operation）：id=${selected.trackId} " +
+                    "我方path=${identity.audioPath.describePath()}" +
+                    " TTML长度=${ttml.length}",
+            )
             return
         }
         Diag.debug(TAG, "已提交 TTML（$operation）：${selected.trackId} 长度=${ttml.length}")
