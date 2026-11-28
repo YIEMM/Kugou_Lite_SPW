@@ -177,6 +177,61 @@ object TrackWatcher {
      */
     fun currentTrackId(): String = readCurrentTrackId().orEmpty()
 
+    /**
+     * 当前曲目的**完整身份**（MediaItem.id + MediaItem.path），供 AMLL 桥使用。
+     *
+     * 读不到任一项就返回 null —— **不兜底、不缓存旧值**（R5）。
+     *
+     * ## 为什么 path 必须原样来自宿主 MediaItem
+     *
+     * AMLL 的 TrackIdentity.matches 规则是「一端 path 空、另一端非空就拒收」，且
+     * Windows 路径按不区分大小写比较。我们若把 audio-cache 里自己拼的路径传过去，
+     * 哪怕指向同一个文件，只要字符串形态和宿主不一致，AMLL 端就判定为另一首歌而
+     * **整条拒收**（TTML 与底栏一起没了）。所以这里只做「读出来原样交出去」，
+     * 一个字符都不加工。
+     *
+     * ## 为什么不缓存「上一首的身份」
+     *
+     * 宿主切歌的瞬间（TrackWatcher 700ms 轮询有滞后），这里读到的可能仍是上一首。
+     * 若把它缓存起来当兜底，AmllBridge 就会拿「上一个 trackId」去匹配新歌 ——
+     * 正是「歌词错配到上一首」的成因。宁可返回 null 让桥这一轮什么都不做。
+     *
+     * 只读：不触碰 [lastHandled] 等监听状态，可在任意线程调用。
+     */
+    fun currentIdentity(): HostIdentity? {
+        val id = readCurrentTrackId()?.takeIf { it.isNotBlank() } ?: return null
+        val path = readCurrentAudioPath()?.takeIf { it.isNotBlank() } ?: return null
+        return HostIdentity(id, path)
+    }
+
+    /**
+     * 读当前曲目在宿主里的音频路径（MediaItem.path）。
+     *
+     * ## 复用点
+     *
+     * 反射套路与 [readFromWorkshopApi] **完全一致**（同一条
+     * `WorkshopApi.playback()` → `getCurrentMediaItem()`），只是第二个访问器
+     * 换成 `getPath()`（R18/R19：宿主混淆名靠 @Metadata 与固定访问器名定位，
+     * 访问器名 id/path 来自 PiscesMediaItem 的 toString 模板，见 PlaybackBridge）。
+     *
+     * 失败一律返回 null：读不到路径时桥会跳过本轮提交（R5 宁可不对也不错），
+     * 绝不自己拼 audio-cache 路径顶上（见 [currentIdentity] 的说明）。
+     */
+    private fun readCurrentAudioPath(): String? = try {
+        val api = Class.forName("com.xuncorp.spw.workshop.api.WorkshopApi", true, javaClass.classLoader)
+        val playback = api.getMethod("playback").apply { isAccessible = true }.invoke(null) ?: return null
+        val item = playback.javaClass.getMethod("getCurrentMediaItem").apply { isAccessible = true }.invoke(playback) ?: return null
+        item.javaClass.getMethod("getPath").apply { isAccessible = true }.invoke(item) as? String
+    } catch (t: Throwable) {
+        // 与 readFromWorkshopApi 同策略：只报一次原因防刷屏（700ms 轮询热路径）。
+        val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        if (!reportedAudioPathFailure) {
+            reportedAudioPathFailure = true
+            Diag.warn(TAG, "读 MediaItem.path 失败：${cause.javaClass.simpleName}: ${cause.message}")
+        }
+        null
+    }
+
     fun start() {
         if (running) return
         running = true
@@ -631,6 +686,7 @@ object TrackWatcher {
     @Volatile private var reportedQueueFailure = false
     @Volatile private var reportedQueueShape = false
     @Volatile private var reportedWorkshopApiFailure = false
+    @Volatile private var reportedAudioPathFailure = false
 
     private fun trackIdOf(song: Song): String =
         "$ID_PREFIX${song.hash.ifBlank { song.albumAudioId }}"

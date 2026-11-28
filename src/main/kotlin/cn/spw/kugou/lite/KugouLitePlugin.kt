@@ -94,6 +94,38 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             }
         }.onFailure { Diag.warn("[welfare] 自动签到跳过：${it.message}") }
 
+        // AMLL into SPW 桥接线（Task 3）。
+        //
+        // ## 为什么在这里 configure
+        //
+        // 桥的身份来源是 TrackWatcher。放在本方法末尾（在线能力、权限、
+        // 页面注入都已就绪）而不是最前面，保证：
+        // - Settings 已 configure，开关读得到；
+        // - 走到这里插件本体已经能正常工作，桥出问题只影响 AMLL 增强。
+        //
+        // 开关关闭时**不接线**：identityProvider 保持 null，桥的 worker 即便
+        // 被后面的 offer 唤醒，也只会每轮读到「无身份」而静默空转 —— 一字节
+        // TTML 都不会投喂（改设置后需重启插件，见 Settings.setAmllBridge）。
+        //
+        // ## 为什么 fail-safe
+        //
+        // AMLL 是可选增强。configure 抛异常（JMX 不可用、AMLL 类没在这条
+        // classpath 上等）绝不能把插件标成损坏 —— 同本方法开头所有 runCatching
+        // 的理由一致。
+        runCatching {
+            if (Settings.amllBridge) {
+                cn.spw.kugou.lite.host.AmllBridge.configure(
+                    object : cn.spw.kugou.lite.host.HostIdentityProvider {
+                        override fun current(): cn.spw.kugou.lite.host.HostIdentity? =
+                            cn.spw.kugou.lite.host.TrackWatcher.currentIdentity()
+                    },
+                )
+                Diag.info("[amll] 桥已接线：身份来源=TrackWatcher.currentIdentity")
+            } else {
+                Diag.info("[amll] 桥已关闭（设置 amllBridge=false），不接线")
+            }
+        }.onFailure { Diag.warn("[amll] 桥接线失败（不影响插件）：${it.message}") }
+
         Diag.info("=== start 完成 ===")
     }
 
@@ -136,6 +168,14 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
     override fun stop() {
         Diag.info("=== stop ===")
         PageInjection.uninstall()
+        // **先停 AMLL 桥，再停 TrackWatcher**：桥的 worker 每 500ms 会向身份来源
+        // 要一次当前曲目，而身份来源就是 TrackWatcher。顺序颠倒的话，那 500ms 的
+        // 窗口里 worker 仍会去读一个「已经 stop 掉」的监听器 —— 白跑一轮反射，
+        // 且 close() 的撤回可能撞上宿主正在清空播放状态。
+        //
+        // close() 本身也是 fail-safe（内部全 runCatching）：AMLL 没装时它就是
+        // 一次空操作，绝不能因此中断后续 stop 流程。
+        runCatching { cn.spw.kugou.lite.host.AmllBridge.close() }
         // 必须停掉切歌监听：它是 daemon 线程，插件停止后仍会按 700ms 轮询，
         // 直到宿主进程退出（N18 附带问题 / BUG-31 家族）。
         runCatching { cn.spw.kugou.lite.host.TrackWatcher.stop() }

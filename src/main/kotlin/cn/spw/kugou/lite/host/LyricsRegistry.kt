@@ -57,6 +57,23 @@ object LyricsRegistry {
             byId[trackId] = text
             noLyrics.remove(trackId)
             wakeAll()
+            // AMLL into SPW 桥：把**原始歌词**（KRC 原文）投给 AMLL 的 JMX 接收器。
+            //
+            // ## 为什么传 raw 而不是上面的 text
+            //
+            // 宿主自己的直投链路吃增强 LRC（厘秒），但 AMLL 吃 TTML，而 TTML 的逐字
+            // 时间是从**原始 KRC 的毫秒词元**转出来的（TtmlCodec.fromKrc）。拿 text
+            // （增强 LRC）去转能成，但每个词会被压到 10ms 精度 —— 逐字高亮肉眼可见
+            // 的偏。所以这里传 raw，让桥自己做毫秒级转换。
+            //
+            // ## 为什么必须 fail-safe
+            //
+            // 这一行跑在**宿主切歌回调线程**上，而它上面三行是插件自己的歌词直投
+            // 链路（F28/F29）。AMLL 未安装、MBean 刚被注销、签名不匹配、TTML 转换
+            // 抛异常……任何一种都只与 AMLL 有关，**绝不能**让它冒泡把宿主直投链路
+            // 打断（R5/R6 的红线前提是「普通歌词必须照常」）。而且必须放在
+            // byId 写入与 wakeAll 之后：即便 offer 出问题，宿主该拿到的歌词已经在了。
+            runCatching { AmllBridge.offer(trackId, raw) }
         }
     }
 

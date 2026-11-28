@@ -37,6 +37,7 @@ object Settings {
     private const val KEY_COVER_RATE_INVISIBLE = "coverRateInvisible"
     private const val KEY_STARTUP_TAB = "startupTab"
     private const val KEY_LOG_DEBUG = "logDebug"
+    private const val KEY_AMLL_BRIDGE = "amllBridge"
 
     /**
      * 封面请求限流（次/秒，用户需求 2026-11-21：视图内 5~8、视图外 2）。
@@ -80,6 +81,26 @@ object Settings {
     var logDebug: Boolean = false
         private set
 
+    /**
+     * AMLL into SPW 桥开关，键 amllBridge，**默认 true**。
+     *
+     * ## 为什么默认开
+     *
+     * 桥只在**两个条件同时成立**时才真的干活：宿主进程里存在 AMLL 注册的 MBean 接收器，
+     * 且当前曲目身份（[cn.spw.kugou.lite.host.TrackWatcher.currentIdentity]）读得到。
+     * 没装 AMLL 的用户得到的是「每 500ms 一次 isRegistered 查询」这种廉价 no-op，
+     * 所以默认开 = 装上就好用，用户不必先找到这个开关。
+     *
+     * 真出问题（例如与某个 AMLL 版本不兼容）可以在设置里关掉：关闭后
+     * [cn.spw.kugou.lite.KugouLitePlugin.start] 不再给桥接线身份来源，
+     * 桥自然空转（一个字节的 TTML 都不会投喂）。**重启插件后生效**。
+     *
+     * 非法值一律回退 true（见 [amllBridgeFrom]）。
+     */
+    @Volatile
+    var amllBridge: Boolean = true
+        private set
+
     // ------------------------------------------------ 纯函数解析（供测试与 load 复用）
 
     /**
@@ -94,6 +115,16 @@ object Settings {
      */
     fun logDebugFrom(raw: String?): Boolean =
         raw?.trim()?.equals("true", ignoreCase = true) == true
+
+    /**
+     * 解析 AMLL 桥开关：仅 "false"（忽略大小写）为 false。
+     *
+     * 与 [logDebugFrom] 反着写：本键默认 **true**，所以只有用户明确存了 false 才关。
+     * null（老配置文件里没有这一项）与手改乱的值都回退 true ——
+     * 「解析不了」不该等于「静默关掉一个默认开启的能力」。
+     */
+    fun amllBridgeFrom(raw: String?): Boolean =
+        raw?.trim()?.equals("false", ignoreCase = true) != true
 
     /**
      * 缓存容量上限（GB，用户需求：默认 1 GB）。
@@ -160,6 +191,7 @@ object Settings {
         coverRateInvisible = 2
         startupTab = DEFAULT_STARTUP_TAB
         logDebug = false
+        amllBridge = true
         // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
         Diag.debugEnabled = false
     }
@@ -183,9 +215,13 @@ object Settings {
             coverRateInvisible = props.getProperty(KEY_COVER_RATE_INVISIBLE)?.toIntOrNull()?.coerceIn(1, 20) ?: 2
             startupTab = startupTabFrom(props.getProperty(KEY_STARTUP_TAB))
             logDebug = logDebugFrom(props.getProperty(KEY_LOG_DEBUG))
+            amllBridge = amllBridgeFrom(props.getProperty(KEY_AMLL_BRIDGE))
             // 推送调试日志开关（Diag 不反向读 Settings，依赖方向 sidecar → diag）
             Diag.debugEnabled = logDebug
-            Diag.info(TAG, "已载入设置：音质=${quality.label} 启动页=$startupTab 调试日志=$logDebug")
+            Diag.info(
+                TAG,
+                "已载入设置：音质=${quality.label} 启动页=$startupTab 调试日志=$logDebug AMLL桥=$amllBridge",
+            )
         } catch (e: Exception) {
             Diag.warn(TAG, "读取设置失败：${e.message}")
         }
@@ -242,6 +278,22 @@ object Settings {
         Diag.info(TAG, "调试日志已${if (v) "开启" else "关闭"}")
     }
 
+    /**
+     * 设置 AMLL 桥开关；**重启插件后生效**。
+     *
+     * ## 为什么不做运行中动态拆线
+     *
+     * 身份来源是 KugouLitePlugin.start() 一次性 configure 给桥的。运行中拆线只能
+     * 调 AmllBridge.close()，那会连带撤回已经投喂给 AMLL 的 TTML 与底栏 ——
+     * 用户看起来就是「歌词突然全没了」。与其猜他想立刻生效还是留着现状，
+     * 不如记下设置、下次启动按新值接线（日志里明确写「重启后生效」）。
+     */
+    fun setAmllBridge(v: Boolean) {
+        amllBridge = v
+        save()
+        Diag.info(TAG, "AMLL 桥已${if (v) "开启" else "关闭"}（重启插件后生效）")
+    }
+
     private fun save() {
         val f = file ?: run {
             Diag.warn(TAG, "未配置数据目录，设置仅保存在内存")
@@ -257,6 +309,7 @@ object Settings {
                 setProperty(KEY_COVER_RATE_INVISIBLE, coverRateInvisible.toString())
                 setProperty(KEY_STARTUP_TAB, startupTab)
                 setProperty(KEY_LOG_DEBUG, logDebug.toString())
+                setProperty(KEY_AMLL_BRIDGE, amllBridge.toString())
             }
             f.outputStream().use { props.store(it, "Kugou Lite settings") }
         } catch (e: Exception) {
