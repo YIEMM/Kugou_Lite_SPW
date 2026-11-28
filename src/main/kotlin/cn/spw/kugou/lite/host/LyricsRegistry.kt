@@ -89,6 +89,19 @@ object LyricsRegistry {
     /** 曲目元信息（推给 AMLL 外部播放源用）；缺失时按空值处理。 */
     private val metaById = ConcurrentHashMap<String, TrackMeta>()
 
+    /**
+     * G19：markCurrent 代际计数。每次切歌重绑递增；feedBridge 的延迟投喂任务
+     * 携带排程时的代际，提交前复核——期间发生过新切歌（代际已变）即作废，
+     * 不再让陈旧 offer 占单线程队列逐个 1.2s 排队（真机 02:29 五连切窗口）。
+     */
+    private val markGeneration = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** 仅供测试：当前代际。 */
+    internal fun markGenerationForTest(): Long = markGeneration.get()
+
+    /** 仅供测试：该代际的投喂任务是否已过期（期间发生过新切歌）。 */
+    internal fun feedIsStaleForTest(gen: Long): Boolean = markGeneration.get() != gen
+
     /** 曲目显示信息。AMLL 允许 title/artist 为空，但 uri 必须非空。 */
     data class TrackMeta(
         val title: String,
@@ -236,6 +249,7 @@ object LyricsRegistry {
             return
         }
         runCatching {
+            val gen = markGeneration.get()
             deferred.execute {
                 runCatching {
                     // 等待改为分段轮询（真机缺陷 2026-11-28 22:21）：固定 sleep
@@ -248,6 +262,15 @@ object LyricsRegistry {
                     // 一旦发现已切歌立即放弃（积压待办被快速排空），仍在本曲则等满
                     // AMLL_POLL_MS 后提交（保留原防竞态语义）。
                     if (!waitUntilVisible(trackId)) return@execute
+                    // G19：等待期间又发生了新切歌（代际已变）→ 本任务已过期，
+                    // 作废让位；真正的当前曲目会在它自己的 markCurrent 里投喂。
+                    // 不作废的话，陈旧 offer 会抢在最新曲目之前落进桥的单槽
+                    // selection，被 R5 门禁拒绝后表现为整段「暂不提交」风暴。
+                    if (markGeneration.get() != gen) {
+                        cn.spw.kugou.lite.diag.Diag.debug(
+                            "LyricsRegistry", "作废过期投喂任务（等待期间发生新切歌）：$trackId")
+                        return@execute
+                    }
                     AmllBridge.offer(trackId, raw)
                 }
             }
@@ -336,6 +359,8 @@ object LyricsRegistry {
      * fail-safe：[feedBridge] 内部 runCatching，本方法跑在宿主切歌回调线程上。
      */
     fun markCurrent(trackId: String) {
+        // G19：先抬代际再投喂——排队中的旧曲目任务据此自判过期让位。
+        markGeneration.incrementAndGet()
         currentTrackId = trackId
         if (trackId.isNotBlank()) feedBridge(trackId)
     }

@@ -379,7 +379,17 @@ object TrackWatcher {
                 coverUrl = song.coverUrl(500),
             )
         }
-        if (currentId == previous && !retrying) return
+        // G19（真机 2026-11-29 02:29「小星球RE」案例，R15）：30s 重绑冷却原本只看
+        // 「该曲目上次绑定时间」，把「切走又切回」误判成同曲抖振拦截——回跳
+        // 曲目不执行 putMeta/markCurrent，AMLL 歌词选择滞留上一首（日志每
+        // 500ms 一条「暂不提交：选择=旧 当前=新」），播放中但整首无歌词。
+        // 语义收窄为 RebindPolicy：冷却只拦「同一首的持续播放重复检测」；
+        // 曲目与上次处理的不同（快速连切、30s 内回跳）一律完整走绑定链；
+        // 补流重试不受限。
+        if (!retrying && RebindPolicy.shouldSkip(currentId, previous, lastBoundAt[currentId] ?: 0L, nowMs, retrying)) {
+            Diag.info(TAG, "跳过同曲重复绑定「${song.title}」（${nowMs - (lastBoundAt[currentId] ?: 0L)}ms 内已处理）")
+            return
+        }
 
 
         lastHandled.set(currentId)
@@ -390,16 +400,7 @@ object TrackWatcher {
         // 续拉也该发生，否则队列永远停在末尾。
         maybeRequestMore(currentId)
 
-        // 防止「刚绑定完又被判定为切歌」的抖振：如果这首歌最近刚处理过
-        // （例如用户快速连点、或宿主内部短暂回跳），30 秒内不重复绑定。
-        // 重试路径不受此限制。
-        if (!retrying) {
-            val lastMs = lastBoundAt[currentId] ?: 0L
-            if (nowMs - lastMs < REBIND_COOLDOWN_MS) {
-                Diag.info(TAG, "跳过重复绑定「${song.title}」（${nowMs - lastMs}ms 内已处理）")
-                return
-            }
-        }
+        // （旧 30s 无差别冷却已由上方 RebindPolicy 取代——它会把回跳误拦，见 G19 注释）
         lastBoundAt[currentId] = nowMs
 
         // 记录当前曲目，供诊断与「正在下载的曲目」判定（不参与歌词匹配）。
