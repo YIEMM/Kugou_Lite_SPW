@@ -1430,9 +1430,13 @@ object KugouApi {
         //   /everyday/recommend  **time_length**（秒）—— 真机验证踩到：只找 timelen
         //                        时每日推荐全部显示 --:--
         //   /everyday/style/recommend、/user/history 的 info  timelen（毫秒）
-        val raw = firstInt(
+        val raw = firstPositiveIntOrZeroSkips(
             obj,
+            // ⚠️ 各接口风格全覆盖；后面的音质后缀键（G14）与高品质键补齐收藏页
+            // 歌单的缺失——裸键缺失或为 0 时这些才是真值。
             "Duration", "duration", "timelen", "timeLength", "time_length", "timelength",
+            "timelength_128", "timelength_320", "timelength_flac", "timelength_high",
+            "HQDuration", "SuperDuration", "duration_128", "duration_320",
         )
         if (raw <= 0) return 0
 
@@ -1473,6 +1477,18 @@ object KugouApi {
 
     private fun firstInt(obj: Map<String, Any?>, vararg keys: String): Int =
         keys.firstNotNullOfOrNull { k -> obj[k]?.let { JsonLite.asInt(it) } } ?: 0
+
+    /**
+     * 按顺序取第一个 **正数** 整型字段（G14）：0/负数/空串（asInt 归 0）一律跳过。
+     *
+     * 裸键（timelen 等）在 VIP/受限曲目上常见「占位 0」，会挡住后面的音质后缀键
+     * （timelength_128 等）真值——firstInt 的「取第一个非 null」语义在这里是错的。
+     * 仿 [firstPositiveLong]（N02 先例）。
+     */
+    private fun firstPositiveIntOrZeroSkips(obj: Map<String, Any?>, vararg keys: String): Int =
+        keys.firstNotNullOfOrNull { k ->
+            obj[k]?.let { JsonLite.asInt(it) }?.takeIf { it > 0 }
+        } ?: 0
 
     private fun firstLong(obj: Map<String, Any?>, vararg keys: String): Long =
         keys.firstNotNullOfOrNull { k -> obj[k]?.let { JsonLite.asLong(it) } } ?: 0L
