@@ -15,6 +15,8 @@ class ListenReporter(
     private val thresholdSec: Int,
     /** 上报通道（生产为 KugouApi end 事件调用；测试注入 mock）。true = 成功。 */
     private val reportFn: (mixsongid: String, playedMs: Long) -> Boolean,
+    /** 时钟（可注入：退避判定纯逻辑化，测试推进虚拟时间不真等）。 */
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     /** 同会话已成功上报/永久跳过的曲目（一次性集合，两种终态共用）。 */
     private val reported = HashSet<String>()
@@ -22,8 +24,18 @@ class ListenReporter(
     /** 每曲累计真实播放毫秒（暂停不计）。 */
     private val accumulated = HashMap<String, Long>()
 
+    /** 连续失败次数（成功或曲目一次性锁定后清零）。退避按通道算——频控是整条 CSCC 通道的事。 */
+    private var consecutiveFailures = 0
+
+    /** 下一次允许尝试的最早时刻（毫秒纪元）；0 = 立即可试。 */
+    @Volatile
+    private var nextAttemptAtMs = 0L
+
     /** 供测试断言一次性状态。 */
     fun reportedOnce(trackId: String): Boolean = trackId in reported
+
+    /** 仅供测试：距 nowMs 是否已过退避窗口（生产路径用 System.currentTimeMillis() 自查）。 */
+    fun shouldAttemptNow(): Boolean = clock() >= nextAttemptAtMs
 
     /**
      * 必须②（二轮审查）：永久跳过某曲目（如 album_audio_id 型——纯数字但不是
@@ -44,12 +56,21 @@ class ListenReporter(
             val total = (accumulated[trackId] ?: 0L) + deltaMs.coerceAtLeast(0L)
             accumulated[trackId] = total
             if (total >= thresholdSec * 1000L) {
+                // G15 打磨：失败退避——真机实测每轮询周期重试一次（700ms），
+                // 16 秒 25 发；仓库注释自证酷狗频控 4 秒 20+ 次即整单假失败。
+                // 退避窗口内不发起请求（时长照常累计，凑够后再按窗口放行）。
+                if (clock() < nextAttemptAtMs) return false
                 if (reportFn(mixsongid, total)) {
                     reported.add(trackId)
                     accumulated.remove(trackId)
+                    consecutiveFailures = 0
+                    nextAttemptAtMs = 0L
                     return true
                 }
-                // 失败：保留累计值，下次继续凑够即重试
+                // 失败：保留累计值，按指数退避推迟下次尝试（2s→4s→8s→15s 封顶）
+                consecutiveFailures++
+                val backoffMs = (2000L shl (consecutiveFailures - 1).coerceAtMost(4)).coerceAtMost(15_000L)
+                nextAttemptAtMs = clock() + backoffMs
             }
         }
         return false

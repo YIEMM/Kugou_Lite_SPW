@@ -909,7 +909,7 @@ object TrackWatcher {
             if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
                 Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
             } else if (!rep.reportedOnce(id)) {
-                Diag.info(TAG, "播放历史上报未确认成功（网络/网关失败将保留累计值重试）：$id")
+                Diag.info(TAG, "播放历史上报未确认成功（保留累计值，指数退避 2s/4s/8s/15s 后重试）：$id")
             }
         }.onFailure {
             Diag.warn(TAG, "播放历史上报失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
