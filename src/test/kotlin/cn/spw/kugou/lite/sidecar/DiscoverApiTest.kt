@@ -80,4 +80,36 @@ class DiscoverApiTest {
         assertTrue(DiscoverApi.parseSongList(null, "song_list").isEmpty())
         assertTrue(DiscoverApi.parseHomeDiscover(JsonLite.parse("""{"data":{}}""")).isEmpty())
     }
+
+    // ------------------------------------------------------------ 刷歌推荐换一批（F39 缺陷修复 2026-11-28）
+
+    /**
+     * 换一批拿到的内容与原先相同（用户报告）的根因之一：
+     * 上游 `/homediscoverrec` 没有 page/offset，唯一翻页依据是 today_play_num
+     * （服务端拿它排除已推过的歌，见 rust home.rs 与 MD3 getHomeDiscover 注释）。
+     * 请求参数必须带上这个游标，且随消费批次推进。
+     */
+    @Test
+    fun `homeDiscover参数带today_play_num游标`() {
+        val p = DiscoverApi.homeDiscoverParams(8)
+        assertEquals("8", p["today_play_num"], "today_play_num 必须进请求参数（上游唯一翻页依据）")
+        assertEquals("song", p["recall_type"])
+        assertTrue(p.containsKey("pagesize"))
+
+        val zero = DiscoverApi.homeDiscoverParams(0)
+        assertEquals("0", zero["today_play_num"], "首屏从 0 开始")
+    }
+
+    /** 换一批的消费计数推进：每拿到一批，游标前进 batch.size；空批/失败不推进。 */
+    @Test
+    fun `换一批消费计数推进`() {
+        fun song(hash: String) = Song(
+            fileName = "x - $hash", title = hash, singer = "x", hash = hash,
+            durationSec = 200, imageUrl = null, fileSize = 0L, payType = 0, albumName = null,
+        )
+        val batch = listOf(song("h1"), song("h2"), song("h3"))
+        assertEquals(3, DiscoverApi.discoverPlayNumAfter(0, batch))
+        assertEquals(7, DiscoverApi.discoverPlayNumAfter(4, batch), "二刷：游标 = 已消费 + 本批")
+        assertEquals(4, DiscoverApi.discoverPlayNumAfter(4, emptyList()), "空批（失败/空态）不推进")
+    }
 }

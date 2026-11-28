@@ -1491,8 +1491,8 @@ object KugouApi {
      * @return 解析后的 JSON 树（结构见 [JsonLite]）；失败返回 null，
      *         失败原因写在 [lastError] / [lastNeedsLogin]
      */
-    internal fun getRaw(path: String, params: Map<String, String> = emptyMap()): Any? =
-        get(path, params)
+    internal fun getRaw(path: String, params: Map<String, String> = emptyMap(), noCache: Boolean = false): Any? =
+        get(path, params, noCache)
 
     /**
      * 福利模块专用：**非 2xx 也保留解析后的 JSON body**。
@@ -1652,7 +1652,7 @@ object KugouApi {
         return UpstreamBody(code, json)
     }
 
-    private fun get(path: String, params: Map<String, String>): Any? {
+    private fun get(path: String, params: Map<String, String>, noCache: Boolean = false): Any? {
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = "在线服务未启动"
@@ -1666,6 +1666,9 @@ object KugouApi {
             })
             AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
             AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
+            // noCache：追加时间戳让 URL 必然不同 + 绕过 rust apicache 的 2 分钟回放
+            //（对齐 getJsonAllowBizError 的 noCache 先例与 MD3 的 noCache 语义）
+            if (noCache) append("&t=${System.currentTimeMillis()}")
         }
         val full = "$http$path" + if (query.isBlank()) "" else "?$query"
 
@@ -1676,6 +1679,8 @@ object KugouApi {
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "KugouLite-SPW")
+                // 绕过 rust apicache（server.rs 按此头跳过缓存命中），配合 query 里的 t= 戳
+                if (noCache) setRequestProperty("x-apicache-bypass", "1")
                 // 登录态同时走 cookie：部分接口只认 cookie 不认 query。
                 val cookie = buildString {
                     AuthStore.token?.let { append("token=$it; ") }

@@ -105,6 +105,10 @@ fun DiscoverPage() {
     var fmStation by remember { mutableStateOf(config.fmStationIndex) }
     var reloadTick by remember { mutableStateOf(0) }
 
+    // 刷歌推荐消费游标（today_play_num）：上游没有 page/offset，服务端拿它排除
+    // 已推过的歌；换一批时推进（homeDiscover 的 noCache 同时绕 apicache 回放）
+    var discoverPlayNum by remember { mutableStateOf(0) }
+
     // 5 个区块各自的 state。用 remember 保证重组不丢。
     val daily = rememberAsyncState<List<Song>>()
     val discover = rememberAsyncState<List<Song>>()
@@ -135,7 +139,9 @@ fun DiscoverPage() {
             daily.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
         }
         if ("discover" in visible) {
-            discover.load { runCatching { DiscoverApi.homeDiscover() }.getOrDefault(emptyList()) }
+            // 局部捕获：load 的 block 跑在后台线程，不读 Compose 状态（同 fmSession 模式）
+            val playNum = discoverPlayNum
+            discover.load { runCatching { DiscoverApi.homeDiscover(playNum) }.getOrDefault(emptyList()) }
         }
         if ("newSongs" in visible) {
             newSongs.load { runCatching { DiscoverApi.newSongs() }.getOrDefault(emptyList()) }
@@ -239,7 +245,12 @@ fun DiscoverPage() {
                                         newAlbums = newAlbums.value,
                                         onRetry = { reloadTick++ },
                                         onRefreshDiscover = {
-                                            discover.load { runCatching { DiscoverApi.homeDiscover() }.getOrDefault(emptyList()) }
+                                            // 换一批：游标推进已消费总数（服务端据此排除已推过的歌）；
+                                            // 空态 consumed=0 即不推进（discoverPlayNumAfter 的空批语义）
+                                            val consumed = (discover.value as? Async.Success)?.value?.size ?: 0
+                                            val playNum = discoverPlayNum + consumed
+                                            discoverPlayNum = playNum
+                                            discover.load { runCatching { DiscoverApi.homeDiscover(playNum) }.getOrDefault(emptyList()) }
                                         },
                                     )
                                 }

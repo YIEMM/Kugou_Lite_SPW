@@ -240,17 +240,43 @@ object DiscoverApi {
      * 刷歌推荐流（`/home/discover`）。
      *
      * 首屏只要 4 条，`recall_type=song` 表示只召回歌曲（不混 MV/专辑）。
+     *
+     * ## 为什么要有 [todayPlayNum] 与 [noCache]（换一批「拿到原先那批」的根因）
+     *
+     * 上游 `/homediscoverrec` **没有 page/offset**，唯一翻页依据是 today_play_num
+     * （服务端拿它排除已推过的歌，见 rust home.rs 与 MD3 `getHomeDiscover` 注释）。
+     * 修复前两个都缺：① rust apicache 按 URL 缓存 2 分钟——换一批与首屏参数完全
+     * 相同，TTL 内必然原样回放；② today_play_num 恒 0，服务端认为一首都没刷过，
+     * TTL 过了也倾向给同一批。MD3 注释原话：「一旦命中就会把同一批歌原样回放，
+     * 表现为滑到底部反复给同一首歌」。
+     *
+     * @param todayPlayNum 已消费的歌曲总数（换一批时由调用方推进，见
+     *   [discoverPlayNumAfter]），服务端据此排除已推过的歌
+     * @param noCache 绕过 rust apicache（`x-apicache-bypass` 头 + t= 戳）；本接口
+     *   默认 true——推荐内容每次都该新鲜
      */
-    fun homeDiscover(): List<Song> {
+    fun homeDiscover(todayPlayNum: Int = 0, noCache: Boolean = true): List<Song> {
         val json = KugouApi.getRaw(
             "/home/discover",
-            mapOf(
-                "pagesize" to HOME_DISCOVER_PAGE_SIZE,
-                "recall_type" to "song",
-            ),
+            homeDiscoverParams(todayPlayNum),
+            noCache,
         ) ?: return emptyList()
         return parseHomeDiscover(json)
     }
+
+    /** 刷歌推荐请求参数（纯函数，供测试锁定 today_play_num 游标语义）。 */
+    internal fun homeDiscoverParams(todayPlayNum: Int): Map<String, String> = mapOf(
+        "pagesize" to HOME_DISCOVER_PAGE_SIZE,
+        "recall_type" to "song",
+        "today_play_num" to todayPlayNum.toString(),
+    )
+
+    /**
+     * 换一批后的消费计数：已消费总数 + 本批条数；空批（失败/空态）不推进，
+     * 此时游标不变，下次换一批请求参数相同但 noCache 仍绕缓存。
+     */
+    internal fun discoverPlayNumAfter(current: Int, batch: List<Song>): Int =
+        current + batch.size
 
     /** 新歌速递（`/top/song`，按 `rank_id=21608` 取第一页）。 */
     fun newSongs(): List<Song> {
