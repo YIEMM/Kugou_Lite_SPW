@@ -380,6 +380,13 @@ object TrackWatcher {
                 coverUrl = song.coverUrl(500),
             )
         }
+        // G19 附带修复（2026-11-29 12:03「花曇り」案例，R15）：markCurrent 提到同曲
+        // 早退之前。updateQueue 会把建队首曲预标记为「已处理」，同曲轮询在下面
+        // 直接早退；markCurrent 原本只在完整绑定链里执行 → 首曲 LyricsRegistry.current
+        // 恒为 null（AMLL 每 500ms 一条「当前=无」永不提交）。旧实现靠 30s 窗口
+        // 过期假阳性重绑兜底，窗口废除后必须把这条幂等登记提前——markCurrent 仅
+        // 更新「当前曲目」指针，无取流/写盘/重绑副作用。
+        runCatching { LyricsRegistry.markCurrent(currentId) }
         // G19（真机 2026-11-29 02:29「小星球RE」案例，R15）：30s 重绑冷却原本只看
         // 「该曲目上次绑定时间」，把「切走又切回」误判成同曲抖振拦截——回跳
         // 曲目不执行 putMeta/markCurrent，AMLL 歌词选择滞留上一首（日志每
@@ -410,9 +417,7 @@ object TrackWatcher {
         // （旧 30s 无差别冷却已由上方 RebindPolicy 取代——它会把回跳误拦，见 G19 注释）
         lastBoundAt[currentId] = nowMs
 
-        // 记录当前曲目，供诊断与「正在下载的曲目」判定（不参与歌词匹配）。
-        // 元信息登记已提前到本轮开头（G6 A-1）——同曲早退路径也需要补登。
-        LyricsRegistry.markCurrent(currentId)
+        // 记录当前曲目：markCurrent 已提前到同曲早退之前（本轮上方），此处不再重复。
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")
 
