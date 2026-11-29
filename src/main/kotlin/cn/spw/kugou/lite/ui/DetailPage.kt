@@ -113,9 +113,19 @@ fun DetailPage() {
     var autoloadRetryTick by remember { mutableStateOf(0) }
     val windowHeightPx = LocalWindowInfo.current.containerSize.height
 
+    // ---------------------------------------------- T6b：成绩单弹层状态
+    //
+    // showRankingFor.current 非 null = 弹层打开（值是被点「榜」行的 album_audio_id）。
+    // 开关规则（打开覆盖旧值、关闭归 null、空白 id 忽略）收进
+    // [DetailRankingSheetState]（纯逻辑测试 DetailRankingEntryTest 锁定），
+    // 行内入口与弹层 onDismiss 共用同一份状态，规则不会在两处漂移。
+    val showRankingFor = remember { DetailRankingSheetState() }
+
     LaunchedEffect(type, rankId, playlistId, sectionId, albumId) {
         // G17：重进详情页/切区块 = 新会话。清掉上一批的错误与「流干涸」标记，
         // 否则上一会话的失败文案/干涸态会错误地带到新批次上。
+        // T6b：切详情页/换区块 = 新会话，成绩单弹层一并清掉（旧 id 不该带到新页面）
+        showRankingFor.close()
         DiscoverSession.autoload.reset()
         DiscoverSession.autoloadError = null
         DiscoverSession.autoloadLoading = false
@@ -422,6 +432,8 @@ fun DetailPage() {
                             noCopyrightHashesCallback = { h ->
                                 noCopyright = noCopyright + (h to true)
                             },
+                            // T6b：行内「榜」点击接到弹层状态（开关规则见 DetailRankingSheetState）
+                            onRanking = { showRankingFor.open(it) },
                         )
                         // 手动「加载更多」（与自动续拉共用同一个 requestNextPage）
                         if (hasMore && (type == "playlist" || type == "square" || type == "album")) {
@@ -459,6 +471,17 @@ fun DetailPage() {
                             )
                         }
                     }
+                }
+                // ---------------------------------------------- T6b：成绩单弹层
+                // 挂在整页内容末尾：Dialog 渲染进独立窗口层，不影响页面布局；
+                // current 为 null 时这里根本不进 let，SongRankingSheet 内部还有
+                // visible/id 双保险，两层都过才真正弹。
+                showRankingFor.current?.let { rankingId ->
+                    SongRankingSheet(
+                        visible = true,
+                        albumAudioId = rankingId,
+                        onDismiss = { showRankingFor.close() },
+                    )
                 }
             }
         }
@@ -543,6 +566,12 @@ private fun SongTableBlock(
     noCopyrightHashes: Map<String, Boolean> = emptyMap(),
     /** 取流失败确认无版权时回调（把 hash 记进 map）。 */
     noCopyrightHashesCallback: (String) -> Unit = {},
+    /**
+     * T6b：某行「榜」被点击，参数是该行的 album_audio_id。
+     * DetailPage 接到 [DetailRankingSheetState] 开弹层；入口是否挂由
+     * [rankingEntryFor] 判定（album_audio_id 非空才有），这里只管上抛。
+     */
+    onRanking: (String) -> Unit = {},
 ) {
     when (val s = state) {
         is Async.Idle, is Async.Loading -> DetailStatus("正在加载…")
@@ -594,6 +623,10 @@ private fun SongTableBlock(
                                 } else null,
                             ),
                             favorite = song,
+                            // T6b：行尾「榜」入口 —— album_audio_id 非空才挂（rankingEntryFor 判定），
+                            // 点击把该行 id 上抛给 DetailPage 开弹层；与 favorite=null 隐藏
+                            // 收藏按钮是同一可选参数模式，未接线时零改动。
+                            onRanking = rankingEntryFor(song)?.let { id -> { onRanking(id) } },
                         )
                     }
                 }
@@ -667,5 +700,49 @@ private fun DetailStatus(text: String) {
         ) {
             Text3(text, color = KugouTheme.colors.muted)
         }
+    }
+}
+
+/**
+ * 该行是否挂成绩单入口（SDD T6b）：album_audio_id 非空白返回它，否则 null 不挂。
+ *
+ * ## 为什么不所有行都挂
+ *
+ * 成绩单接口（SongRankingApi，/song/ranking）只认 album_audio_id。榜单接口的
+ * 歌曲只有 album_audio_id 没有 hash，而部分搜索/歌单歌曲两者都可能缺 ——
+ * 缺 id 的行挂上入口，点开只会得到一次注定失败的请求与「加载失败」弹层，
+ * 宁可不给入口（与 favorite=null 隐藏收藏按钮是同一模式）。
+ */
+internal fun rankingEntryFor(song: Song): String? =
+    song.albumAudioId.trim().takeIf { it.isNotEmpty() }
+
+/**
+ * 成绩单弹层开关状态机（SDD T6b）。
+ *
+ * ## 为什么抽成类而不是组合体里裸 var String?
+ *
+ * 「null → albumAudioId → null」看似一行状态，但有三条规则要锁：打开新的一行
+ * 要**覆盖**旧的（连点两行的「榜」显示最后点的歌）、关闭必须归 null（否则弹层
+ * 常驻）、空白 id 不能打开（缺 album_audio_id 的行查不到成绩单）。把规则收进
+ * 无 UI 依赖的类，DetailRankingEntryTest 才能在没有 Compose 运行时的单元测试
+ * 里锁定行为；内部用 SnapshotState（mutableStateOf）桥接重组，读 [current] 的
+ * 组合体会在 open/close 时自动重渲染。
+ */
+internal class DetailRankingSheetState {
+
+    /** 当前弹层展示的歌曲 album_audio_id；null = 弹层关闭。 */
+    var current: String? by mutableStateOf<String?>(null)
+        private set
+
+    /** 点某行的「榜」：id 非空白才打开，换行点击覆盖旧值。 */
+    fun open(albumAudioId: String?) {
+        val id = albumAudioId?.trim().orEmpty()
+        if (id.isEmpty()) return
+        current = id
+    }
+
+    /** 弹层关闭（点「关闭」/点弹层外），回到关闭态。 */
+    fun close() {
+        current = null
     }
 }
