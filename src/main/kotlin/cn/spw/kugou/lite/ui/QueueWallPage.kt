@@ -78,7 +78,7 @@ import kotlinx.coroutines.launch
  */
 
 /** 琥珀强调色（当前曲描边与角标；Folia Lattice 的 accent 琥珀调）。 */
-internal val QueueWallAmber = Color(0xFFF5A623)
+private val QueueWallAmber = Color(0xFFF5A623)
 
 /** 已播段压暗系数（Folia lights-out 层的弱化版）。 */
 private const val PLAYED_DIM_ALPHA = 0.45f
@@ -89,10 +89,6 @@ fun QueueWallPage() {
     var queue by remember { mutableStateOf(TrackWatcher.snapshot()) }
     var currentId by remember { mutableStateOf(TrackWatcher.currentTrackId()) }
     var tick by remember { mutableStateOf(0) }
-    // V2 沉浸模式（参考 SPW-CollageWall：墙接管整个内容区）。
-    // 用全屏 Popup 覆盖层实现全屏观感，不动宿主组合树（它用 replaceComposable
-    // 替换宿主页面，依赖宿主 bytecode 发现；Popup 方案零宿主依赖、退出即还原）。
-    var immersive by remember { mutableStateOf(false) }
 
     // 队列/当前曲轮询：快照是 volatile 字段，轮询读才能实时跟上切歌与续拉
     LaunchedEffect(Unit) {
@@ -117,32 +113,6 @@ fun QueueWallPage() {
                 text = if (queue.isEmpty()) "队列为空：先去播放一首歌" else "${queue.size} 首 · 点击瓷砖跳播",
                 color = c.muted,
             )
-            // 沉浸模式入口：全屏纯墙（Folia/S PW-CollageWall 观感）
-            Text3(
-                text = if (immersive) "⤢ 退出沉浸" else "⛶ 沉浸",
-                color = if (immersive) QueueWallAmber else c.text,
-                modifier = Modifier
-                    .padding(start = 12.dp)
-                    .clickable { immersive = !immersive },
-            )
-        }
-
-        // V2：全屏沉浸覆盖层。黑色底 + 墙铺满视口；Popup 挂在窗口级，
-        // 关闭即整体卸载，宿主页面原样恢复（与 CollageSurface 的 replaceComposable
-        // 相比，牺牲的是「宿主页继续活着」的即时恢复，换来的是零 bytecode 依赖）。
-        if (immersive) {
-            androidx.compose.ui.window.Popup(
-                alignment = Alignment.Center,
-                onDismissRequest = { immersive = false },
-                properties = androidx.compose.ui.window.PopupProperties(focusable = true),
-            ) {
-                QueueWallImmersiveLayer(
-                    tiles = tiles,
-                    currentId = currentId,
-                    keyTick = tick,
-                    onExit = { immersive = false },
-                )
-            }
         }
 
         if (tiles.isEmpty()) {
@@ -160,7 +130,7 @@ fun QueueWallPage() {
 
 /** 瓷砖网格：自适应列数 + 当前曲跨 2x2 + 打开时滚动到当前曲。 */
 @Composable
-internal fun QueueWallGrid(tiles: List<QueueWallTile>, currentId: String, keyTick: Int) {
+private fun QueueWallGrid(tiles: List<QueueWallTile>, currentId: String, keyTick: Int) {
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
 
@@ -228,11 +198,9 @@ private fun QueueWallTileCard(
     val bitmap = rememberCover(tile.coverUrl)
 
     val shape = RoundedCornerShape(8.dp)
-    // 压暗（V2）：普通模式沿用 V1 只压已播；沉浸模式整墙只有当前曲亮着。
-    // immersive 由外层 CompositionLocal 传入，避免改所有调用点签名。
+    // 已播段压暗（Folia lights-out）
     val dim by animateFloatAsState(
-        targetValue = if (QueueWallImmersive.current) QueueWallDim.uniformDim(tile.section)
-            else if (tile.section == QueueWallSection.Played) PLAYED_DIM_ALPHA else 0f,
+        targetValue = if (tile.section == QueueWallSection.Played) PLAYED_DIM_ALPHA else 0f,
         animationSpec = tween(200),
         label = "playedDim",
     )
@@ -325,27 +293,6 @@ private fun QueueWallTileCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Text3(text = "×", color = Color.White, maxLines = 1)
-            }
-        }
-
-        // 当前曲：歌词摘句（V2，参考 Folia 大卡片的一行词）——放在文字层上方
-        if (tile.isCurrent) {
-            val snippet = rememberLyricSnippet(tile.title + tile.artist)
-            if (!snippet.isNullOrBlank()) {
-                androidx.compose.foundation.text.BasicText(
-                    text = snippet,
-                    style = androidx.compose.ui.text.TextStyle(
-                        color = Color.White.copy(alpha = 0.88f),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                )
             }
         }
 
