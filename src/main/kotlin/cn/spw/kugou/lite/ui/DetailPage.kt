@@ -536,8 +536,6 @@ private fun SongTableBlock(
                             album = song.albumName,
                             duration = song.durationText,
                             showAlbum = showAlbum,
-                            // G18：行级队列操作（无版权歌曲不给入口——入队也会取流失败）
-                            queueActions = if (noCopyright) null else ({ QueueRowMenu(song) }),
                             // 无版权歌曲：点击时提示而不能播放（用户需求）
                             // 无版权歌曲：点击时提示而不能播放（用户需求）。
                             // 已探测到的直接提示；未探测的先实时试取流一次，
