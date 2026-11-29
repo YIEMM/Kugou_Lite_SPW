@@ -417,10 +417,15 @@ private const val QUEUE_FILL_AHEAD = 3
             // 缓存路径作兜底；其余曲目只用缓存路径，没缓存留空由后台补。
             val kept = BooleanArray(allSongs.size)
             val items = allSongs.mapIndexed { i, s ->
+                val live = lastQueuedPath[buildTrackId(s)]
                 val path = QueueIndexPolicy.pathFor(
                     isCurrent = i == idx,
-                    lastQueuedPath = lastQueuedPath[buildTrackId(s)],
+                    lastQueuedPath = live,
                     cachedPath = cachedLocalPath(s),
+                    // G7-③：登记的本地 path 在交给宿主前先做存在性校验——文件已被
+                    // LRU 淘汰就回退缓存/留空，宿主加载失败后由 TrackWatcher 正路
+                    // 重取流，而不是拿着失效路径无声。http 直链天然放行。
+                    liveUsable = QueueIndexPolicy.isUsablePath(live) { p -> java.io.File(p).isFile },
                 )
                 newMediaItem(s, buildTrackId(s), path).also { kept[i] = it != null }
             }.filterNotNull()

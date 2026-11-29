@@ -175,9 +175,20 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             result.onFailure { Diag.warn("缓存容量检查失败（不影响启动）：${it.message}") }
         }) {
             val limit = Settings.cacheLimitGb * 1024L * 1024L * 1024L
-            val dropped = CacheQuota.enforce(File(cacheRoot, "audio-cache"), limit) +
-                CacheQuota.enforce(File(cacheRoot, "cover-cache"), limit)
-            if (dropped.isNotEmpty()) Diag.info("缓存容量 ${Settings.cacheLimitGb}GB：LRU 淘汰 ${dropped.size} 个文件")
+            // G7 三件套（用户原话：LRU 淘汰必须原子清除 mp3 + lrc/krc + LyricsRegistry
+            // 登记；或淘汰前检查该文件是否在当前播放队列邻位 ±4 首，在则跳过）：
+            // ① 邻位豁免：TrackWatcher.keepNamesAroundCurrent 取当前曲 ±4 首已缓存
+            //    文件名进 keepNames（启动期队列未登记 → 空集 = 零豁免，与旧行为一致）。
+            // ② sidecar 连带：evictAudioWithSidecars 删音频时原子删同名 lrc/krc（返回值只含音频）。
+            // ③ 登记清除：unregisterEvicted 把被淘汰音频的歌词登记同步移除（防悬空）。
+            // 封面目录无 sidecar/歌词概念，仍走通用 enforce。
+            val keep = runCatching { cn.spw.kugou.lite.host.TrackWatcher.keepNamesAroundCurrent() }
+                .getOrDefault(emptySet())
+            val droppedAudio = CacheQuota.evictAudioWithSidecars(File(cacheRoot, "audio-cache"), limit, keep)
+            val droppedCover = CacheQuota.enforce(File(cacheRoot, "cover-cache"), limit)
+            cn.spw.kugou.lite.host.CacheEvictionGuard.unregisterEvicted(droppedAudio)
+            val dropped = droppedAudio + droppedCover
+            if (dropped.isNotEmpty()) Diag.info("缓存容量 ${Settings.cacheLimitGb}GB：LRU 淘汰 ${dropped.size} 个文件（音频 ${droppedAudio.size} 个含随附歌词，封面 ${droppedCover.size} 个）")
         }
     }
 

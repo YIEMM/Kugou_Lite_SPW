@@ -102,6 +102,9 @@ object LyricsRegistry {
     /** 仅供测试：该代际的投喂任务是否已过期（期间发生过新切歌）。 */
     internal fun feedIsStaleForTest(gen: Long): Boolean = markGeneration.get() != gen
 
+    /** 仅供测试：该 id 是否已被判定「确实没有歌词」（remove 不许制造假终态）。 */
+    internal fun noLyricsContainsForTest(trackId: String): Boolean = noLyrics.contains(trackId)
+
     /** 曲目显示信息。AMLL 允许 title/artist 为空，但 uri 必须非空。 */
     data class TrackMeta(
         val title: String,
@@ -291,6 +294,21 @@ object LyricsRegistry {
     /** 供扩展点查询。 */
     fun get(trackId: String): String? =
         if (trackId.isBlank()) null else byId[trackId]
+
+    /**
+     * G7 三件套①第三件：缓存淘汰时同步移除该曲的全部登记。
+     *
+     * 为什么必须清：音频文件被 LRU 淘汰后，登记若还留着，宿主按 id 查询会拿到
+     * 「幽灵歌词」（音频已不在，歌词与任何可播内容都对不上）；rawById/metaById
+     * 也成了悬空数据。删文件与清登记必须在同一刀里完成，否则就是新的错配源。
+     */
+    fun remove(trackId: String) {
+        if (trackId.isBlank()) return
+        byId.remove(trackId)
+        rawById.remove(trackId)
+        metaById.remove(trackId)
+        noLyrics.remove(trackId)
+    }
 
     /**
      * 等待某个曲目的歌词就绪（最多 [timeoutMs]）。

@@ -45,22 +45,46 @@ object QueueIndexPolicy {
     }
 
     /**
+     * G7-③（纯函数，可单测）：登记在案的队列 path 是否仍可用。
+     *
+     * 为什么需要：lastQueuedPath 只是「上次入队时宿主在用的字符串」。LRU 淘汰
+     * （G7-①只豁免邻位 ±4）可能早已把那个本地文件删掉；不校验就把失效路径
+     * 交给宿主，表现为「队列里登记着本地文件，切过去却无声」。http(s) 直链
+     * 无法本地校验，一律视为可用（过期由现有重取流路径处理）。
+     *
+     * @param fileExists 存在性探针（生产传 { File(it).isFile }；测试注入桩）
+     */
+    fun isUsablePath(path: String?, fileExists: (String) -> Boolean = { true }): Boolean {
+        val p = path.orEmpty().trim()
+        if (p.isBlank()) return false
+        val lower = p.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return true
+        return fileExists(p)
+    }
+
+    /**
      * 重建队列时，第 [index] 项该用什么 path。
      *
      * @param isCurrent 是否是当前正在播放的曲目
      * @param lastQueuedPath 上次入队时宿主在用的地址（可能为空）
      * @param cachedPath 本地缓存路径（可能为 null）
+     * @param liveUsable [lastQueuedPath] 是否仍可用（G7-③：本地文件存在性已校验；
+     *   默认 true 保持旧语义，调用方校验后传入）
      */
     fun pathFor(
         isCurrent: Boolean,
         lastQueuedPath: String?,
         cachedPath: String?,
+        liveUsable: Boolean = true,
     ): String {
         val cached = cachedPath.orEmpty()
         if (!isCurrent) return cached
         // 当前曲目：宿主正在用的地址优先。流式播放时它非空而缓存为空，
         // 用它才能保住正在播的音频源（这是 N13 的静默点）。
-        val live = lastQueuedPath.orEmpty()
+        // G7-③：live 地址登记在案但本地文件已被淘汰 → 不可用，回退缓存路径；
+        // 缓存也没有就留空——宿主加载失败后由 TrackWatcher 正路重取流绑定，
+        // 而不是拿着失效路径无声。
+        val live = if (liveUsable) lastQueuedPath.orEmpty() else ""
         return live.ifBlank { cached }
     }
 }

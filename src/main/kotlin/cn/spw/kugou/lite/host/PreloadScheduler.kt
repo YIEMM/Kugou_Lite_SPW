@@ -113,9 +113,16 @@ object PreloadScheduler {
         runCatching {
             val dir = cn.spw.kugou.lite.sidecar.AudioCache.audioDirForTest() ?: return
             val limit = cn.spw.kugou.lite.sidecar.Settings.cacheLimitGb * 1024L * 1024L * 1024L
-            val dropped = cn.spw.kugou.lite.sidecar.CacheQuota.enforce(dir, limit)
+            // G7-①：邻位（当前曲 ±4 首）缓存进 keepNames——把正要听/刚听完的
+            // 邻位挤掉等于白下载一遍，预载收益归零。队列未登记/未开播 → 空集零豁免。
+            val keep = runCatching {
+                CacheEvictionGuard.keepNamesFor(TrackWatcher.snapshot(), TrackWatcher.currentTrackId())
+            }.getOrDefault(emptySet())
+            val dropped = cn.spw.kugou.lite.sidecar.CacheQuota.evictAudioWithSidecars(dir, limit, keep)
+            // G7-③：被淘汰音频同步移除歌词登记（三件套第三件，防悬空登记/歌词错配）
+            cn.spw.kugou.lite.host.CacheEvictionGuard.unregisterEvicted(dropped)
             if (dropped.isNotEmpty()) {
-                Diag.info(TAG, "预载后配额维护：淘汰 ${dropped.size} 个文件（LRU）")
+                Diag.info(TAG, "预载后配额维护：淘汰 ${dropped.size} 个文件（LRU，含随附歌词与登记清除）")
             }
         }.onFailure {
             Diag.warn(TAG, "预载后配额维护失败（下次预载再试）：${it.javaClass.simpleName}: ${it.message}")

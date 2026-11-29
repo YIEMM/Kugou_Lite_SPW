@@ -109,6 +109,13 @@ object TrackWatcher {
     private val streamRetry = StreamRetryPolicy()
 
     /**
+     * G15 日志纪律（G7-④）：上报重试日志状态门——进入重试态放行一条，
+     * 上报成功（终态）复位。通道级单实例：退避本就按整条 CSCC 通道算（见
+     * ListenReporter），不按曲目分。
+     */
+    private val listenLogGate = ListenLogGate()
+
+    /**
      * 登记当前播放队列，供切歌时查表。
      *
      * @param songs 队列里的全部歌曲（顺序与建队列时一致）
@@ -170,6 +177,18 @@ object TrackWatcher {
 
     /** 当前登记的队列（只读副本）。 */
     fun snapshot(): List<Song> = queueList
+
+    /**
+     * G7-①：当前播放队列里「当前曲 ±4 首」已缓存音频的文件名集合（LRU 豁免清单）。
+     *
+     * 为什么在监听器里算：有序队列快照只有这里有（[snapshot]）；窗口与命名
+     * 纯逻辑在 CacheEvictionGuard.keepNamesFor。未开播 / 当前曲不在队列 /
+     * 邻位无缓存 → 空集，淘汰退化为原行为（无害，CacheQuotaTest 语义不破坏）。
+     */
+    fun keepNamesAroundCurrent(): Set<String> = runCatching {
+        CacheEvictionGuard.keepNamesFor(snapshot(), currentTrackId())
+    }.getOrDefault(emptySet())
+
 
     /**
      * 当前正在播放的曲目 id（以 `kugou-` 开头）。
@@ -284,6 +303,7 @@ object TrackWatcher {
         lastHandled.set(null)
         queueMap = emptyMap()
         streamRetry.onResolved()
+        listenLogGate.clear() // G15：会话重启，日志门复位（下一段失败重新放行一条）
         Diag.info(TAG, "切歌监听已停止")
     }
 
@@ -910,6 +930,7 @@ object TrackWatcher {
             val mix = song?.mixSongId.orEmpty()
             if (mix.isBlank() || !mix.all { it.isDigit() }) {
                 if (rep.skip(id)) {
+                    listenLogGate.onConfirmed() // 永久跳过 = 终态，退出重试日志态
                     Diag.info(TAG, "播放历史上报跳过（无有效 mixsongid，本会话不再尝试）：$id")
                 }
                 return
@@ -919,8 +940,11 @@ object TrackWatcher {
             // 只有 rust 归一化的成功才返回 true；onSample 返回 false（含网络失败
             // 保留累计值重试）时打一条 INFO 说明「未确认成功，将在下轮凑够后重试」。
             if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
+                listenLogGate.onConfirmed()
                 Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
-            } else if (!rep.reportedOnce(id)) {
+            } else if (!rep.reportedOnce(id) && listenLogGate.onUnconfirmed()) {
+                // G7-④：只在「进入重试态」打一条（成功归零后再次失败才允许下一条）。
+                // 旧实现每个采样周期（~700ms）都打，真机 16 秒 25 发刷屏（G15 遗留）。
                 Diag.info(TAG, "播放历史上报未确认成功（保留累计值，指数退避 2s/4s/8s/15s 后重试）：$id")
             }
         }.onFailure {
