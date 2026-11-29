@@ -19,6 +19,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -34,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -138,6 +145,7 @@ fun QueueWallPage() {
             ) {
                 QueueWallImmersiveLayer(
                     tiles = tiles,
+                    queue = queue,
                     currentId = currentId,
                     keyTick = tick,
                     onExit = { immersive = false },
@@ -154,70 +162,83 @@ fun QueueWallPage() {
             return
         }
 
-        QueueWallGrid(tiles = tiles, currentId = currentId, keyTick = tick)
+        QueueWallGrid(tiles = tiles, queue = queue, currentId = currentId, keyTick = tick)
     }
 }
 
-/** 瓷砖网格：自适应列数 + 当前曲跨 2x2 + 打开时滚动到当前曲。 */
+/**
+ * 拼贴墙 V3：模板布局（12×8 块 × 12 槽混合尺寸，参考 SPW-CollageWall）。
+ *
+ * 结构：LazyColumn + 每块一个定高 Box + offset 绝对放置。不用 LazyVerticalGrid
+ * （跨行矩形放不出来）、不用自定义 Canvas（失去懒加载/点击命中）。
+ * 接缝数学：卡宽 = round(cols*pitch) - gap（尾随 gap 归接缝），任意两卡间
+ * gap 恒等，包括跨块接缝——墙恰好铺满窗口宽。
+ *
+ * 布局只依赖队列下标（block=i/12, slot=i%12）：跳播/切歌零重排，只有高亮移动。
+ * 尾部不满 12 首的块：空槽显示占位底色（不用循环回填，重复同曲易混淆）。
+ */
 @Composable
-internal fun QueueWallGrid(tiles: List<QueueWallTile>, currentId: String, keyTick: Int) {
-    val gridState = rememberLazyGridState()
-    val scope = rememberCoroutineScope()
+internal fun QueueWallGrid(tiles: List<QueueWallTile>, queue: List<Song>, currentId: String, keyTick: Int) {
+    val gridState = rememberLazyListState()
 
     BoxWithConstraints(Modifier.fillMaxWidth().height(QUEUE_WALL_VIEWPORT_HEIGHT_DP.dp)) {
-        val columns = queueWallColumns(maxWidth.value)
+        val density = LocalDensity.current
+        val maxWidthPx = with(density) { maxWidth.roundToPx() }
+        val gapPx = with(density) { 8.dp.roundToPx() }
+        // pitch = (可用宽 + gap) / 12：画完 12*pitch-gap ≤ 可用宽，余数作左缘 margin
+        val pitch = ((maxWidthPx + gapPx) / QueueCollageLayout.BLOCK_COLS).coerceAtLeast(gapPx + 1)
+        val originX = ((maxWidthPx - (QueueCollageLayout.BLOCK_COLS * pitch - gapPx)) / 2).coerceAtLeast(0)
+        val blockHeightDp = with(density) { (QueueCollageLayout.BLOCK_ROWS * pitch).toDp() }
+        val blockCount = QueueCollageLayout.blockCount(tiles.size)
+        fun pxToDp(px: Int) = with(density) { px.toDp() }
 
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(columns),
+        androidx.compose.foundation.lazy.LazyColumn(
             state = gridState,
             modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 4.dp),
         ) {
-            items(
-                count = tiles.size,
-                key = { i -> tiles[i].queueIndex },
-                span = { i ->
-                    val tile = tiles[i]
-                    GridItemSpan(queueWallGridSpan(tile.isCurrent, columns).coerceAtMost(columns))
-                },
-            ) { index ->
-                val tile = tiles[index]
-                QueueWallTileCard(
-                    tile = tile,
-                    onPlay = { jumpToTile(tile.queueIndex) },
-                    onTogglePlay = { QueueWallProgress.togglePlayPause() },
-                    onRemove = {
-                        val ok = QueueWallOps().removeAt(tile.queueIndex)
-                        Diag.info("[queuewall] 移除「${tile.title}」→ $ok")
-                    },
-                )
-            }
-        }
-
-        // 「相机跟随」降级：组合后 / 当前曲变化时滚到当前曲（规格 MVP 许可）
-        LaunchedEffect(currentId, tiles.size) {
-            val idx = tiles.indexOfFirst { it.isCurrent }
-            if (idx >= 0 && tiles.size > 1) {
-                runCatching { gridState.animateScrollToItem(index = idx) }
+            items(blockCount, key = { b -> "block-" + b + "-" + tiles.getOrNull(b * QueueCollageLayout.SLOTS_PER_BLOCK)?.title }) { b ->
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(blockHeightDp)
+                ) {
+                    val rects = QueueCollageLayout.layout(b)
+                    for (slot in rects.indices) {
+                        val rect = rects[slot]
+                        val tile = tiles.getOrNull(b * QueueCollageLayout.SLOTS_PER_BLOCK + slot)
+                        if (tile == null) {
+                            // 空槽占位：比墙底色稍亮的块，表示「这里还能排歌」
+                            Box(
+                                Modifier
+                                    .offset { IntOffset(originX + (rect.x * pitch).toInt(), (rect.y * pitch).toInt()) }
+                                    .size(pxToDp((rect.cols * pitch).toInt() - gapPx), pxToDp((rect.rows * pitch).toInt() - gapPx))
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color.White.copy(alpha = 0.04f)),
+                            )
+                            continue
+                        }
+                        Box(
+                            Modifier
+                                .offset { IntOffset(originX + (rect.x * pitch).toInt(), (rect.y * pitch).toInt()) }
+                                .size(pxToDp((rect.cols * pitch).toInt() - gapPx), pxToDp((rect.rows * pitch).toInt() - gapPx)),
+                        ) {
+                            QueueWallTileCard(
+                                tile = tile,
+                                onPlay = { playSongsFromQueue(queue = queue, index = tile.queueIndex) },
+                                onTogglePlay = { QueueWallProgress.togglePlayPause() },
+                                onRemove = { QueueWallOps().removeAt(tile.queueIndex) },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/** 跳播：复用 playSongsFromQueue 完整链路（取流→下载→建队→播放）。 */
-private fun jumpToTile(queueIndex: Int) {
-    val queue = TrackWatcher.snapshot()
-    val song = queue.getOrNull(queueIndex) ?: return
-    Diag.info("[queuewall] 跳播「${song.title}」（第 ${queueIndex + 1}/${queue.size} 首）")
-    playSongsFromQueue(queue = queue, index = queueIndex)
-}
-
-/** 单张瓷砖：封面铺底 + 渐变遮罩 + 角标 + 文字层 + （当前曲）播控与进度条。 */
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun QueueWallTileCard(
+internal fun QueueWallTileCard(
     tile: QueueWallTile,
     onPlay: () -> Unit,
     onTogglePlay: () -> Unit,
