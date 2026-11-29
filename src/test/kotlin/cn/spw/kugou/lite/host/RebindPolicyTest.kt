@@ -33,23 +33,23 @@ class RebindPolicyTest {
     }
 
     @Test
-    fun `同曲连续轮询仍被冷却拦截`() {
-        // 宿主内部抖振：同一首被再次判定为切歌（previous==current），30s 内跳过
-        val skip = RebindPolicy.shouldSkip(
-            currentId = "kugou-A",
-            previouslyHandledId = "kugou-A",
-            lastBoundAtMs = 0L,
-            nowMs = 17_043L,
-            retrying = false,
+    fun `同曲连续轮询永久跳过与时间无关`() {
+        // 「光年之外」案例：同曲持续播放，无论距上次绑定多久都早退
+        assertTrue(
+            RebindPolicy.shouldSkip("kugou-A", "kugou-A", 0L, 17_043L, false),
+            "同曲 30s 内跳过",
         )
-        assertTrue(skip, "同曲抖振仍走冷却（回归保护）")
+        assertTrue(
+            RebindPolicy.shouldSkip("kugou-A", "kugou-A", 0L, 30_100L, false),
+            "同曲 30s 过后仍跳过（窗口废除，防止假阳性重绑+日志刷屏）",
+        )
     }
 
     @Test
-    fun `同曲但冷却已过则重新绑定`() {
-        assertFalse(
-            RebindPolicy.shouldSkip("kugou-A", "kugou-A", 0L, 30_100L, false),
-            "冷却期过（>30s）不再拦截",
+    fun `同曲冷却过期不再放行重绑`() {
+        assertTrue(
+            RebindPolicy.shouldSkip("kugou-A", "kugou-A", 0L, 600_000L, false),
+            "同曲播放 10 分钟后依旧早退——只有真实切歌/补流重试才走绑定链",
         )
     }
 
@@ -93,12 +93,11 @@ class RebindPolicyTest {
     }
 
     @Test
-    fun `同曲且30s内仍是唯一被拦场景组合验证`() {
-        // A→A（1s，拦）→A（31s，放行）：三条语义在同一序列里互斥成立
-        var now = 0L
-        boundSequenceCheck("kugou-A", now, previously = "kugou-A", lastMs = 0L, expectSkip = true)
-        now = 31_000L
-        boundSequenceCheck("kugou-A", now, previously = "kugou-A", lastMs = 0L, expectSkip = false)
+    fun `同曲任意时刻恒拦而回跳恒放行组合验证`() {
+        // A→A（1s，拦）→A（31s，仍拦）；A→B→A（回跳，放行）：语义互斥成立
+        boundSequenceCheck("kugou-A", 1_000L, previously = "kugou-A", lastMs = 0L, expectSkip = true)
+        boundSequenceCheck("kugou-A", 31_000L, previously = "kugou-A", lastMs = 0L, expectSkip = true)
+        boundSequenceCheck("kugou-A", 5_000L, previously = "kugou-B", lastMs = 0L, expectSkip = false)
     }
 
     private fun boundSequenceCheck(id: String, now: Long, previously: String?, lastMs: Long, expectSkip: Boolean) {

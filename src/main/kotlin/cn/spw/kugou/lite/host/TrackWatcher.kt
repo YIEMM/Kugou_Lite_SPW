@@ -54,7 +54,6 @@ object TrackWatcher {
      * 每次重绑都要取流 + 可能下载 + prepare/play，重复执行会卡顿，
      * 也可能打断刚开始的播放。30 秒足够覆盖这些抖动。
      */
-    private const val REBIND_COOLDOWN_MS = 30_000L
 
     /** 记录每首歌最近一次绑定的时间戳（id → ms）。 */
     private val lastBoundAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -71,6 +70,8 @@ object TrackWatcher {
 
     /** 上次处理过的曲目 id，用于判断是否真的切歌了。 */
     private val lastHandled = AtomicReference<String?>(null)
+    /** 同曲早退日志去重：最近一次已记过「跳过绑定」的曲目 id（单线程轮询访问）。 */
+    private var skipLoggedFor: String? = null
 
     /** 当前队列（id → Song），由 [updateQueue] 在建立队列时填充。 */
     @Volatile
@@ -387,12 +388,18 @@ object TrackWatcher {
         // 曲目与上次处理的不同（快速连切、30s 内回跳）一律完整走绑定链；
         // 补流重试不受限。
         if (!retrying && RebindPolicy.shouldSkip(currentId, previous, lastBoundAt[currentId] ?: 0L, nowMs, retrying)) {
-            Diag.info(TAG, "跳过同曲重复绑定「${song.title}」（${nowMs - (lastBoundAt[currentId] ?: 0L)}ms 内已处理）")
+            // 「光年之外」案例：同曲早退本会每 700ms 打一条 INFO（每分钟 ~85 条刷屏）。
+            // 每曲只记首次，后续静默；完整重绑后重置，保证再早退仍有一次性记录。
+            if (skipLoggedFor != currentId) {
+                skipLoggedFor = currentId
+                Diag.info(TAG, "同曲重复检测，跳过绑定「${song.title}」（后续轮询静默早退）")
+            }
             return
         }
 
 
         lastHandled.set(currentId)
+        skipLoggedFor = null
 
         // ---------------------------------------------------------- 续拉判定
         // 接近队列末尾就通知调用方去拉下一批（歌单下一页 / FM 下一批）。

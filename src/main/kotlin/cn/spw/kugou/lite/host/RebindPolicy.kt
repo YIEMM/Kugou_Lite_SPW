@@ -1,29 +1,29 @@
 package cn.spw.kugou.lite.host
 
 /**
- * G19 重绑冷却判定（纯函数，真机 2026-11-29 02:29「小星球RE」案例）。
+ * G19 重绑判定（纯函数）。
  *
- * 旧实现只看「该曲目上次绑定时间」：30s 内切走又切回时被当成「同曲重复
- * 检测」拦截，回跳曲目不执行 putMeta/markCurrent——AMLL 歌词选择滞留上一
- * 首（日志每 500ms 一条「暂不提交：选择=旧 当前=新」），播放中但整首无
- * 歌词。语义收窄：冷却只拦「同一首的持续播放重复检测」（宿主内部状态
- * 抖振）；曲目与上次处理的**不同**（快速连切、30s 内回跳）一律完整重绑；
- * 补流重试不受限。
+ * 演进史（R15，两轮真机案例）：
+ * - 旧实现：30s 冷却只看「该曲目上次绑定时间」——把「切走又切回」误拦
+ *   （2026-11-29 02:29「小星球RE」，回跳曲目 AMLL 歌词全空）。
+ * - G19 收窄：曲目与上次处理的**不同**（快速连切、30s 内回跳）一律完整重绑。
+ * - 本次（2026-11-29 11:27「光年之外」）：30s 窗口过期后，同曲持续播放的
+ *   每次轮询都放行 → 假阳性「检测到切歌」+ 完整重绑链（歌词抢跑/预载重复）
+ *   + 「跳过同曲重复绑定」日志每 700ms 一条刷屏（每分钟 ~85 条）。
+ *   窗口语义已无意义，废除：同曲（currentId == previouslyHandledId）恒早退，
+ *   补流重试路径不受限；「切走再切回」仍由 currentId != previous 分流放行
+ *   （G19 语义不变）。
  */
 internal object RebindPolicy {
-
-    /** 同曲重复绑定的冷却窗口（与 TrackWatcher.REBIND_COOLDOWN_MS 同值）。 */
-    const val REBIND_COOLDOWN_MS = 30_000L
 
     /**
      * 是否应跳过本次绑定。
      *
      * @param currentId 本次检测到的当前曲目
      * @param previouslyHandledId 上次处理的曲目（null = 启动后首次，不拦）
-     * @param lastBoundAtMs currentId 上次完成绑定的时间戳（0 = 从未绑定）
-     * @param nowMs 当前时间戳
+     * @param lastBoundAtMs （保留参数，窗口废除后不再参与判定）
+     * @param nowMs （保留参数，窗口废除后不再参与判定）
      * @param retrying 是否补流重试路径（重试永远不拦）
-     * @param cooldownMs 同曲冷却窗口
      */
     fun shouldSkip(
         currentId: String,
@@ -31,12 +31,10 @@ internal object RebindPolicy {
         lastBoundAtMs: Long,
         nowMs: Long,
         retrying: Boolean,
-        cooldownMs: Long = REBIND_COOLDOWN_MS,
     ): Boolean {
         if (retrying) return false
         if (previouslyHandledId == null) return false
-        // 曲目与上次处理的不同：即便 30s 内回跳也必须完整重绑（本案病灶）
-        if (currentId != previouslyHandledId) return false
-        return nowMs - lastBoundAtMs < cooldownMs
+        // 同曲持续播放：恒早退。切走再切回（previous != current）不进此分支。
+        return currentId == previouslyHandledId
     }
 }
