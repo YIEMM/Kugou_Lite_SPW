@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +31,9 @@ import androidx.compose.ui.unit.dp
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.AuthStore
+import cn.spw.kugou.lite.sidecar.JsonLite
+import cn.spw.kugou.lite.sidecar.KugouApi
+import cn.spw.kugou.lite.sidecar.VipStatus
 import cn.spw.kugou.lite.sidecar.WelfareApi
 import cn.spw.kugou.lite.sidecar.receiveDayFrom
 import java.time.LocalDate
@@ -80,6 +84,20 @@ fun WelfarePage() {
     var helperBusy by remember { mutableStateOf(false) }
     /** 收起卡片时记住对应文案；文案不变就不重复弹（新 20028 文案不同会重新亮卡）。 */
     var dismissedFor by remember { mutableStateOf<String?>(null) }
+
+    // ------------------------------------------------------ 会员到期信息
+    // /user/vip/detail（rust 边车 user.rs 已有该路由）的 data.busi_vip。
+    // 拉取失败（未登录/风控/边车未就绪）保持 null → 整块隐藏，与页头注释
+    // 「会员到期信息（服务端拿得到才显示）」口径一致。
+    var busiVipList by remember { mutableStateOf<Any?>(null) }
+    LaunchedEffect(Unit) {
+        if (!AuthStore.isLoggedIn) return@LaunchedEffect
+        val json = KugouApi.getRaw("/user/vip/detail") ?: return@LaunchedEffect
+        // MD3 KugouUserVipDetail.fromJson 同款容错：data 缺失时从根节点取
+        busiVipList = JsonLite.dig(json, "data", "busi_vip")
+            ?: JsonLite.asObject(json)?.get("busi_vip")
+        Diag.info("[welfare] vip/detail busi_vip=${busiVipList != null}")
+    }
 
     /** 签到块（签到按钮与验证成功后的自动重试共用）。 */
     fun signBlock(): Pair<Boolean, String> {
@@ -307,6 +325,14 @@ fun WelfarePage() {
                 d.startsWith("${today.year}-${today.monthValue.toString().padStart(2, '0')}")
             }
             StatFooter(monthly, today.lengthOfMonth(), c)
+
+            // ------------------------------------------------------ 会员到期信息
+            // 每行经 VipStatus.findActiveBusiVip 取该业务线**最晚到期**的已开通
+            // 记录：签到领的短期会员不得盖住购买的长期会员（根因见 VipStatus 注释）。
+            val busiList = busiVipList
+            if (busiList != null) {
+                VipExpirySection(busiList, c)
+            }
         }
     }
 
@@ -656,5 +682,50 @@ private fun StatFooter(received: Int, total: Int, c: cn.spw.kugou.lite.ui.KugouC
                 Text3("坚持中", color = c.text, maxLines = 1)
             }
         }
+    }
+}
+
+/**
+ * 会员到期区块（MD3 sign_in_calendar_page 的 _buildVipExpirySection 同款）：
+ * 畅听/概念两行。每行经 [VipStatus.findActiveBusiVip] 取该业务线**最晚到期**
+ * 的已开通记录——取第一条会把签到领的短期会员当成最终状态（根因见 VipStatus）。
+ */
+@Composable
+private fun VipExpirySection(busiList: Any, c: cn.spw.kugou.lite.ui.KugouColors) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(c.subtle, RoundedCornerShape(12.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        Text3("会员到期时间", color = c.muted, maxLines = 1)
+        VipExpiryRow("畅听会员", VipStatus.findActiveBusiVip(busiList, "tvip"), c)
+        VipExpiryRow("概念会员", VipStatus.findActiveBusiVip(busiList, "svip"), c)
+    }
+}
+
+/**
+ * 单行会员到期信息（MD3 _buildExpiryRow 同款）：相对时间优先，右侧精确日期；
+ * 未开通灰显。到期时间缺失/无法解析时只显示精确日期（"--"）。
+ */
+@Composable
+private fun VipExpiryRow(
+    title: String,
+    active: Map<String, Any?>?,
+    c: cn.spw.kugou.lite.ui.KugouColors,
+) {
+    val endTime = JsonLite.asString(active?.get("vip_end_time"))
+    val dimmed = active == null
+    val relText = if (dimmed) null else VipStatus.formatVipExpireText(endTime)
+    val absText = if (dimmed) null else VipStatus.formatVipDateTime(endTime)
+    val status = when {
+        dimmed -> "未开通"
+        relText != null -> "$relText · $absText"
+        else -> absText.orEmpty()
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Text3(title, color = if (dimmed) c.faint else c.text, maxLines = 1)
+        Spacer(Modifier.weight(1f))
+        Text3(status, color = if (dimmed) c.faint else c.muted, maxLines = 1)
     }
 }
