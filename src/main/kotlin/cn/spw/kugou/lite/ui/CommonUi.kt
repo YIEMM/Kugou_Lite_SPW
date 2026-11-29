@@ -272,6 +272,12 @@ internal fun DataTableRow(
      * 查询走 [KugouApi.isFavorite] 的缓存，不会每行拉一遍整张「我喜欢」。
      */
     favorite: Song? = null,
+    /**
+     * 传入时在行尾显示「榜」入口，点击打开歌曲成绩单弹层（SDD T6，/song/ranking）。
+     * 默认 null：与 [favorite] 同款可选参数模式，所有现有调用点零改动。
+     * 弹层本体见 [SongRankingSheet]；DetailPage 的接线由 lead 统一提交。
+     */
+    onRanking: (() -> Unit)? = null,
 ) {
     val c = KugouTheme.colors
     var hovered by remember { mutableStateOf(false) }
@@ -358,6 +364,17 @@ internal fun DataTableRow(
         }
         // 收藏按钮（N11）：只有传了 favorite 的行才显示
         if (favorite != null) FavoriteButton(favorite)
+        // 成绩单入口（T6）：只有传了 onRanking 的行才显示
+        if (onRanking != null) {
+            Text3(
+                text = "榜",
+                color = c.faint,
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .clickable { onRanking.invoke() },
+                maxLines = 1,
+            )
+        }
         Text3(
             text = duration,
             color = c.muted,
