@@ -100,16 +100,31 @@ class DiscoverApiTest {
         assertEquals("0", zero["today_play_num"], "首屏从 0 开始")
     }
 
-    /** 换一批的消费计数推进：每拿到一批，游标前进 batch.size；空批/失败不推进。 */
+    /**
+     * 换一批的消费计数推进（2026-11-29 口径修正）：
+     * 旧口径 = current + batch.size（按上游批条数）。部分重复批会让游标跑超前
+     * （MD3 kugou_provider.dart:522-524 警告），改为调用方传「新增数」。
+     * 空批/整批重复新增数为 0，不推进。
+     */
     @Test
-    fun `换一批消费计数推进`() {
-        fun song(hash: String) = Song(
-            fileName = "x - $hash", title = hash, singer = "x", hash = hash,
-            durationSec = 200, imageUrl = null, fileSize = 0L, payType = 0, albumName = null,
-        )
-        val batch = listOf(song("h1"), song("h2"), song("h3"))
-        assertEquals(3, DiscoverApi.discoverPlayNumAfter(0, batch))
-        assertEquals(7, DiscoverApi.discoverPlayNumAfter(4, batch), "二刷：游标 = 已消费 + 本批")
-        assertEquals(4, DiscoverApi.discoverPlayNumAfter(4, emptyList()), "空批（失败/空态）不推进")
+    fun `换一批消费计数按新增数推进`() {
+        assertEquals(3, DiscoverApi.discoverPlayNumAfter(0, 3), "游标 = 已消费 + 新增数")
+        assertEquals(6, DiscoverApi.discoverPlayNumAfter(4, 2), "二刷部分重复：只推新增的 2 条")
+        assertEquals(4, DiscoverApi.discoverPlayNumAfter(4, 0), "空批（失败/空态/整批重复）不推进")
+    }
+
+    /**
+     * G17 持续加载补批用大页（30）：旧实现沿用首屏 pagesize=4，
+     * 4 条装不满一屏，footer 常驻视口 → 进详情页立即触发、立即干涸。
+     * 首屏区块展示仍用 4 条（HOME_DISCOVER_PAGE_SIZE）不变。
+     */
+    @Test
+    fun `autoload补批参数用大页而首屏保持小页`() {
+        val big = DiscoverApi.homeDiscoverParams(8, DiscoverApi.AUTOLOAD_PAGE_SIZE)
+        assertEquals("30", big["pagesize"], "autoload 补批一次要 30 条")
+        assertEquals("8", big["today_play_num"])
+
+        val small = DiscoverApi.homeDiscoverParams(0)
+        assertEquals("4", small["pagesize"], "首屏区块仍 4 条")
     }
 }

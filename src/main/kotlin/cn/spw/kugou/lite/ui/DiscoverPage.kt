@@ -122,6 +122,15 @@ object DiscoverSession {
     var autoloadError: String? by mutableStateOf(null)
 
     /**
+     * G17 持续加载的连续无新增轮次。
+     *
+     * 触发器的请求回调跑在 ApiExec 后台线程，捕获发起时刻的轮次快照并写回；
+     * 控制器内部的 staleRounds 只在回调线程自增。会话字段让「上一轮结束值」
+     * 对下一次触发可见（跨线程），与 [playNum] 同生命周期：重进详情页由 DetailPage 清零。
+     */
+    var autoloadStaleRounds: Int = 0
+
+    /**
      * G17 持续加载控制器（在途节流 + 流干涸标记）。
      * 与 [discover] 批次同生命周期：跨路由保留，重进详情页时由 DetailPage reset。
      */

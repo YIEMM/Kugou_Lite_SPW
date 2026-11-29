@@ -52,6 +52,17 @@ object DiscoverApi {
     /** 发现页首屏每个歌曲区块只取 4 条（与 MD3Music 一致）。 */
     private const val HOME_DISCOVER_PAGE_SIZE = "4"
 
+    /**
+     * G17 持续加载（autoload）补批页大小。
+     *
+     * ## 为什么与首屏不同（2026-11-29 三重故障之一）
+     *
+     * 旧实现补批沿用首屏 pagesize=4：4 条装不满一屏，footer 常驻视口 →
+     * 进详情页立即触发一次请求、立即判干涸，用户看到「滚到底没反应」。
+     * MD3 补批一次 30 条（kugou_provider.dart:474 maxAttempts 口径），首屏区块展示仍 4 条。
+     */
+    internal const val AUTOLOAD_PAGE_SIZE = "30"
+
     // ------------------------------------------------------------ 纯解析
 
     /**
@@ -273,24 +284,33 @@ object DiscoverApi {
      * 「加载失败，点击重试」（R22），所以这里把响应缺失升级为异常，
      * 由调用方的 ApiExec 包装成 Failure 走错误分支。
      */
-    fun homeDiscoverStrict(todayPlayNum: Int = 0): List<Song> {
-        val json = KugouApi.getRaw("/home/discover", homeDiscoverParams(todayPlayNum), true)
+    fun homeDiscoverStrict(todayPlayNum: Int = 0, pageSize: String = AUTOLOAD_PAGE_SIZE): List<Song> {
+        val json = KugouApi.getRaw("/home/discover", homeDiscoverParams(todayPlayNum, pageSize), true)
             ?: error("刷歌推荐接口无响应")
         return parseHomeDiscover(json)
     }
     /** 刷歌推荐请求参数（纯函数，供测试锁定 today_play_num 游标语义）。 */
-    internal fun homeDiscoverParams(todayPlayNum: Int): Map<String, String> = mapOf(
-        "pagesize" to HOME_DISCOVER_PAGE_SIZE,
+    internal fun homeDiscoverParams(
+        todayPlayNum: Int,
+        pageSize: String = HOME_DISCOVER_PAGE_SIZE,
+    ): Map<String, String> = mapOf(
+        "pagesize" to pageSize,
         "recall_type" to "song",
         "today_play_num" to todayPlayNum.toString(),
     )
 
     /**
-     * 换一批后的消费计数：已消费总数 + 本批条数；空批（失败/空态）不推进，
-     * 此时游标不变，下次换一批请求参数相同但 noCache 仍绕缓存。
+     * 换一批后的消费计数（2026-11-29 口径修正）。
+     *
+     * ## 为什么改成「新增数」而不是「上游批条数」
+     *
+     * 旧口径 current + batch.size 在**部分重复批**上会让游标跑得比实际消费快
+     * （MD3 kugou_provider.dart:522-524 明确警告该反模式：部分重复时按新增长度记，
+     * 整批拿不到新歌才另一本账 += batchSize 重试）。改由调用方传真正新增的条数：
+     * 空批/整批重复时新增数为 0，游标不动，下次换一批请求参数相同但 noCache 仍绕缓存。
      */
-    internal fun discoverPlayNumAfter(current: Int, batch: List<Song>): Int =
-        current + batch.size
+    internal fun discoverPlayNumAfter(current: Int, added: Int): Int =
+        current + added
 
     /** 新歌速递（`/top/song`，按 `rank_id=21608` 取第一页）。 */
     fun newSongs(): List<Song> {

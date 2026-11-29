@@ -28,6 +28,12 @@ internal const val AUTLOAD_TAIL_THRESHOLD = 3
 internal const val AUTLOAD_FOOTER_SLACK_PX = 200f
 
 /**
+ * 连续无新增多少轮才判流干涸（MD3 maxAttempts=3，kugou_provider.dart:474）。
+ * 每轮之间 discoverStaleAdvance 推一格绕开重复窗口再试。
+ */
+internal const val STALE_ROUNDS_TO_EXHAUST = 3
+
+/**
  * 单首歌的去重键。
  *
  * 与 [DiscoverSession] 的换一批游标、[cn.spw.kugou.lite.sidecar.PersonalFm.Session]
@@ -83,11 +89,27 @@ internal fun discoverFooterReached(
 }
 
 /**
- * 自动追加成功后的换一批游标推进。与 [DiscoverApi.discoverPlayNumAfter] 同口径，
- * 独立成函数避免 UI 直接复用手动刷新口径后两处漂移：空批不推进。
+ * 自动追加成功后的换一批游标推进（2026-11-29 口径修正）。
+ *
+ * 按「真正新增数」推进而不是「上游批条数」：部分重复批时旧口径会让游标跑得比
+ * 实际消费快（MD3 kugou_provider.dart:522-524 警告的反模式），表现为越刷越深。
+ * 新增数 = discoverAppendBatch 合并后实际贴到尾部的条数。
  */
-internal fun discoverNextPlayNum(current: Int, batch: List<Song>): Int =
-    DiscoverApi.discoverPlayNumAfter(current, batch)
+internal fun discoverNextPlayNum(current: Int, existing: List<Song>, batch: List<Song>): Int {
+    val added = discoverAppendBatch(existing, batch).size - existing.size
+    return DiscoverApi.discoverPlayNumAfter(current, added)
+}
+
+/**
+ * 整批重复/空批时的「推格」游标推进（MD3 双账本口径，kugou_provider.dart:617-624）。
+ *
+ * 上游 today_play_num 按「已消费歌曲数」排除旧歌；整批重复说明当前游标落在
+ * 已给过的窗口里，原样重发必然再拿同批。推一格绕开该窗口再试：
+ * 整批重复时 += batch.size，空批时至少 += 1。
+ * 调用方配合 [DiscoverAutoloadController.noteStale] 的 3 轮上限：连续 3 轮无新增才判真干涸。
+ */
+internal fun discoverStaleAdvance(current: Int, batchSize: Int): Int =
+    current + maxOf(1, batchSize)
 
 // ============================================================
 // 在途节流状态机（规格 1：同一时刻至多 1 个在途请求）
@@ -107,10 +129,33 @@ class DiscoverAutoloadController {
     /** 在途请求槽：true = 已有一个持续加载请求在飞。 */
     val inFlight = AtomicBoolean(false)
 
-    /** 上游不再有新内容（整批重复或空批），本会话不再自动触发。 */
+    /** 上游不再有新内容（连续 3 轮无新增），本会话不再自动触发。 */
     @Volatile
     var exhausted: Boolean = false
         private set
+
+    /** 连续无新增轮次（干涸判定：3 轮才判真干涸，见 noteStale）。 */
+    @Volatile
+    private var staleRounds: Int = 0
+
+    /**
+     * 本轮无新增：累计计数，连续 [STALE_ROUNDS_TO_EXHAUST] 轮才置干涸。
+     * MD3 口径：整批重复先推格重试，最多 3 轮（kugou_provider.dart:617-624, 474）。
+     * @return 置干涸后为 true（调用方据此停止自动触发）
+     */
+    fun noteStale(): Boolean {
+        staleRounds++
+        if (staleRounds >= STALE_ROUNDS_TO_EXHAUST) {
+            exhausted = true
+        }
+        return exhausted
+    }
+
+    /** 本轮有新增：清零无新增计数并确保未干涸（推格重试后重新拿到新歌的路径）。 */
+    fun noteFresh() {
+        staleRounds = 0
+        exhausted = false
+    }
 
     /** 当前能否发起一次自动追加（不在途且未干涸）。 */
     fun canTrigger(): Boolean = !exhausted && !inFlight.get()
@@ -131,6 +176,7 @@ class DiscoverAutoloadController {
     /** 重置（详情页重新进入时调用，与新批次一起重新开始）。 */
     fun reset() {
         exhausted = false
+        staleRounds = 0
         inFlight.set(false)
     }
 }
@@ -155,11 +201,12 @@ class DiscoverAutoloadController {
  *
  * 上游 /home/discover **没有 page/offset 游标**，唯一翻页依据是 today_play_num
  * （服务端据此排除已推过的歌，见 DiscoverApi.homeDiscover 文档与 rust home.rs）。
- * 所以推进方式 = 游标加「上游本批给出的条数」再取一批（[DiscoverApi.homeDiscoverStrict]，
+ * 所以推进方式 = 游标加「真正新增数」再取一批（[DiscoverApi.homeDiscoverStrict]，
  * 响应缺失抛错——网络失败不能被误判成流干涸）；取回后按 hash/album_audio_id
  * 去重 append 进 [DiscoverSession.discover] 尾部（不打断滚动位置）。
- * 上游是推荐流不是严格分页，可能回放旧歌 —— 去重兜住；**整批都重复或空批**
- * 视为流干涸（正常成功，不是失败），本会话停止自动触发。
+ * 上游是推荐流不是严格分页，可能回放旧歌 —— 去重兜住；整批重复/空批先推格
+ * 重试（[discoverStaleAdvance]），连续 [STALE_ROUNDS_TO_EXHAUST] 轮无新增才判流干涸，
+ * 本会话停止自动触发（2026-11-29 修正：旧口径按批条数推进且一次判干涸）。
  *
  * @param enabled 列表非空时才允许触发
  * @param footerY footer 顶部在根坐标系的 y（未量到时传 +∞）
@@ -184,6 +231,7 @@ internal fun DiscoverAutoloadTrigger(
         DiscoverSession.autoloadLoading = true
         DiscoverSession.autoloadError = null
         val playNum = DiscoverSession.playNum
+        val staleRounds = DiscoverSession.autoloadStaleRounds
         ApiExec.run(onResult = { result ->
             // 无论成败先释放槽位：漏放会让持续加载永久卡死
             controller.end()
@@ -201,15 +249,23 @@ internal fun DiscoverAutoloadTrigger(
                     val added = merged.size - existing.size
                     if (added > 0) {
                         DiscoverSession.discover.value = Async.Success(merged)
-                        DiscoverSession.playNum = discoverNextPlayNum(playNum, batch)
+                        // 游标按「新增数」推进（2026-11-29 口径修正，见 discoverNextPlayNum）
+                        DiscoverSession.playNum = discoverNextPlayNum(playNum, existing, batch)
+                        DiscoverSession.autoloadStaleRounds = 0
+                        controller.noteFresh()
                         Diag.info(
                             "[discover] 持续加载 → 上游 ${batch.size} 首，新增 $added 首" +
                                 "（累计 ${merged.size}，游标 ${DiscoverSession.playNum}）",
                         )
                     } else {
-                        // 整批重复/空批：上游流已干涸。正常成功，不是失败（口径同 FM filterFresh）
-                        controller.markExhausted()
-                        Diag.info("[discover] 持续加载 → 无新歌（上游 ${batch.size} 首全部重复），本会话停止自动追加")
+                        // 整批重复/空批：先推格绕开重复窗口重试（MD3 双账本口径），
+                        // 连续 3 轮仍无新增才判干涸。旧实现一次定生死（G17 失效根因之一）。
+                        DiscoverSession.autoloadStaleRounds = staleRounds + 1
+                        DiscoverSession.playNum = discoverStaleAdvance(playNum, batch.size)
+                        val exhaustedNow = controller.noteStale()
+                        Diag.info("[discover] 持续加载 → 无新歌（上游 ${batch.size} 首全部重复），推格至游标 " + DiscoverSession.playNum + " 重试" +
+                            // 注意：if 作为 + 的操作数必须加括号，否则 Kotlin 语法错误（编译期踩坑：裸 if 不行）
+                            (if (exhaustedNow) "（连续 " + (staleRounds + 1) + " 轮无新增，本会话停止自动追加）" else ""))
                     }
                     DiscoverSession.autoloadLoading = false
                 },
@@ -221,7 +277,7 @@ internal fun DiscoverAutoloadTrigger(
                 },
             )
         }) {
-            DiscoverApi.homeDiscoverStrict(playNum)
+            DiscoverApi.homeDiscoverStrict(playNum, DiscoverApi.AUTOLOAD_PAGE_SIZE)
         }
     }
 }

@@ -17,7 +17,8 @@ import kotlin.test.assertTrue
  * 钉住四条规则：
  * 1. 追加按 hash（缺则 album_audio_id）去重，重复丢弃、新歌贴尾追加（不打断滚动位置）
  * 2. 同一时刻至多 1 个在途请求（controller 状态机，并发下恰有一个胜出）
- * 3. 整批重复/空批 = 流已干涸，本会话停止自动触发（防 footer 常驻视口造成死循环拉取）
+ * 3. 整批重复/空批先推格重试（最多 3 轮），仍无新增才判干涸停止自动触发
+ *    （2026-11-29：旧实现一次定生死 + 首屏消费不记账，导致 G17「滚到底没反应」）
  * 4. 滚动接近末尾判定：footer 顶部进入视口（含少量提前量）即触发
  */
 class DiscoverAutoloadTest {
@@ -159,16 +160,77 @@ class DiscoverAutoloadTest {
     }
 
     // ------------------------------------------------------------ 游标推进
+    //
+    // 2026-11-29 G17 失效修复：旧口径 discoverNextPlayNum(current, batch) = current + batch.size
+    // 按「上游批条数」推进，MD3 在 kugou_provider.dart:522-524 明确警告这是反模式——
+    // 部分重复批会让游标跑得比实际消费快。新口径按「真正新增数」推进。
 
     @Test
-    fun `游标按服务端给出的批条数推进`() {
-        val batch = listOf(song("h1"), song("h2"), song("h3"))
-        assertEquals(7, discoverNextPlayNum(4, batch))
+    fun `游标按新增数推进而非上游批条数`() {
+        val existing = listOf(song("h1"), song("h2"))
+        val batch = listOf(song("h2"), song("h3"), song("h4")) // 上游 3 条，新增 2 条
+        assertEquals(6, discoverNextPlayNum(4, existing, batch), "游标 = 已消费 + 新增数")
+    }
+
+    @Test
+    fun `全部新增时游标推进数等于批条数`() {
+        val existing = listOf(song("h1"))
+        val batch = listOf(song("h2"), song("h3"))
+        assertEquals(3, discoverNextPlayNum(1, existing, batch))
     }
 
     @Test
     fun `空批游标不推进`() {
-        assertEquals(4, discoverNextPlayNum(4, emptyList()))
+        assertEquals(4, discoverNextPlayNum(4, listOf(song("h1")), emptyList()))
+    }
+
+    @Test
+    fun `整批重复时游标不推进`() {
+        val existing = listOf(song("h1"), song("h2"))
+        assertEquals(4, discoverNextPlayNum(4, existing, listOf(song("h2"), song("h1"))))
+    }
+
+    // ------------------------------------------------------------ 干涸前的推格重试
+    //
+    // MD3 口径（kugou_provider.dart:617-624）：整批重复时另推一格（batch.size）重试，
+    // 最多 3 轮才判干涸。旧实现一次定生死，配合首屏记账缺失直接把 G17 变成「滚到底没反应」。
+
+    @Test
+    fun `整批重复时推一格绕开重复窗口`() {
+        assertEquals(7, discoverStaleAdvance(4, 3), "整批重复：游标 += batch.size")
+    }
+
+    @Test
+    fun `空批干涸重试至少推一格`() {
+        assertEquals(5, discoverStaleAdvance(4, 0), "空批：游标至少 += 1")
+    }
+
+    @Test
+    fun `连续两轮无新增不干涸第三轮干涸`() {
+        val c = DiscoverAutoloadController()
+        assertFalse(c.noteStale(), "第 1 轮无新增：不干涸")
+        assertFalse(c.noteStale(), "第 2 轮无新增：不干涸")
+        assertTrue(c.noteStale(), "第 3 轮无新增：干涸")
+    }
+
+    @Test
+    fun `成功追加后无新增轮次清零`() {
+        val c = DiscoverAutoloadController()
+        c.noteStale()
+        c.noteStale()
+        c.noteFresh()
+        assertFalse(c.noteStale(), "成功后重新计数")
+        assertFalse(c.noteStale())
+        assertTrue(c.noteStale())
+    }
+
+    @Test
+    fun `reset清空无新增轮次`() {
+        val c = DiscoverAutoloadController()
+        c.noteStale()
+        c.noteStale()
+        c.reset()
+        assertFalse(c.noteStale(), "reset 后重新计数")
     }
 
     // ------------------------------------------------------------ 在途节流

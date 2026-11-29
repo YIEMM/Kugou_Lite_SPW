@@ -119,6 +119,7 @@ fun DetailPage() {
         DiscoverSession.autoload.reset()
         DiscoverSession.autoloadError = null
         DiscoverSession.autoloadLoading = false
+        DiscoverSession.autoloadStaleRounds = 0
         page = 1
         allSongs = ArrayList()
         hasMore = true
@@ -172,6 +173,33 @@ fun DetailPage() {
             }
         }
     }
+
+    // ---------------------------------------------- G17 会话批次同步（2026-11-29 三重故障之三）
+    //
+    // 详情页复用首页批次后，DiscoverAutoloadTrigger 追加的是 **DiscoverSession.discover**，
+    // 而本页渲染的是本地 allSongs —— 旧实现里 autoload 即使真拉到了新歌，
+    // 详情页也看不见，只有退出重进（帧批次重新带入 merged）才可见。
+    // 这正是用户体感「滚到底没反应、退出重进才有新内容」的另一半根因。
+    // 这里把会话批次单向同步进 allSongs：autoload 追加 → 重组 → 列表即时增长，
+    // 滚动位置由宿主滚动容器保持（只在尾部追加，前缀不变）。
+    // 位置必须在 @Composable 顶层（与数据装载 LaunchedEffect 同级）：when 分支之间
+    // 只能放「条件 -> 表达式」，裸语句编译不过；且 LaunchedEffect 是 @Composable，
+    // 不能在另一个 LaunchedEffect 的协程体里调用。
+    LaunchedEffect(type, sectionId) {
+        if (type != "discover" || sectionId != "discover") return@LaunchedEffect
+        // 首帧同步：批次复用路径 songs.value 已设 Success，allSongs 由上方回填覆盖；
+        // 这里只兜「异常入口（批次为空、回退重拉）」下会话先于 songs 就绪的情况。
+        while (true) {
+            kotlinx.coroutines.delay(400)
+            val session = (DiscoverSession.discover.value as? Async.Success)?.value.orEmpty()
+            if (session.isEmpty()) continue
+            if (allSongs.size < session.size) {
+                // 只在会话增长时收敛（换一批重拉会整批替换，交给 type/sectionId 重组处理）
+                allSongs = ArrayList(session)
+            }
+        }
+    }
+
     // 首页结果回填 + 判定是否还有下一页（首屏用大页，所以按大页口径算位置）
     LaunchedEffect(songs.value) {
         val s = songs.value
