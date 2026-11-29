@@ -24,7 +24,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.host.TrackWatcher
-import cn.spw.kugou.lite.sidecar.Song
 import kotlinx.coroutines.delay
 
 /**
@@ -114,7 +113,6 @@ internal val QueueWallImmersive = compositionLocalOf { false }
 @Composable
 internal fun QueueWallImmersiveLayer(
     tiles: List<QueueWallTile>,
-    queue: List<Song>,
     currentId: String,
     keyTick: Int,
     onExit: () -> Unit,
@@ -126,7 +124,7 @@ internal fun QueueWallImmersiveLayer(
                 .fillMaxSize()
                 .background(Color(0xFF0B0B0D)),
         ) {
-            QueueWallGrid(tiles = tiles, queue = queue, currentId = currentId, keyTick = keyTick)
+            QueueWallGrid(tiles = tiles, currentId = currentId, keyTick = keyTick)
 
             // 顶部控制条：左上标题 + 右上退出
             Row(
