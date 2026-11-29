@@ -4,6 +4,7 @@ import java.util.Locale
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -35,6 +39,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.Async
 import cn.spw.kugou.lite.sidecar.AlbumBrief
@@ -81,6 +86,90 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
 /** 搜索结果的封面网格列数（内容区宽度稳定，固定三列）。 */
 private const val SEARCH_GRID_COLUMNS = 3
 
+// ============================================================
+// 单曲 tab 分页纯逻辑（SearchPagingTest 钉住）
+// ============================================================
+
+/** footer 几何判定的提前量（px）：footer 顶部进入视口底缘下方 200px（≈ 末尾三行）就先触发。 */
+internal const val SEARCH_FOOTER_SLACK_PX = 200f
+
+/**
+ * 下一页页码 = 已请求过的页数 + 1。
+ *
+ * ## 为什么不用 MD3 的「本地条数 ~/ 30 + 1」
+ *
+ * MD3 kugou_provider.dart:863 用 `currentCount ~/ 30 + 1` 推页码，前提是
+ * 「每页都拉满 pagesize」。但酷狗服务端对 pagesize 有内部上限、可能少回
+ * （PlaylistPagingTest 记录过请求 50 只回 48 的实例）：一旦某页少回，
+ * 本地条数整除就会算错页码、反复重拉同一页。服务端 `page=N` 就回第 N 页
+ * 窗口，按「请求过几页」记账不会错位。
+ */
+internal fun searchNextPage(pagesLoaded: Int): Int = if (pagesLoaded < 1) 1 else pagesLoaded + 1
+
+/**
+ * 把一批翻页结果按 hash 去重后追加到现有列表尾部。
+ *
+ * 翻页窗口在服务端可能重叠（同页数据边界抖动），同 hash 只保留首次出现；
+ * 原列表顺序与内容原样保留（纯函数返回新列表），列表只在尾部增长，
+ * 详情滚动位置不被打断。hash 为空的歌无法标识身份（搜索结果理论都有 hash，
+ * 但防御性保留），直接追加不参与去重 —— MD3 kugou_provider.dart:872 同款口径。
+ */
+internal fun searchMergeSongs(existing: List<Song>, batch: List<Song>): List<Song> {
+    val seen = HashSet<String>(existing.size * 2)
+    existing.forEach { song -> if (song.hash.isNotBlank()) seen.add(song.hash.trim()) }
+    return buildList {
+        addAll(existing)
+        batch.forEach { song ->
+            val key = song.hash.trim().takeIf { it.isNotEmpty() }
+            if (key == null || seen.add(key)) {
+                add(song)
+            }
+        }
+    }
+}
+
+/**
+ * 单曲 tab 的「还有没有下一页」判定：已加载数 < 服务端 total 才继续。
+ *
+ * ## 与歌单续拉（hasMorePages）的差异
+ *
+ * QueueExtend.hasMorePages 在 total 未知（0）但本页有数据时保守地继续试 ——
+ * 那里是手动「加载更多」，试错成本由用户承担。搜索页 footer 常驻视口会
+ * **自动**反复触发，「未知就继续」等于死循环拉取；而 /search 有歌时必回
+ * total（KugouApi.search 对缺失 total 用 songs.size 兜底），total ≤ 0 或
+ * loaded ≤ 0 只可能是空页，一律判停。
+ */
+internal fun searchHasMore(total: Int, loaded: Int): Boolean =
+    loaded > 0 && total > 0 && loaded < total
+
+/**
+ * 把翻页请求的可空返回值收敛成非空（lead 裁决 A）。
+ *
+ * [KugouApi.search] 返回 `SearchResult?`：登录态失效/网络层异常时是 null。
+ * 翻页拿到 null 必须**显式报错走 onFailure**（footer 变「点击重试」），
+ * 不能静默当空页把分页判停 —— 空页与「这次请求根本没成功」是两回事。
+ * 抛出的异常由 [ApiExec.run] 捕获转 Result.failure，不会崩线程。
+ */
+internal fun searchPageOrError(pageResult: SearchResult?): SearchResult =
+    pageResult ?: error("搜索接口无响应")
+
+/**
+ * footer 几何判定：footer 顶部进入视口（含提前量）即认为「接近末尾」。
+ *
+ * 与 MD3 search_page.dart L597 的 `pixels >= maxScrollExtent - 200` 同一数值；
+ * 本页面是整页滚动（插件拿不到 ScrollState），所以与刷歌推荐详情页一样改用
+ * footer 的 positionInRoot 做几何判定（DiscoverAutoload.discoverFooterReached 同款）。
+ * 视口高度非法（0/负，宿主布局异常）时不触发。
+ */
+internal fun searchFooterReached(
+    footerY: Float,
+    rootHeightPx: Int,
+    slackPx: Float = SEARCH_FOOTER_SLACK_PX,
+): Boolean {
+    if (rootHeightPx <= 0) return false
+    return footerY < rootHeightPx + slackPx
+}
+
 @Composable
 fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
     var keyword by remember { mutableStateOf("") }
@@ -93,6 +182,71 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
     val specialState = rememberAsyncState<SearchApi.SearchPage<Playlist>?>()
     val hotState = rememberAsyncState<List<String>>()
     val suggestState = rememberAsyncState<List<String>>()
+
+    // 单曲 tab 分页状态（对照 MD3 loadMoreSearchResults，Task 2）
+    var songPagesLoaded by remember { mutableStateOf(0) } // 已请求过的页数（翻页记账，见 searchNextPage）
+    var songMoreLoading by remember { mutableStateOf(false) }
+    var songMoreError by remember { mutableStateOf<String?>(null) }
+    var songFooterY by remember { mutableStateOf(Float.POSITIVE_INFINITY) }
+    var songRetryTick by remember { mutableStateOf(0) }
+    var songMergedTick by remember { mutableStateOf(0) } // 每次成功追加自增，驱动触发器重跑
+
+    /** 新关键词提交时重置单曲分页状态（与 songState.reset() 配对调用）。 */
+    fun resetSongPaging() {
+        songPagesLoaded = 0
+        songMoreLoading = false
+        songMoreError = null
+        songFooterY = Float.POSITIVE_INFINITY
+        songRetryTick = 0
+        songMergedTick = 0
+    }
+
+    /**
+     * 拉取单曲下一页并追加（footer 触发 / 失败重试共用）。
+     *
+     * 页码按「已请求页数 + 1」记账（searchNextPage），只在翻页请求成功后记账 ——
+     * 失败留在同一页等重试。防过期：dispatch 时捕获当前关键词，回调到达时
+     * 关键词已变（或 songState 已被 reset 置 Idle）则静默丢弃，避免旧词结果
+     * 混进新词列表（MutableAsyncState 的 generation 只护 load()，这里手工
+     * 走 ApiExec.run 必须自己防 BUG-13 同款竞争）。
+     */
+    fun loadMoreSongs() {
+        if (submitted.isBlank()) return
+        val current = (songState.value as? Async.Success)?.value ?: return
+        if (songMoreLoading || songMoreError != null) return
+        if (!searchHasMore(current.total, current.songs.size)) return
+        val page = searchNextPage(songPagesLoaded)
+        val query = submitted
+        songMoreLoading = true
+        songMoreError = null
+        ApiExec.run({ result ->
+            songMoreLoading = false
+            result.fold(
+                onSuccess = { pageResult ->
+                    if (query != submitted) return@fold // 关键词已换：旧结果作废
+                    val existing = (songState.value as? Async.Success)?.value ?: return@fold
+                    val merged = searchMergeSongs(existing.songs, pageResult.songs)
+                    val total = if (pageResult.total > 0) pageResult.total else existing.total
+                    songPagesLoaded = page
+                    songState.value = Async.Success(SearchResult(merged, total))
+                    songMergedTick++
+                    Diag.info(
+                        "search-ext",
+                        "单曲翻页 p$page → 上游 ${pageResult.songs.size} 首，新增 ${merged.size - existing.songs.size} 首（累计 ${merged.size}/$total）",
+                    )
+                },
+                onFailure = { e ->
+                    // R22：失败必须可诊断 —— 用户可见「点击重试」，不静默吞掉
+                    songMoreError = e.message ?: "请求失败"
+                    Diag.warn("search-ext", "单曲翻页失败：${e.message}")
+                },
+            )
+        }) {
+            // null（登录失效/网络层失败）→ 显式报错走 onFailure 显示「点击重试」，
+            // 不能静默当空页终止分页（lead 裁决 A）
+            searchPageOrError(KugouApi.search(query, page = page))
+        }
+    }
 
     // 热搜词：进页面拉一次
     LaunchedEffect(Unit) { hotState.load { SearchApi.hotWords() } }
@@ -112,6 +266,10 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
         if (submitted.isBlank()) return@LaunchedEffect
         when (selectedTab) {
             0 -> if (shouldLoadForTab(songState.value)) {
+                // 首屏即第 1 页：dispatch 前同步记账。刻意不在 load 的 block 里写
+                // songPagesLoaded —— block 跑在后台线程且不受 generation 防护，
+                // 用户快速改词后迟到的旧 block 会把新会话的记账污染成 1。
+                songPagesLoaded = 1
                 songState.load { KugouApi.search(submitted) }
             }
             1 -> if (shouldLoadForTab(artistState.value)) {
@@ -143,6 +301,7 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
                         if (keyword.isNotBlank()) {
                             submitted = keyword
                             selectedTab = 0
+                            resetSongPaging()
                             songState.reset()
                             artistState.reset()
                             albumState.reset()
@@ -167,7 +326,7 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
                                             keyword = word
                                             submitted = word
                                             selectedTab = 0
-                                            songState.reset(); artistState.reset(); albumState.reset(); specialState.reset()
+                                            resetSongPaging(); songState.reset(); artistState.reset(); albumState.reset(); specialState.reset()
                                         }
                                     }
                                 }
@@ -191,7 +350,7 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
                                         keyword = hint
                                         submitted = hint
                                         selectedTab = 0
-                                        songState.reset(); artistState.reset(); albumState.reset(); specialState.reset()
+                                        resetSongPaging(); songState.reset(); artistState.reset(); albumState.reset(); specialState.reset()
                                     }
                                     .padding(horizontal = 16.dp, vertical = 9.dp),
                             ) {
@@ -224,7 +383,56 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
                 SlidingTabBar(tabs = tabs, selected = selectedTab, onSelect = { selectedTab = it })
 
                 when (selectedTab) {
-                    0 -> SongResultList(submitted, songState.value, showAlbum, onPick)
+                    0 -> {
+                        SongResultList(submitted, songState.value, showAlbum, onPick)
+                        // 单曲 tab 分页 footer（对照 MD3 search_page.dart L593-601 触底加载）。
+                        // 模式与刷歌推荐详情页（DetailPage L438-454）一致：1px 占位 footer
+                        // 的 positionInRoot 进入视口（含提前量）即拉下一页。
+                        val windowHeightPx = LocalWindowInfo.current.containerSize.height
+                        val success = songState.value as? Async.Success
+                        val loadedSongs = success?.value?.songs
+                        if (loadedSongs != null && loadedSongs.isNotEmpty() &&
+                            searchHasMore(success.value.total, loadedSongs.size)
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .onGloballyPositioned { coord ->
+                                        songFooterY = coord.positionInRoot().y
+                                    },
+                            )
+                            when {
+                                songMoreLoading -> Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Text3("正在加载更多…", color = KugouTheme.colors.muted)
+                                }
+                                songMoreError != null -> Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            // 清错误再自增：触发器在 error 非空时会直接返回
+                                            songMoreError = null
+                                            songRetryTick++
+                                        }
+                                        .padding(vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Text3("加载失败，点击重试", color = KugouTheme.colors.text)
+                                }
+                            }
+                            // 自动触发：footer 进入视口即拉下一页。失败后等用户点
+                            // 「点击重试」再试（不自动重试，否则滚动事件会连环打失败请求）；
+                            // songMergedTick 让「追加后 footer 仍在视口」的页继续自动翻。
+                            LaunchedEffect(songFooterY, songRetryTick, songMergedTick, submitted) {
+                                if (songMoreError != null) return@LaunchedEffect
+                                if (!searchFooterReached(songFooterY, windowHeightPx)) return@LaunchedEffect
+                                loadMoreSongs()
+                            }
+                        }
+                    }
                     1 -> ArtistGrid(artistState.value)
                     2 -> AlbumGrid(albumState.value)
                     3 -> SpecialGrid(specialState.value)
