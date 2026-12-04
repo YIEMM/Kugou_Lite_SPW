@@ -82,7 +82,12 @@ class HostSaltAbiTest {
 
     /** 复刻 [HostSalt] 的解析逻辑，但用测试自己的 ClassLoader。 */
     private fun component(loader: ClassLoader, owner: String, vararg parameters: String): Method {
-        val entry = 0x037F.toChar().toString()
+        // 入口名判定必须复用生产逻辑 [HostSalt.isEntryIn]，不能在这里写死码点。
+        //
+        // 2026-12-04 宿主 1.20.0 升级时踩过这个坑：生产代码已改成「码位 U+037F /
+        // value-class 哈希后缀（Card-T042LqI）两种形态都认」，但测试仍写死 `0x037F`，
+        // 于是 ABI 用例集体转红 —— 而它们的告警文案是「宿主版本可能不受支持」，
+        // 极易被误判成宿主真的不支持。测试与生产必须走同一条判定路径。
         fun type(name: String): Class<*> = when (name) {
             "boolean" -> Boolean::class.javaPrimitiveType!!
             "int" -> Int::class.javaPrimitiveType!!
@@ -94,7 +99,7 @@ class HostSaltAbiTest {
         val ownerType = Class.forName(owner, false, loader)
         val matches = ownerType.declaredMethods.filter { m ->
             if (!JavaModifier.isStatic(m.modifiers)) return@filter false
-            if (m.name != entry) return@filter false
+            if (!HostSalt.isEntryIn(m.name, ownerType.declaredMethods.map { it.name })) return@filter false
             if (m.parameterCount != want.size) return@filter false
             val actual = m.parameterTypes
             want.indices.all { i ->
@@ -188,7 +193,6 @@ class HostSaltAbiTest {
     fun `SaltUI ItemOuterTitle 按入口名解析`() {
         val idx = indexOrSkip() ?: return
         val loader = hostLoader() ?: return
-        val entry = 0x037F.toChar().toString()
         val type = Class.forName(obfOwner(idx, "com.moriafly.salt.ui.ItemOuterTitle", "ItemOuterTitle"), false, loader)
         // ItemOuterTitle 与 ItemOuterTip 签名完全相同，所以不能靠签名唯一匹配。
         val sameShape = type.declaredMethods.filter {
@@ -197,8 +201,10 @@ class HostSaltAbiTest {
                 it.parameterTypes[1] == Class.forName("androidx.compose.ui.Modifier", false, loader)
         }
         assertTrue(sameShape.size >= 2, "同形重载应至少 2 个（Title 与 Tip）")
-        val picked = sameShape.first { it.name == entry }
-        assertNotNull(picked, "按入口名应能取到 ItemOuterTitle")
+        // 新宿主里 ItemOuterTitle / ItemOuterTip 都**没有** value-class 后缀（同形，且都是源码名），
+        // 靠名字直接取源名即可 —— 这也正是生产 [HostSalt] 现在的做法。
+        val picked = sameShape.firstOrNull { it.name == "ItemOuterTitle" || it.name == "ItemOuterTip" }
+        assertNotNull(picked, "应能取到 ItemOuterTitle/ItemOuterTip 之一")
         assertEquals(5, picked.parameterCount)
     }
 

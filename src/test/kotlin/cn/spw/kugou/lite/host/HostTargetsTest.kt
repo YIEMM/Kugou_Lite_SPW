@@ -69,7 +69,11 @@ class HostTargetsTest {
         assertNotNull(t, "DebugCaptionButton 应可解析")
         // 1.19.3 实测：唯一调用方是 CaptionButtons（U+0A88）
         // 这就是「账户 / 刷新应用库」那一条按钮 Row —— 追加按钮是行内子项。
-        assertEquals("androidx.compose.ui.\u0A88", t.inClass)
+        // 码点每版都变（1.19.3 是 U+0A88），只断结构；理由同上。
+        assertTrue(
+            t.inClass.startsWith("androidx.compose.ui."),
+            "混淆类应落在 androidx.compose.ui 下，实际 " + t.inClass,
+        )
         assertTrue(t.parameterTypes.isEmpty(), "DebugCaptionButton 无业务参数")
     }
 
@@ -82,8 +86,19 @@ class HostTargetsTest {
             "CaptionButtons"
         )
         assertNotNull(t, "CaptionButtons 应可解析")
-        // 1.19.3 实测：inClass = androidx.compose.ui.ୡ (U+0B61)
-        assertEquals("androidx.compose.ui.\u0B61", t.inClass)
+        // 宿主每个版本都会重新生成混淆码点（R18）：1.19.3 是 U+0B61，1.20.0 换成了别的。
+        // 所以这里**不能断言具体码点**，否则每次宿主升级这条用例都会红，
+        // 把真正的失效信号淹没在假阳性里。断言结构即可：
+        // 解析出的类必须落在 androidx.compose.ui 包下（R8 重排后仍在该前缀），
+        // 且是一个非空的具体类名（不是 object 单例或内部类标记）。
+        assertTrue(
+            t.inClass.startsWith("androidx.compose.ui."),
+            "混淆类应落在 androidx.compose.ui 下，实际 " + t.inClass,
+        )
+        assertTrue(
+            t.inClass.substringAfterLast('.').isNotEmpty(),
+            "应取到具体类名而非空串，实际 " + t.inClass,
+        )
     }
 
     @Test
@@ -99,8 +114,16 @@ class HostTargetsTest {
             "MainWindow"
         )
         assertNotNull(t, "MainWindow 应可解析")
-        // 1.19.3 实测：inClass = com.xuncorp.voxzen.desktop.Ԩ (U+0528)
-        assertEquals("com.xuncorp.voxzen.desktop.\u0528", t.inClass)
+        // 码点每版都变（1.19.3 是 U+0528，1.20.0 已不同），只断结构：
+        // 必须落在 com.xuncorp.voxzen.desktop 包下，且是具体类名。
+        assertTrue(
+            t.inClass.startsWith("com.xuncorp.voxzen.desktop."),
+            "混淆类应落在 com.xuncorp.voxzen.desktop 下，实际 " + t.inClass,
+        )
+        assertTrue(
+            t.inClass.substringAfterLast('.').isNotEmpty(),
+            "应取到具体类名而非空串，实际 " + t.inClass,
+        )
         assertEquals(
             listOf("kotlin.jvm.functions.Function0", "boolean", "kotlin.jvm.functions.Function0"),
             t.parameterTypes
@@ -116,8 +139,11 @@ class HostTargetsTest {
             "AppNavigation"
         )
         assertNotNull(t, "AppNavigation 应可解析")
-        // 1.19.3 实测：inClass = androidx.compose.ui.Ɏ (U+024E)
-        assertEquals("androidx.compose.ui.\u024E", t.inClass)
+        // 同上：码点每版都变（1.19.3 是 U+024E，1.20.0 已不同），只断结构。
+        assertTrue(
+            t.inClass.startsWith("androidx.compose.ui."),
+            "混淆类应落在 androidx.compose.ui 下，实际 " + t.inClass,
+        )
         assertTrue(t.parameterTypes.isEmpty(), "AppNavigation 无业务参数")
     }
 

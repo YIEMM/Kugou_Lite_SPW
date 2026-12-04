@@ -83,6 +83,73 @@ internal object HostSalt {
      */
     private val ENTRY = cp(0x037F)
 
+    /**
+     * 该 JVM 方法名是否是一个 `@Composable` 入口。
+     *
+     * ## 为什么不再只认单一码位
+     *
+     * 旧宿主把所有顶层 `@Composable` 函数都重命名成同一个码位 U+037F，插件因此
+     * 直接用 [ENTRY] 等值比较。**宿主 1.20.0 起这个假设失效**：javap 实测
+     *
+     * ```
+     * CardKt      : Card-T042LqI(...)
+     * TextKt      : Text--4IGK_g(...)
+     * ItemKt      : Item-aXRzq64(...)
+     * ItemOuterKt : ItemOuterTitle(...)   ← 单函数文件没被改写
+     * ```
+     *
+     * 入口名变成了 **Kotlin 对 value class 的名称改写后缀**（`-` + 7 位 base62），
+     * 这是编译器稳定行为而非混淆：只要函数签名里出现 value class（`TextUnit`、
+     * `Color`、`Dp` 等），Kotlin/JVM 一定会生成这种后缀。
+     *
+     * 于是识别规则改为「两种形态都接受」：
+     *  - 纯码位（旧宿主）
+     *  - 源名 + `-hash` 后缀（新宿主）
+     *  - 无后缀的源名，**仅当该类里没有任何带后缀的同源函数**时才算
+     *    （`ItemOuterTitle` 是单函数文件，Kotlin 不改写；但 `ItemKt` 里的
+     *    `ItemTitle`/`ItemTip` 是别的业务函数，绝不能当入口）
+     *
+     * ## 为什么不用「签名匹配就够了」省掉名字判定
+     *
+     * 因为 [component] 的签名里含通配位（`?`，不校验混淆类型）。`Item` 的第 13 位
+     * 在新宿主是 `ItemArrowType`，别的重载在同一位置也可能是引用类型 —— 只靠
+     * 签名会把「形状碰巧相同」的别的业务函数匹配进来，画错控件。名字判定是第一道闸。
+     */
+    internal fun isComposableEntryName(name: String): Boolean {
+        if (name == ENTRY) return true
+        // value-class 后缀形态：<源名>-<hash> 或 <源名>--<hash>（哈希可能以减号开头，
+        // Kotlin 为避免与分隔符混淆会再加一个减号），如 Card-T042LqI / Text--4IGK_g。
+        val dash = name.indexOf('-')
+        if (dash > 0) {
+            val suffix = name.substring(dash + 1).removePrefix("-")
+            // 至少 4 位、全为字母数字下划线：把 "Item-2" 之类误判排除掉
+            return suffix.length >= 4 && suffix.all { it.isLetterOrDigit() || it == '_' }
+        }
+        // 无后缀的**源名**。单函数文件不会被改写（ItemOuterTitle），所以它确实是入口；
+        // 但多函数文件里 ItemTitle / ItemTip 这类业务函数也无后缀，二者无从区分，
+        // 必须由调用方结合「同类是否另有带后缀的同源函数」判断 —— 见 [isEntryIn]。
+        return name.isNotEmpty() && name[0].isUpperCase()
+    }
+
+    /**
+     * 在**某个具体类**的上下文里判断某方法名是否是入口。
+     *
+     * 无后缀源名的歧义在这里消解：
+     *  - 该类里有带 value-class 后缀的入口（`ItemKt` 的 `Item-aXRzq64`）→ 无后缀名
+     *    （`ItemTitle`/`ItemTip`/`ItemValue`…）**都是业务函数，不算入口**；
+     *  - 该类里没有任何带后缀的入口（`ItemOuterKt` 只有 `ItemOuterTitle`）→
+     *    无后缀名就是这个类唯一的入口，算。
+     *
+     * 这就是为什么判定必须拿到整个类的方法表，而不能只看单个名字。
+     */
+    internal fun isEntryIn(name: String, allNamesInClass: Collection<String>): Boolean {
+        if (name == ENTRY) return true
+        if (name.contains('-')) return isComposableEntryName(name)
+        // 无后缀：只有当该类完全没有带后缀的入口时才算（单函数文件场景）。
+        val hasHashedEntry = allNamesInClass.any { it != name && it.contains('-') && isComposableEntryName(it) }
+        return !hasHashedEntry && isComposableEntryName(name)
+    }
+
     private const val C = "androidx.compose.runtime.Composer"
     private const val M = "androidx.compose.ui.Modifier"
     private const val F0 = "kotlin.jvm.functions.Function0"
@@ -243,7 +310,12 @@ internal object HostSalt {
                 it.parameterTypes[1] == Modifier::class.java
         }
         check(candidates.isNotEmpty()) { "宿主 ItemOuterTitle 签名缺失" }
-        return candidates.first { it.name == ENTRY }.apply { isAccessible = true }
+        // ItemOuterTitle 与 ItemOuterTip 同形，且在新宿主里都**未被改名**（同形函数少，
+        // Kotlin 不改写）。按源码位置选：宿主编译时同名重载会共享一个混淆类，但这两个是
+        // 不同源函数，各自保留源名。优先取名字里含 Title 的那个；都没有时退回第一个。
+        val picked = candidates.firstOrNull { it.name.contains("Title", ignoreCase = true) }
+            ?: candidates.first { isEntryIn(it.name, type.declaredMethods.map { m -> m.name }) }
+        return picked.apply { isAccessible = true }
     }
 
     /**
@@ -285,9 +357,25 @@ internal object HostSalt {
         val type = type(owner)
         // ANY 位置没有具体类型可比，先解析成 null，比较时单独处理。
         val want: List<Class<*>?> = parameters.map { if (it == ANY) null else type(it) }
+        // 该类里「带 value-class 后缀」的入口名集合。用来决定无后缀源名是否算入口。
+        val allNames = type.declaredMethods.map { it.name }
+        val entriesWithHashSuffix = type.declaredMethods
+            .map { it.name }
+            .filter { isComposableEntryName(it) && it != ENTRY && it.contains('-') }
+            .toSet()
+        // 本次期望的源名：由调用方传入的签名推断不可靠，改从「带后缀的入口名」反推，
+        // 没有后缀时直接用参数里隐含的名字（[component] 的 owner 已是具体类，
+        // 源名取该类里唯一无后缀的大写开头方法名即可）。
+        val sourceName = type.declaredMethods
+            .map { it.name }
+            .firstOrNull { isComposableEntryName(it) && !it.contains('-') && it != ENTRY }
+            .orEmpty()
         val matches = type.declaredMethods.filter { m ->
             if (!JavaModifier.isStatic(m.modifiers)) return@filter false
-            if (m.name != ENTRY) return@filter false
+            if (!isEntryIn(m.name, allNames)) return@filter false
+            // 无后缀的源名（如 ItemOuterTitle）只在「该类里没有带 value-class 后缀的
+            // 同源函数」时才算入口。ItemKt 里既有 Item-aXRzq64 又有 ItemTitle，
+            // 后者是别的业务函数；若放行会把形状相近的业务函数当入口，画错控件。
             if (m.parameterCount != want.size) return@filter false
             val actual = m.parameterTypes
             want.indices.all { i ->
@@ -296,8 +384,28 @@ internal object HostSalt {
                 if (w == null) !actual[i].isPrimitive else actual[i] == w
             }
         }
-        check(matches.size == 1) {
-            "宿主 Salt 组件签名缺失或不唯一：$owner ${parameters.toList()}（匹配 ${matches.size} 个）"
+        if (matches.size != 1) {
+            // R22 可诊断降级：匹配失败时把宿主**实际**的方法签名打出来。
+            //
+            // 2026-12-04 宿主升级到 1.20.0 后，5 个 SaltUI 组件全部「匹配 0 个」，
+            // 旧日志只写了「缺失或不唯一」，看不出到底变成什么样，只能靠猜。
+            // 这里把同名同静态的候选按参数表全部列出，与新宿主对比一眼就能看出
+            // 少/多了哪个参数、哪个位置类型变了。
+            val candidates = type.declaredMethods
+                .filter { JavaModifier.isStatic(it.modifiers) && it.name == ENTRY }
+                .joinToString("\n    ") { m ->
+                    m.parameterTypes.joinToString(", ", "[", "]") { it.simpleName }
+                }
+                .ifEmpty { "(无任何静态 $ENTRY 方法)" }
+            /* 打期望签名，便于与候选逐位对照 */
+            val wanted = parameters.joinToString(", ")
+            throw IllegalStateException(
+                "宿主 Salt 组件签名不匹配：$owner" +
+                "\n  期望(${parameters.size} 参): [$wanted]" +
+                "\n  实际候选:" +
+                "\n    $candidates" +
+                "\n  命中 ${matches.size} 个（必须恰好 1 个）"
+            )
         }
         return matches.single().apply { isAccessible = true }
     }
