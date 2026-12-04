@@ -9,7 +9,7 @@ plugins {
     id("org.jetbrains.kotlin.kapt")
     alias(libs.plugins.jetbrainsKotlinJvm)
     alias(libs.plugins.compose.compiler)
-    id("com.xuncorp.spw.workshop") version "0.1.0-dev23"
+    id("com.xuncorp.spw.workshop") version "0.1.0-dev25"
 }
 
 group = "cn.spw.kugou"
