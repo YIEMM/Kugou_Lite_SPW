@@ -142,4 +142,19 @@ internal fun isEntryIn(name: String, allNamesInClass: Collection<String>): Boole
 
 ---
 
+---
+
+## 实施状态（已交付）
+
+本文档记录的是**逆向排查阶段的应急修复**（提交 `a8f3fc8`）。
+后续的结构性根治已完成，详见 `HOST-API-OFFICIAL-CROSSCHECK.md` 与 `HOST-API-P2-HOOK-CONCLUSION.md`：
+
+| 阶段 | 提交 | 内容 |
+|---|---|---|
+| 应急 | `a8f3fc8` | 入口名判定兼容「码位 / valueclass 哈希后缀」两种形态 |
+| 根治 | `c64e9be` | 引入 compileOnly(salt-ui:3.1.0)，四件套改直接调用，删除反射 |
+| 增强 | `71ece94` | 用 isPlaying() 把补 play 从盲补改为确认后补 |
+
+**最终状态**：HostSalt 中已无任何 salt-ui 反射（javap 验证）。
+
 *报告生成于 2026-12-04，宿主 1.20.0。*

@@ -105,4 +105,32 @@ titleHandle = WorkshopApi.hookRegistrar.afterComposable(
 
 ---
 
+---
+
+## 实施状态（已交付）
+
+| 项 | 提交 | 状态 |
+|---|---|---|
+| P0 依赖升级 | `b56c03c` | ✅ 已实施 |
+| P1 salt-ui 直连 + 删反射 | `c64e9be` | ✅ 已实施 |
+| P2 Hook API 结论 | `a34c124` | ✅ 已实施（无需迁移） |
+| P3 isPlaying 补 play | `71ece94` | ✅ 已实施 |
+| 合回 + 推送 | `bec4059` | ✅ 已推送 origin |
+
+**字节码级验证**（javap 从装机 spmod 提取）：
+
+```
+SaltUiKt       : invokestatic com/moriafly/salt/ui/TextKt."Text--4IGK_g"      ✅
+                 invokestatic com/moriafly/salt/ui/CardKt."Card-T042LqI"      ✅
+                 invokestatic com/moriafly/salt/ui/ItemKt."Item-aXRzq64"      ✅
+                 invokestatic com/moriafly/salt/ui/ItemOuterKt.ItemOuterTitle ✅
+                 getstatic    com/moriafly/salt/ui/ItemArrowType.Arrow        ✅
+PlaybackBridge : invokeinterface WorkshopApi$Playback.isPlaying:()Z           ✅
+HostSalt       : 残留 salt-ui 反射                                            无
+```
+
+**测试基线**：149 类 / 962 项 / 0 失败（合并后重跑）。
+
+---
+
 *结论生成于 2026-12-04，宿主 1.20.0，插件 dev25。*
