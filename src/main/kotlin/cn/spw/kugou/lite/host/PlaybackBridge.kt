@@ -739,36 +739,6 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /**
-     * 暂停当前播放（睡眠定时到点时的唯一动作）。
-     *
-     * ## 为什么单独开这个口子
-     *
-     * pauseMethod 一直是私有反射句柄，只在 `ensurePlaying` 的内部重绑链路里用到
-     * （先 pause 再换音频源）。睡眠定时需要「只暂停、不换源、不 prepare」——
-     * 复刻那条链路会顺带把播放状态搅乱（宿主会以为要重建音频源）。
-     *
-     * ## 为什么失败只记日志不抛
-     *
-     * 定时到点时控制器可能已经因为退出/切页被回收。此时**用户要的结果已经达成**
-     * （不用继续放歌了），再抛异常只会把监听线程带崩（见 TrackWatcher 轮询线程
-     * 的约定：任何异常都不能漏出去）。
-     *
-     * @return true 表示确实调用到了宿主的 pause()。
-     */
-    fun pause(): Boolean {
-        val ctrl = ensureController() ?: return false
-        val pause = pauseMethod ?: return false
-        return runCatching {
-            pause.invoke(ctrl)
-            Diag.info(TAG, "已暂停播放（睡眠定时）")
-            true
-        }.getOrElse {
-            Diag.warn(TAG, "暂停失败：${it.javaClass.simpleName}: ${it.message}")
-            false
-        }
-    }
-
-    /**
      * 登记外部音频源。
      *
      * `MusicVideoAudioSourceRegistry.activate(String trackId, String location)`：
