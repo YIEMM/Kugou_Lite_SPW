@@ -47,6 +47,12 @@ object CoverLoader {
     /** 正在下载的 URL，避免同一封面被重复请求。 */
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
 
+    /**
+     * 在途下载的等待者：同一 URL 的后来者挂在这里，在途结束时会一并回调。
+     * 这是「无缓存时偶发不加载封面」的关键修复点——旧实现让后来者静默丢弃。
+     */
+    private val waitersByUrl = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArrayList<(ImageBitmap?) -> Unit>>()
+
     /** 磁盘缓存目录（由插件启动时注入）。 */
     @Volatile
     private var cacheDir: File? = null
@@ -65,20 +71,27 @@ object CoverLoader {
      */
     fun load(url: String, onLoaded: (ImageBitmap?) -> Unit) {
         memoryCache[url]?.let { onLoaded(it); return }
-        if (!inFlight.add(url)) return
 
-        ApiExec.run({ result ->
-            inFlight.remove(url)
-            result.onSuccess { bmp ->
+        // 并发去重（修用户报告：无缓存时偶发不加载封面）。
+        //
+        // 旧实现 `if (!inFlight.add(url)) return` —— 后来者直接返回且**不回调**，
+        // 先到者若失败，后来者永远收不到 onLoaded，那一行封面就永久空白。
+        // 同专辑两行同封面、或重组让 LaunchedEffect 重跑，都会撞上这个分支。
+        // 现在：后来者挂到在途请求的 waiter 列表，在途结束时会**一并回调**。
+        if (inFlight.add(url)) {
+            ApiExec.run({ result ->
+                inFlight.remove(url)
+                val bmp = result.getOrNull()
                 if (bmp != null) memoryCache[url] = bmp
                 onLoaded(bmp)
+                // 唤醒等这张图的后来者：成功给图、失败给 null（上层决定是否重试）。
+                waitersByUrl.remove(url)?.forEach { runCatching { it(bmp) } }
+            }) {
+                loadBlocking(url)
             }
-            result.onFailure {
-                inFlight.remove(url)
-                onLoaded(null)
-            }
-        }) {
-            loadBlocking(url)
+        } else if (coverJoinInFlight(alreadyInFlight = true).attach) {
+            // 绝不静默丢弃：挂上在途请求，跟着一起收结果。
+            waitersByUrl.getOrPut(url) { java.util.concurrent.CopyOnWriteArrayList() }.add(onLoaded)
         }
     }
 
@@ -150,6 +163,46 @@ private fun sha1Hex(text: String): String =
             .joinToString("") { "%02x".format(it) }
     }.getOrElse { text.hashCode().toUInt().toString(16) }
 
+/** 封面加载失败后最多重试几次。3 次足够扛过普通网络抖动，又不会打爆限流配额。 */
+internal const val COVER_MAX_RETRIES = 3
+
+/** 封面重试退避的上限（毫秒）。再长用户已经滚过去了，不如等下次重组。 */
+internal const val COVER_RETRY_MAX_DELAY_MS = 4_000L
+
+/** 重试决策：要不要再试一次、隔多久再试。 */
+internal data class CoverRetryPlan(val shouldRetry: Boolean, val delayMs: Long)
+
+/**
+ * 计算封面重试计划（纯函数，可单测）。
+ *
+ * 为什么不无限重试：封面下载走 CoverRateLimiter 全局限流，失败后立刻重试会
+ * 把配额吃掉，反而让其它行的封面排不上队（表现为「满屏灰块」）。
+ * 用指数退避 + 次数上限把「偶发抖动」和「这个 URL 就是坏的」区分开。
+ */
+internal fun coverRetryPlan(failuresSoFar: Int): CoverRetryPlan {
+    val n = if (failuresSoFar < 0) 0 else failuresSoFar
+    if (n <= 0) return CoverRetryPlan(shouldRetry = false, delayMs = 0L)
+    if (n >= COVER_MAX_RETRIES) return CoverRetryPlan(shouldRetry = false, delayMs = COVER_RETRY_MAX_DELAY_MS)
+    // 200ms / 400ms / 800ms ...，封顶到上限
+    val raw = 200L shl (n - 1)
+    return CoverRetryPlan(shouldRetry = true, delayMs = raw.coerceAtMost(COVER_RETRY_MAX_DELAY_MS))
+}
+
+/** 并发去重决策：同一 URL 已在下载时，后来者该不该挂到在途请求上。 */
+internal data class CoverJoinDecision(val attach: Boolean)
+
+/**
+ * 并发去重的正确姿势（纯函数，可单测）。
+ *
+ * 旧实现 `if (!inFlight.add(url)) return` 直接返回、**不调用 onLoaded** ——
+ * 先到者若失败，后来者永远收不到回调，那一行封面就永久空白。
+ * 这是「无缓存时偶发不加载」最隐蔽的一条：同专辑列表里两行同封面、
+ * 或重组让 LaunchedEffect 重跑，都会撞上这个分支。
+ */
+internal fun coverJoinInFlight(alreadyInFlight: Boolean): CoverJoinDecision =
+    CoverJoinDecision(attach = alreadyInFlight)
+
+
 /**
  * 记住一张封面并在加载完成后自动重组。
  *
@@ -166,14 +219,27 @@ private fun sha1Hex(text: String): String =
 fun rememberCover(url: String?, visible: Boolean = true): ImageBitmap? {
     if (url.isNullOrBlank()) return null
     var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
-    LaunchedEffect(url, visible) {
+    // 失败计数驱动重试（修用户报告：无缓存时偶发不加载封面）。
+    // 旧实现失败后 bitmap 仍为 null，而 LaunchedEffect(url, visible) 的 key 没变，
+    // 于是**永远不会再试**——首次被限流/网络抖动打中就永久空白，滚走再滚回也不补。
+    var failures by remember(url) { mutableStateOf(0) }
+    LaunchedEffect(url, visible, failures) {
         if (bitmap == null) {
-            // 配额耗尽时先取延迟再挂起等待，窗口滑出后自动放行；
-            // 失败（null）直接退出——失败封面不无限重试打爆限流配额。
+            // 重试前先退避：失败后立刻重试会把 CoverRateLimiter 的配额吃光，
+            // 反而让其它行排不上队（用户看到「满屏灰块」）。
+            val plan = coverRetryPlan(failures)
+            if (failures > 0 && !plan.shouldRetry) return@LaunchedEffect
+            if (plan.delayMs > 0L) delay(plan.delayMs)
+            // 配额耗尽时先取延迟再挂起等待，窗口滑出后自动放行。
             while (!CoverRateLimiter.DEFAULT.tryAcquire(visible)) {
                 delay(CoverRateLimiter.DEFAULT.retryDelayMs(visible).coerceAtLeast(50L))
             }
-            CoverLoader.load(url) { bmp -> bitmap = bmp }
+            CoverLoader.load(url) { bmp ->
+                if (bmp != null) bitmap = bmp
+                // 失败：failures 自增会改 key 触发下一轮 LaunchedEffect（带退避）。
+                // 达到 COVER_MAX_RETRIES 后 coverRetryPlan 返回 shouldRetry=false，自然停手。
+                else failures += 1
+            }
         }
     }
     return bitmap

@@ -217,7 +217,7 @@ class BugProbeTest {
     }
 
     @Test
-    fun `probe09 同一封面并发加载时第二个订阅者永远收不到回调`() {
+    fun `probe09 同一封面并发加载时两个订阅者都要收到回调（已修复）`() {
         val png = java.util.Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
         )
@@ -251,12 +251,12 @@ class BugProbeTest {
             bothLoadsSubmitted.countDown()
 
             assertTrue(first.await(3, TimeUnit.SECONDS), "首个加载应完成")
-            // 锁定的缺陷语义不变（期望两个调用者都拿到结果；实际 inFlight 去重直接
-            // return，第二个订阅者收不到回调）。原来的否定式超时等待改为正向计数
-            // 断言：服务器只可能收到 1 个请求、回调只可能触发 1 次；若有人把去重
-            // 改成订阅者广播，这两条断言会先红。
-            assertEquals(1, serverHits.get(), "第二次 load 应被 inFlight 去重挡下，不得发出第二个 HTTP 请求")
-            assertEquals(1, callbacks.get(), "去重命中的第二个订阅者没有收到任何回调")
+            // 2026-12-04 修复：用户报告「无缓存时偶发不加载封面」。根因是 inFlight
+            // 去重时后来者 `return` 且**不回调**——先到者失败则后来者永久空白。
+            // 现在后来者挂到在途 waiters 上，在途结束一并回调。
+            // 因此断言从「第二个订阅者收不到」翻转为「两个都必须收到」。
+            assertEquals(1, serverHits.get(), "仍应只发 1 个 HTTP 请求（去重依然生效，只是不再丢弃订阅者）")
+            assertEquals(2, callbacks.get(), "两个订阅者都必须收到回调（修复前第二个永远收不到）")
         } finally {
             server.stop(0)
         }
