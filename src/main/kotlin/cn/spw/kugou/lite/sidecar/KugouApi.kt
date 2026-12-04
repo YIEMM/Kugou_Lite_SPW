@@ -641,6 +641,10 @@ object KugouApi {
      * 上限约束（见 [FavoritePaging.favoritePageIndexes]）。调用场景是用户
      * 点取消收藏且歌曲对象没有 fileId 时的低频补救，循环成本可以接受。
      *
+     * 数据源统一走 gid（不传 listId）：ownList 的 total 兜底是解析后
+     * songs.size，比 rawCount 小，会让翻页在第一页后提前停止 —— 500+ 收藏的
+     * 账号点取消收藏就仍然「找不到这首歌」。
+     *
      * @return 找到返回 fileid，否则 null
      */
     private fun lookupFileId(listId: String, song: Song): Long? {
@@ -653,7 +657,13 @@ object KugouApi {
         var loaded = 0
         while (true) {
             val songPage = runCatching {
-                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE, listId = listId)
+                // 与 isFavorite 一致：**不传 listId**，统一走 gid 数据源。
+                // ownList（/playlist/track/all/new）的 total 兜底是「解析后 songs.size」，
+                // 被屏蔽占位（rawCount > songs.size）时 total 会偏小，导致
+                // loaded >= total 提前判底、第 2 页拉不到 —— 取消收藏在 500+ 收藏
+                // 的账号上就仍然会「找不到这首歌」。gid 的 total 只来自服务端
+                // count/total，没有这个页内兜底问题。
+                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE)
             }.getOrElse {
                 // 拉取失败：保留既有语义（找不到就返回 null，由调用方给出错误文案）。
                 Diag.warn(TAG, "查 fileid 时歌单 $listId 第 $page 页失败：${it.message}")
@@ -712,6 +722,10 @@ object KugouApi {
      * 「加入歌单」状态。但这里只在用户主动长按后才打开，属于低频路径，
      * 拉全的成本可以接受（没有缓存，也不该有：结果只对当前这一次判定有效）。
      *
+     * 数据源与 [isFavorite] / [lookupFileId] 统一走 gid（不传 listId），
+     * 避开 ownList 的 total 页内兜底 —— 否则「有屏蔽占位的大歌单」会在第一页
+     * 之后被提前判到底，靠后的歌依然判不出。
+     *
      * 命中即返回，所以常见情况（歌在前几页）依然很快。
      *
      * @return 已含返回 true；未含、未登录、请求失败一律 false（宁可漏判
@@ -727,7 +741,9 @@ object KugouApi {
         var loaded = 0
         while (true) {
             val songPage = runCatching {
-                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE, listId = listId)
+                // 同 lookupFileId：不传 listId，统一走 gid，避开 ownList 的
+                // total 页内兜底（songs.size < rawCount → 提前判底）。
+                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE)
             }.getOrElse {
                 // 读失败 → false（宁可漏判一次 add，也不要误判「已含」）。
                 Diag.warn(TAG, "判定歌单 $listId 第 $page 页失败：${it.message}")
