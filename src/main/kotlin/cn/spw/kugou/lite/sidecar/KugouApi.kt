@@ -631,18 +631,63 @@ object KugouApi {
     /**
      * 在歌单里按 hash 查 fileid。
      *
+     * ## 为什么要循环拉全（P2 用户报告项）
+     *
+     * 早期只拉 `playlistSongs(cid, pageSize = 500)` 的**第一页**。收藏超过
+     * 500 首之后，第 501 首起在这里就查不到 fileid —— 表现为「在歌单里
+     * 找不到这首歌（可能已不在）」→ **取消收藏失败**。
+     *
+     * 现在循环拉全，但受 [FavoritePaging.MAX_PAGES] / [FavoritePaging.MAX_ITEMS]
+     * 上限约束（见 [FavoritePaging.favoritePageIndexes]）。调用场景是用户
+     * 点取消收藏且歌曲对象没有 fileId 时的低频补救，循环成本可以接受。
+     *
      * @return 找到返回 fileid，否则 null
      */
     private fun lookupFileId(listId: String, song: Song): Long? {
         val target = song.hash.ifBlank { song.albumAudioId }
+        if (target.isBlank() && song.mixSongId.isBlank()) return null
         // 歌单 collection id 形式：collection_3_<uid>_<listid>_0
         val cid = buildCollectionId(listId) ?: return null
-        val songs = playlistSongs(cid, pageSize = 500)
-        val hit = songs.firstOrNull {
-            (target.isNotBlank() && it.hash.equals(target, ignoreCase = true)) ||
-                (song.mixSongId.isNotBlank() && it.mixSongId == song.mixSongId)
-        } ?: return null
-        return hit.fileId.takeIf { it > 0 }
+
+        var page = 1
+        var loaded = 0
+        while (true) {
+            val songPage = runCatching {
+                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE, listId = listId)
+            }.getOrElse {
+                // 拉取失败：保留既有语义（找不到就返回 null，由调用方给出错误文案）。
+                Diag.warn(TAG, "查 fileid 时歌单 $listId 第 $page 页失败：${it.message}")
+                return null
+            }
+            // failed=true 是「请求失败」，不是「这页没歌」：不拦住就会把
+            // rawCount=0 当成空批正常收尾，返回 null 且日志写「拉全 1 页共 0 条」，
+            // 掩盖真实故障。这里显式返回 null，由调用方给出「找不到这首歌」文案。
+            if (songPage.failed) {
+                Diag.warn(TAG, "查 fileid 时歌单 $listId 第 $page 页请求失败，放弃")
+                return null
+            }
+            val hit = songPage.songs.firstOrNull {
+                (target.isNotBlank() && it.hash.equals(target, ignoreCase = true)) ||
+                    (song.mixSongId.isNotBlank() && it.mixSongId == song.mixSongId)
+            }
+            if (hit != null) {
+                Diag.info(TAG, "查 fileid：歌单 $listId 第 $page 页命中「${song.title}」（fileid=${hit.fileId}）")
+                return hit.fileId.takeIf { it > 0 }
+            }
+            loaded += songPage.rawCount
+            if (!FavoritePaging.favoritePageIndexes(
+                    loadedCount = loaded,
+                    pageSize = FavoritePaging.PAGE_SIZE,
+                    total = songPage.total,
+                    lastBatchCount = songPage.rawCount,
+                    pagesFetched = page,
+                )
+            ) {
+                Diag.info(TAG, "查 fileid：歌单 $listId 拉全 $page 页 / 共 $loaded 条，未找到「${song.title}」")
+                return null
+            }
+            page++
+        }
     }
 
     /** 拼歌单的 global_collection_id。 */
@@ -662,8 +707,12 @@ object KugouApi {
      *
      * ## 成本
      *
-     * 每个歌单一次 playlistSongs(pageSize=500)。弹层是在用户主动长按后
-     * 才打开的，歌单通常个位数，可以接受；调用方应只对自建歌单调用。
+     * 循环拉全（受 [FavoritePaging.MAX_PAGES] / [FavoritePaging.MAX_ITEMS] 约束）。
+     * 早期只拉一页，大歌单里靠后的歌**判不出**，长按弹层会给出错误的
+     * 「加入歌单」状态。但这里只在用户主动长按后才打开，属于低频路径，
+     * 拉全的成本可以接受（没有缓存，也不该有：结果只对当前这一次判定有效）。
+     *
+     * 命中即返回，所以常见情况（歌在前几页）依然很快。
      *
      * @return 已含返回 true；未含、未登录、请求失败一律 false（宁可漏判
      *         一次 add，也不要在读失败时误判「已含」而拒绝用户的加入操作）
@@ -673,10 +722,44 @@ object KugouApi {
         val target = favoriteKey(song)
         if (target.isBlank()) return false
         val cid = buildCollectionId(listId) ?: return false
-        val songs = runCatching { playlistSongs(cid, pageSize = 500) }.getOrDefault(emptyList())
-        return songs.any {
-            (target.isNotBlank() && it.hash.equals(target, ignoreCase = true)) ||
-                (song.mixSongId.isNotBlank() && it.mixSongId == song.mixSongId)
+
+        var page = 1
+        var loaded = 0
+        while (true) {
+            val songPage = runCatching {
+                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE, listId = listId)
+            }.getOrElse {
+                // 读失败 → false（宁可漏判一次 add，也不要误判「已含」）。
+                Diag.warn(TAG, "判定歌单 $listId 第 $page 页失败：${it.message}")
+                return false
+            }
+            // 同 lookupFileId：failed 是请求失败而非空页，按「未含」返回 false
+            // （宁可漏判一次 add，也不要在读失败时误判「已含」）。
+            if (songPage.failed) {
+                Diag.warn(TAG, "判定歌单 $listId 第 $page 页请求失败，按未含处理")
+                return false
+            }
+            val hit = songPage.songs.any {
+                (target.isNotBlank() && it.hash.equals(target, ignoreCase = true)) ||
+                    (song.mixSongId.isNotBlank() && it.mixSongId == song.mixSongId)
+            }
+            if (hit) {
+                if (page > 1) Diag.info(TAG, "歌单 $listId 第 $page 页命中「${song.title}」")
+                return true
+            }
+            loaded += songPage.rawCount
+            if (!FavoritePaging.favoritePageIndexes(
+                    loadedCount = loaded,
+                    pageSize = FavoritePaging.PAGE_SIZE,
+                    total = songPage.total,
+                    lastBatchCount = songPage.rawCount,
+                    pagesFetched = page,
+                )
+            ) {
+                Diag.info(TAG, "歌单 $listId 拉全 $page 页 / 共 $loaded 条，未含「${song.title}」")
+                return false
+            }
+            page++
         }
     }
 
@@ -691,6 +774,16 @@ object KugouApi {
      *
      * 现在整张结果进 [favoriteCache]，TTL 内不再重复拉；收藏/取消时就地
      * 改缓存（见 [addToFavorites] / [removeFromFavorites]），界面立刻一致。
+     *
+     * ## 为什么必须循环拉全（P2 用户报告的红心误判）
+     *
+     * 只拉第一页 500 首时，第 501 首之后根本不在缓存里 —— 明明收藏过的歌，
+     * 红心显示为「未收藏」。这里改成循环拉全并合并。
+     *
+     * 成本可以接受，**因为这段代码只在缓存过期后才执行一次**：TTL 30 秒 +
+     * 锁内 double-check，首屏 20 行并发也只有一个线程真正上网；收藏/取消
+     * 就地改缓存，不会反复触发。换句话说，多出来的几页请求被摊到了
+     * 「每 30 秒最多一次」的刷新里，不会变成每行一次。
      */
     fun isFavorite(song: Song): Boolean {
         val cid = favoritesCollectionId() ?: return false
@@ -703,12 +796,56 @@ object KugouApi {
                 // 拉取失败（离线/风控）时保留旧缓存，不要清空 —— 否则整列表的
                 // 爱心会在网络抖动时集体熄灭。
                 runCatching {
-                    val hashes = HashSet<String>()
-                    playlistSongs(cid, pageSize = 500).forEach { s ->
-                        s.hash.takeIf { it.isNotBlank() }?.let(hashes::add)
-                        s.albumAudioId.takeIf { it.isNotBlank() }?.let(hashes::add)
+                    // 注意：put 只有在循环**正常结束**后才调用。任一页抛异常都会被
+                    // 这里的 runCatching 兜住并跳过 put，旧缓存原样保留（R22）。
+                    // 用 rawCount 而不是 songs.size 判断翻页：被版权屏蔽的占位项
+                    // 会在解析后被过滤，按解析后条数判断会提前误判「到底」。
+                    val batches = ArrayList<Set<String>>()
+                    var page = 1
+                    var loaded = 0
+                    while (true) {
+                        // 这里**故意不传 listId**：默认走 gid（/playlist/track/all）。
+                        // ownList（/playlist/track/all/new）虽然能拿到被版权屏蔽的曲目，
+                        // 但它的 total 兜底用的是解析后 songs.size，比 rawCount 小；
+                        // 「我喜欢」一旦有屏蔽占位，total 就会小于真实值，让
+                        // favoriteShouldFetchNext 的 loaded >= total 提前判到底，
+                        // 第 2 页永远拉不到 —— 正好是这次要修的那个坑。另外 ownList
+                        // 每页还会 backfillCovers(maxLookups = 12)，20 页最多 240 次
+                        // /search，压在列表热路径上也不合适。
+                        val songPage = playlistSongPage(
+                            cid,
+                            page = page,
+                            pageSize = FavoritePaging.PAGE_SIZE,
+                        )
+                        // 网络/解析失败时 SongPage.failed=true 而**不抛异常**，
+                        // rawCount 会是 0。若不在这里拦住，循环会按「空批」正常
+                        // break，接着 put(emptySet()) 把旧缓存清空 —— 整列表红心
+                        // 集体熄灭。这里主动抛，让外层 runCatching 兜住并跳过 put。
+                        if (songPage.failed) error("我喜欢第 " + page + " 页拉取失败")
+                        val keys = HashSet<String>(songPage.rawCount.coerceAtLeast(0))
+                        songPage.songs.forEach { s ->
+                            s.hash.takeIf { it.isNotBlank() }?.let(keys::add)
+                            s.albumAudioId.takeIf { it.isNotBlank() }?.let(keys::add)
+                        }
+                        batches.add(keys)
+                        loaded += songPage.rawCount
+                        if (!FavoritePaging.favoritePageIndexes(
+                                loadedCount = loaded,
+                                pageSize = FavoritePaging.PAGE_SIZE,
+                                total = songPage.total,
+                                lastBatchCount = songPage.rawCount,
+                                pagesFetched = page,
+                            )
+                        ) {
+                            Diag.info(TAG, "我喜欢：拉全 ${page} 页共 ${loaded} 条（合并 ${batches.size} 批）")
+                            break
+                        }
+                        page++
                     }
-                    favoriteCache.put(hashes)
+                    favoriteCache.put(mergeFavoriteKeys(batches))
+                }.onFailure {
+                    // 不 put、不清空：旧缓存继续服务，红心不会集体熄灭（R22）。
+                    Diag.warn(TAG, "我喜欢拉全失败，保留旧缓存：${it.message}")
                 }
             }
         }
