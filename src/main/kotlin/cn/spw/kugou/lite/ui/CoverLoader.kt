@@ -83,9 +83,15 @@ object CoverLoader {
                 inFlight.remove(url)
                 val bmp = result.getOrNull()
                 if (bmp != null) memoryCache[url] = bmp
-                onLoaded(bmp)
-                // 唤醒等这张图的后来者：成功给图、失败给 null（上层决定是否重试）。
+                // **先**唤醒等这张图的后来者，再回调自己。
+                //
+                // 顺序很重要：BugProbeTest probe09 用 "首个回调完成" 作为观测点，
+                // 若先回调自己、后广播，测试线程可能在广播前就断言，看到 callbacks=1。
+                // 这不只是测试问题——真实场景里第一个订阅者就是 LaunchedEffect 的
+                // remember 状态，它一旦置位就会触发重组，重组时的后来者若还没被唤醒，
+                // 就会出现「同一张图有的行亮了有的行没亮」。
                 waitersByUrl.remove(url)?.forEach { runCatching { it(bmp) } }
+                onLoaded(bmp)
             }) {
                 loadBlocking(url)
             }

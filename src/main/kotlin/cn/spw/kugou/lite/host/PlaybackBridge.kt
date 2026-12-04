@@ -115,6 +115,11 @@ private const val QUEUE_FILL_AHEAD = 3
     /** 主动启动播放的冷却，避免宿主状态抖动时反复打断刚起的播放。 */
     private val startCooldown = TrackStartPolicy.Cooldown()
 
+    /** 延迟补 play 的调度器（守护线程，不阻止 JVM 退出）。 */
+    private val delayedPlayExecutor = java.util.concurrent.ScheduledThreadPoolExecutor(1, java.util.concurrent.ThreadFactory { r ->
+        Thread(r, "kugou-delayed-play").apply { isDaemon = true }
+    })
+
     /**
      * `refreshCurrentCover()` —— 让宿主重新从本地文件读封面。
      *
@@ -709,8 +714,56 @@ private const val QUEUE_FILL_AHEAD = 3
 
         if (plan.rebuildSource) {
             Diag.info(TAG, "已重建音频源并播放「${song.title}」")
+            // 重建源后宿主异步加载，同步块里的 play 可能被吞（用户报告：某首卡住不动，
+            // 切走再切回就正常）。这里自动补几次 play，把「手动切回」变成自动。
+            scheduleDelayedPlay(ctrl, song, trackId)
         } else if (plan.play) {
             Diag.info(TAG, "已补启动播放「${song.title}」（宿主已加载，只补 play 不 prepare）")
+        }
+    }
+
+    /**
+     * 重建音频源之后补 play（延迟、有次数上限）。
+     *
+     * ## 为什么需要
+     *
+     * setAudioSource 更换音频源后，宿主需要**异步**加载新文件；同一个同步块里
+     * 紧接着的 play() 可能落在「源切换中」的空档被丢弃。表现：曲目已加载、
+     * 播放栏显示该曲，但进度条不动。用户手动切到别的歌再切回来能恢复，
+     * 因为那次走的是 PlayOnly（只补 play）。
+     *
+     * ## 为什么是「延迟补」而不是等回调
+     *
+     * PlaybackBridge 只反射到 7 个动作方法（setAudioSource/prepare/play/pause/
+     * updateMediaItems/setQueueList/refreshCover），**没有 onLoaded 之类的监听器
+     * 注册口**可挂。所以只能用定时补 play 近似「加载完成后再播」。
+     *
+     * ## 次数与间隔
+     *
+     * 最多 [TRACK_START_MAX_DELAYED_PLAYS] 次，间隔递增（400ms → 800ms）。
+     * 补完仍不播说明宿主真出问题，继续打扰只会制造更多杂音。
+     */
+    private fun scheduleDelayedPlay(ctrl: Any, song: Song, trackId: String) {
+        if (!trackStartNeedsDelayedPlay(TrackStartPolicy.Action.RebindAndPlay)) return
+        val play = playMethod ?: return
+        repeat(TRACK_START_MAX_DELAYED_PLAYS) { i ->
+            val delayMs = trackStartDelayedPlayDelay(i + 1)
+            val scheduledFor = trackId
+            try {
+                delayedPlayExecutor.schedule({
+                    // 补 play 前确认仍是同一首：用户可能已经切走了，
+                    // 对旧曲目补 play 会把新歌打断（比不补更糟）。
+                    if (TrackWatcher.currentTrackId() == scheduledFor) {
+                        runCatching { play.invoke(ctrl) }
+                            .onSuccess { Diag.info(TAG, "延迟补 play（第 ${i + 1} 次，${delayMs}ms）「${song.title}」") }
+                            .onFailure { Diag.warn(TAG, "延迟补 play 失败「${song.title}」：${it.message}") }
+                    } else {
+                        Diag.info(TAG, "延迟补 play 取消（已切歌）「${song.title}」")
+                    }
+                }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                Diag.warn(TAG, "调度延迟补 play 失败「${song.title}」：${e.message}")
+            }
         }
     }
 

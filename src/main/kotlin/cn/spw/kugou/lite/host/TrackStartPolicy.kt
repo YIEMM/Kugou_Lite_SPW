@@ -33,6 +33,44 @@ package cn.spw.kugou.lite.host
  * | path 一直是有效本地文件 | 已加载，只是未开播 | [Action.PlayOnly] |
  * | 仍无可用地址 | 无法播放 | [Action.None] |
  */
+/** 重建音频源后，等待多久再补一次 play（毫秒）。 */
+/**
+ * 400ms 的依据：宿主从 setAudioSource 到可播放的实测窗口在百毫秒级；
+ * 太短（<200ms）宿主可能还没建好解码器，补的 play 又被吞；
+ * 太长（>2s）用户能明显感到停顿。
+ */
+internal const val TRACK_START_DELAYED_PLAY_MS = 400L
+
+/** 最多补几次 play。1 次足够覆盖绝大多数加载抖动；再多说明宿主真出问题，不该继续打扰。 */
+internal const val TRACK_START_MAX_DELAYED_PLAYS = 2
+
+/**
+ * 重建音频源之后是否需要「延迟补一次 play」。
+ *
+ * 用户报告：某首歌卡住不动（进度条不走），切到别的歌再切回来就正常。
+ * 日志显示卡住那首走 RebindAndPlay（pause→setAudioSource→prepare→play 同步连发），
+ * 正常那些走 PlayOnly（只补 play）——差别就在这里。
+ *
+ * setAudioSource 换源后宿主需要**异步**加载新文件，同一个同步块里立刻 play
+ * 可能落在「源切换中」的空档被吞掉；而 PlaybackBridge 只反射到 7 个动作方法，
+ * **没有任何 onLoaded/Listener 可挂**，所以只能用「延时补 play」把
+ * 「用户手动切走再切回」这个恢复动作自动化。
+ */
+internal fun trackStartNeedsDelayedPlay(action: TrackStartPolicy.Action): Boolean =
+    action == TrackStartPolicy.Action.RebindAndPlay
+
+/**
+ * 第 [attempt] 次延迟补 play 该等多久（attempt 从 1 开始）。
+ *
+ * 递增给宿主更多加载时间（400 → 800 → 1200…），但封顶在 4 倍基准，
+ * 避免指数爆炸把「补 play」变成「迟到几十秒的乱播」。
+ */
+internal fun trackStartDelayedPlayDelay(attempt: Int): Long {
+    val n = if (attempt < 1) 1 else attempt
+    val raw = TRACK_START_DELAYED_PLAY_MS * n
+    return raw.coerceAtMost(TRACK_START_DELAYED_PLAY_MS * 4)
+}
+
 internal object TrackStartPolicy {
 
     /** 切歌后要让宿主做什么。 */
