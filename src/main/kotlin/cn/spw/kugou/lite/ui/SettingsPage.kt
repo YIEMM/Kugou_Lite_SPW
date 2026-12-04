@@ -24,6 +24,7 @@ import cn.spw.kugou.lite.host.TrackWatcher
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.host.AmllExternalPlayback
 import cn.spw.kugou.lite.host.PreloadPolicy
+import cn.spw.kugou.lite.host.SleepTimer
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.AuthStore
@@ -85,8 +86,29 @@ fun SettingsPage() {
     var listenReportOn by remember { mutableStateOf(Settings.listenReportEnabled) }
     var listenThreshold by remember { mutableStateOf(Settings.listenReportThresholdSec) }
     var autoSign by remember { mutableStateOf(WelfareApi.autoSignIn) }
+    // T1#13 睡眠定时：本页只做「选择 + 状态显示」。
+    // 真正的计时与触发在 host/SleepTimerWiring，UI 不持有任何定时器——
+    // 页面切走后倒计时必须继续跑（否则用户离开设置页定时就失效）。
+    // 订阅方用每秒刷新的 now 让剩余时间文字跟着走，仅此而已。
+    var sleepMode by remember { mutableStateOf(SleepTimer.mode) }
+    // 每秒自增一次，唯一作用是触发重组让剩余时间文字刷新。
+    // 用自增计数而不是把 now 存进 state：后者每秒都让 remember 里的值变，
+    // 语义上「我在看第几秒」比「现在几点」更贴近实际用途。
+    var sleepTick by remember { mutableStateOf(0L) }
     // 待二次确认的缓存目录变更（null = 无；存储层文档要求迁移/删除二选一后才落盘）
     var dirConfirm by remember { mutableStateOf<DirChange?>(null) }
+
+    // T1#13 睡眠定时：设置页存活期间每秒刷新一次剩余时间。
+    // 定时本身跑在 host/SleepTimerWiring 的调度线程上，这个 effect 只负责
+    // 「让文字动起来」——离开设置页它会被取消，倒计时丝毫不受影响。
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1_000L)
+            // 到点后状态机会自己归 Off，这里同步回 UI 的镜像值
+            sleepMode = SleepTimer.mode
+            sleepTick++
+        }
+    }
 
     // 首次进入时算一次缓存占用（可能较慢，放后台）
     LaunchedEffect(Unit) {
@@ -284,6 +306,36 @@ fun SettingsPage() {
                         Diag.info("[settings] 音质切换为 ${q.label}")
                     },
                     trailing = { if (quality == q) Text3("✓", color = c.text) },
+                )
+            }
+        }
+
+        // 睡眠定时：三态互斥选项。选中即为「设置」（重置覆盖旧态），
+        // 未选中项点一下直接生效，不需要额外的「确定」按钮。
+        // 遍历用 for 而不是 forEach：SaltSettingRow 是 @Composable，
+        // 内联在 for 里编译器能推断为可组合上下文；包成 forEach 的
+        // lambda 是普通函数类型，会报「@Composable 不在可组合上下文」。
+        SaltCard(Modifier.fillMaxWidth()) {
+            for (opt in sleepTimerOptions) {
+                // sleepTick 每秒自增，读它让本行参与重组（Compose 会追踪读取的
+                // state）；remaining 才是真正要显示的剩余毫秒。
+                val remaining = if (sleepTick >= 0L) SleepTimer.remainingMillis() else 0L
+                SaltSettingRow(
+                    opt.label,
+                    subtitle = if (sleepTimerKindMatches(opt.mode, sleepMode)) {
+                        sleepTimerStatusText(sleepMode, remaining)
+                    } else {
+                        opt.hint
+                    },
+                    onClick = {
+                        applySleepTimerOption(opt.mode)
+                        sleepMode = SleepTimer.mode
+                    },
+                    trailing = {
+                        if (sleepTimerKindMatches(opt.mode, sleepMode)) {
+                            Text3(sleepTimerTrailingText(sleepMode, remaining), color = c.text)
+                        }
+                    },
                 )
             }
         }

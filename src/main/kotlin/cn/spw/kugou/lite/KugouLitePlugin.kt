@@ -26,6 +26,10 @@ import cn.spw.kugou.lite.ui.PageNav
 class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
 
     override fun start() {
+        // T1#13 睡眠定时：调度器跟着插件生命周期起停。放在 start() 最前面，
+        // 因为它是纯内存定时（不依赖登录态、宿主权限、sidecar），
+        // 后面任何一步失败都不该连带让「到点暂停」失效。
+        runCatching { cn.spw.kugou.lite.host.SleepTimerWiring.start() }
         Diag.info("=== start ===")
         runCatching {
             Diag.info("pluginId=${pluginContext.pluginId}")
@@ -212,6 +216,9 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // 必须停掉切歌监听：它是 daemon 线程，插件停止后仍会按 700ms 轮询，
         // 直到宿主进程退出（N18 附带问题 / BUG-31 家族）。
         runCatching { cn.spw.kugou.lite.host.TrackWatcher.stop() }
+        // T1#13 睡眠定时：调度线程同样是 daemon，且必须顺带清空状态——
+        // 否则下次注入会带着上一次的倒计时，用户一打开插件就被莫名暂停。
+        runCatching { cn.spw.kugou.lite.host.SleepTimerWiring.stop() }
         ApiExec.shutdown()
         SidecarManager.stop()
         PageNav.reset()

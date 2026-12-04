@@ -115,6 +115,155 @@ fun startupTabOptionFor(raw: String?): StartupTabOption? {
         ?: if (key == "discover") startupTabOptions.first { it.raw == "home" } else null
 }
 
+// ============================================================ 睡眠定时选项（纯数据，可测）
+
+/**
+ * 睡眠定时选择器的一个选项。
+ *
+ * [mode] 是本插件状态机的内部状态（SleepTimerMode.Off / Countdown 占位 /
+ * AfterCurrentTrack / AfterCurrentQueue）；[label] 是行标题，[hint] 是
+ * 未选中时右侧的说明文字。
+ */
+data class SleepTimerOption(
+    val mode: cn.spw.kugou.lite.host.SleepTimerMode,
+    val label: String,
+    val hint: String,
+)
+
+/**
+ * 睡眠定时可选项（顺序即渲染顺序）。
+ *
+ * ## 为什么 Countdown 只用一条 30 分钟，没有 15/45/60 一堆
+ *
+ * 上游 md3 用拨盘做「任意分钟」，宿主设置页这边没有拨盘可用，只放一排数字
+ * 会让卡片膨胀。取舍：**只给一个常用档（30 分钟）+ 关闭 + 两个播完即停**，
+ * 其余常见时长（15/45/60）用同一入口重复点击即可调整——用户真正想要的是
+ * 「今晚别放一整夜」，而不是精确到分钟。
+ *
+ * 三个 mode 互斥，选中项在 UI 上显示当前剩余时间（见 SettingsPage）。
+ */
+val sleepTimerOptions: List<SleepTimerOption> = listOf(
+    SleepTimerOption(
+        cn.spw.kugou.lite.host.SleepTimerMode.Off,
+        "关闭",
+        "不自动暂停",
+    ),
+    SleepTimerOption(
+        cn.spw.kugou.lite.host.SleepTimerMode.Countdown(0L),
+        "30 分钟后",
+        "从点下这一刻开始计时",
+    ),
+    SleepTimerOption(
+        cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentTrack,
+        "播完当前歌曲后",
+        "这一首唱完就暂停",
+    ),
+    SleepTimerOption(
+        cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentQueue,
+        "播完当前队列后",
+        "整个播放队列放完才暂停",
+    ),
+)
+
+/** 睡眠定时选项的默认倒计时分钟数（点「30 分钟后」时用）。 */
+internal const val SLEEP_TIMER_DEFAULT_MINUTES = 30
+
+/**
+ * 选项 → 应用动作。放在这里而不是 SettingsPage：它是纯映射逻辑，可单测，
+ * 且 UI 层只负责回调，便于把「点哪一项等于设什么」锁进测试。
+ *
+ * [nowMillis] 由调用方传入（UI 用 System.currentTimeMillis()），
+ * 状态机自身不读时钟的约定不被这里破坏。
+ */
+internal fun applySleepTimerOption(
+    mode: cn.spw.kugou.lite.host.SleepTimerMode,
+    nowMillis: Long = System.currentTimeMillis(),
+) {
+    when (mode) {
+        cn.spw.kugou.lite.host.SleepTimerMode.Off ->
+            cn.spw.kugou.lite.host.SleepTimer.cancel()
+        is cn.spw.kugou.lite.host.SleepTimerMode.Countdown ->
+            cn.spw.kugou.lite.host.SleepTimer.setCountdown(SLEEP_TIMER_DEFAULT_MINUTES, nowMillis)
+        cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentTrack ->
+            cn.spw.kugou.lite.host.SleepTimer.setAfterTrack()
+        cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentQueue ->
+            cn.spw.kugou.lite.host.SleepTimer.setAfterQueue()
+    }
+}
+
+/**
+ * 选项与当前状态是否属于同一「种类」。
+ *
+ * ## 为什么不能直接用 `==`
+ *
+ * 倒计时是 data class Countdown(deadlineMillis)：选项表里的占位值
+ * Countdown(0L) 与真实状态的 Countdown(now+30min) **结构上永不相等**，
+ * 用 == 会导致「点了 30 分钟那一行却没有任何一行高亮」。
+ * 睡眠定时的语义是「种类」（关闭/倒计时/播完本曲/播完队列），
+ * 所以按种类匹配，deadline 不参与。
+ */
+internal fun sleepTimerKindMatches(
+    option: cn.spw.kugou.lite.host.SleepTimerMode,
+    current: cn.spw.kugou.lite.host.SleepTimerMode,
+): Boolean = when (option) {
+    cn.spw.kugou.lite.host.SleepTimerMode.Off ->
+        current === cn.spw.kugou.lite.host.SleepTimerMode.Off
+    is cn.spw.kugou.lite.host.SleepTimerMode.Countdown ->
+        current is cn.spw.kugou.lite.host.SleepTimerMode.Countdown
+    cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentTrack ->
+        current === cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentTrack
+    cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentQueue ->
+        current === cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentQueue
+}
+
+/**
+ * 剩余毫秒 → MM:SS。
+ *
+ * 与状态机内部同一条规则（向上取整、负数钳 0），但**重复实现**是刻意的：
+ * UI 层拿到的是「上一次刷新时快照下来的剩余」，不是状态机内部时钟，
+ * 两者混用会让显示依赖状态机被读的时刻，测试也就不好断言了。
+ */
+internal fun formatSleepRemaining(millis: Long): String {
+    val left = if (millis > 0) millis else 0L
+    val totalSec = (left + 999L) / 1000L
+    val minutes = totalSec / 60L
+    val seconds = totalSec % 60L
+    return (if (minutes < 10) "0" else "") + minutes + ":" + (if (seconds < 10) "0" else "") + seconds
+}
+
+/**
+ * 选中项的整行说明（subtitle）。
+ *
+ * [remainingMillis] 由 UI 每秒刷新后传入；非倒计时状态下用不到，
+ * 传 0 即可。
+ */
+internal fun sleepTimerStatusText(
+    mode: cn.spw.kugou.lite.host.SleepTimerMode,
+    remainingMillis: Long,
+): String = when (mode) {
+    cn.spw.kugou.lite.host.SleepTimerMode.Off -> "定时关闭：未启用"
+    is cn.spw.kugou.lite.host.SleepTimerMode.Countdown ->
+        "定时关闭：" + formatSleepRemaining(remainingMillis) + " 后"
+    cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentTrack -> "定时关闭：播完当前歌曲后"
+    cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentQueue -> "定时关闭：播完当前队列后"
+}
+
+/**
+ * 选中项右侧的尾随文字。
+ *
+ * 关闭态显示勾选符号（跟音质选择器一致的选中标记）；倒计时显示剩余时间，
+ * 让用户不用展开也知道还剩多久；两个「播完即停」态显示固定的短标签。
+ */
+internal fun sleepTimerTrailingText(
+    mode: cn.spw.kugou.lite.host.SleepTimerMode,
+    remainingMillis: Long,
+): String = when (mode) {
+    cn.spw.kugou.lite.host.SleepTimerMode.Off -> "✓"
+    is cn.spw.kugou.lite.host.SleepTimerMode.Countdown -> formatSleepRemaining(remainingMillis)
+    cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentTrack -> "本曲"
+    cn.spw.kugou.lite.host.SleepTimerMode.AfterCurrentQueue -> "队列"
+}
+
 // ============================================================ 缓存目录流程（纯函数，可测）
 
 /**

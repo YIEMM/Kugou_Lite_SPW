@@ -340,6 +340,10 @@ object TrackWatcher {
     private fun pollOnce() {
         val currentId = readCurrentTrackId() ?: return
         if (!currentId.startsWith(ID_PREFIX)) {
+            // T1#13 睡眠定时：切到非酷狗曲目（本地文件）同样是「切歌」——
+            // 「播完当前歌曲后暂停」必须对这种切换也响应，否则用户播完酷狗
+            // 的歌、宿主机自动接着放本地文件时，定时就永远等不到事件。
+            runCatching { SleepTimerWiring.onTrackChanged(currentId) }
             // ⑥本地文件残留修复：播非酷歌曲目（本地文件）时，没有任何路径会调
             // AmllExternalPlayback.clear()，而 getSnapshot 的 updatedAtNanos 此前每次
             // 读取现取 → 15s 过期判定永不触发 → AMLL 外部模式卡死在上一首酷狗歌。
@@ -382,6 +386,13 @@ object TrackWatcher {
             // 「已处理」，之后 currentId == previous 永远早退 → 整首静音，
             // 只能等下一首才能恢复。现在不标记，下一次轮询还会再试。
             Diag.warn(TAG, "切到未知曲目 $currentId（不在已登记队列里，稍后重试）")
+            // T1#13 睡眠定时：「播完当前队列」的判定点。
+            // 同一处分支承担两个用途是笔交易——「未知曲目」既可能是队列真的
+            // 播完了，也可能是宿主切到酷狗之外的来源。两者对用户都等于
+            // 「这个队列不用再放了」，暂停是想要的结果；误判的代价只是提前
+            // 停了歌，而漏判的代价是整夜不停（更糟）。
+            // 注意只播报不 return：本分支之后仍要按未知曲目原样早退。
+            runCatching { SleepTimerWiring.onQueueEnded() }
             return
         }
         // G6（A-1）：元信息补登提到「同一曲目」早退**之前**，且每轮幂等覆盖。
@@ -440,6 +451,14 @@ object TrackWatcher {
         // 记录当前曲目：markCurrent 已提前到同曲早退之前（本轮上方），此处不再重复。
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")
+
+        // T1#13 睡眠定时：「播完当前歌曲后暂停」靠这个切歌事件触发。
+        // 用切歌当「播完」的代理是**降级方案**——宿主没有播放完成回调
+        //（核实结论见 SleepTimer 类文档）。取巧但成立的依据：一条曲目只有在
+        // 播到结尾并被下一首取代时才会让 currentId 变，中途拖动/暂停都不会。
+        // 已知偏差：用户手动点下一首也会被当成「播完了」→ 提前暂停。这是
+        // 该降级方案的固有代价，报告里写明；换来的是不反射猜宿主新 API。
+        runCatching { SleepTimerWiring.onTrackChanged(currentId) }
 
         // G15：切歌重置位置基准——上一首的位置对新歌无意义，留着会把
         // 「旧曲末尾→新曲开头」算成负增量（截 0，无害）或拖动跨曲灌时长。
