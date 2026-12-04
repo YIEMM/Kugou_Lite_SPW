@@ -27,10 +27,13 @@ plugins {
 dependencyResolutionManagement {
     repositories {
         mavenLocal()
+        // mavenCentral 必须排在阿里云镜像之前：io.github.moriafly:salt-ui:3.1.0
+        // 在 maven.aliyun.com 上尚未同步（404 会被缓存），导致 kapt 解析失败。
+        // 阿里云镜像降为兜底。
+        mavenCentral()
         maven("https://dl.google.com/dl/android/maven2")
         maven("https://maven.aliyun.com/repository/google")
         maven("https://maven.aliyun.com/repository/central")
-        mavenCentral()
         maven("https://jitpack.io")
     }
 }

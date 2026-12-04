@@ -9,7 +9,7 @@ plugins {
     id("org.jetbrains.kotlin.kapt")
     alias(libs.plugins.jetbrainsKotlinJvm)
     alias(libs.plugins.compose.compiler)
-    id("com.xuncorp.spw.workshop") version "0.1.0-dev23"
+    id("com.xuncorp.spw.workshop") version "0.1.0-dev25"
 }
 
 group = "cn.spw.kugou"
@@ -38,6 +38,17 @@ dependencies {
     compileOnly(libs.compose.ui)
     compileOnly(libs.compose.foundation)
     compileOnly(kotlin("stdlib"))
+
+    // SaltUI 由宿主运行时提供，同样 compileOnly。
+    //
+    // 2026-12-04 宿主 1.20.0 升级的教训：此前没有这个依赖，靠 HostSalt 里 537 行
+    // 反射 + 手写签名常量去凑 com.moriafly.salt.ui.* 的入口。宿主换了 salt-ui 版本后
+    // @Composable 入口名从「统一码位 U+037F」变成「源名-valueclass哈希」
+    // （Card-T042LqI / Text--4IGK_g），反射全部失配，插件 UI 整块不注入。
+    //
+    // 直接编译调用后，方法名在编译期就锁死，不匹配会在类加载期直接
+    // NoSuchMethodError，而不是运行到组合期才静默失败。
+    compileOnly(libs.salt.ui)
 
     // ASM 是插件自己的依赖，要打包进 lib/
     implementation("org.ow2.asm:asm:9.10.1")

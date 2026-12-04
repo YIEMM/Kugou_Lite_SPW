@@ -748,6 +748,19 @@ private const val QUEUE_FILL_AHEAD = 3
      * 最多 [TRACK_START_MAX_DELAYED_PLAYS] 次，间隔递增（400ms → 800ms）。
      * 补完仍不播说明宿主真出问题，继续打扰只会制造更多杂音。
      */
+    /**
+     * 问宿主「现在在不在播放」。
+     *
+     * 宿主 1.20.0 起有 `WorkshopApi.playback.isPlaying()`（@SinceApi 1.20.0 / dev24）。
+     * 老宿主没有这个方法 —— 但那不是问题：插件编译期已依赖 dev25，方法一定存在；
+     * 真正的风险是宿主运行时版本更老、抛 AbstractMethodError/NoSuchMethodError，
+     * 所以这里 runCatching 兜住，返回 null 表示「状态未知」，由 [shouldDelayedPlay]
+     * 按「未知则补」处理，不会因为查不到就放弃补 play。
+     */
+    private fun queryIsPlaying(): Boolean? = runCatching {
+        com.xuncorp.spw.workshop.api.WorkshopApi.playback.isPlaying()
+    }.getOrNull()
+
     private fun scheduleDelayedPlay(ctrl: Any, song: Song, trackId: String, action: TrackStartPolicy.Action) {
         if (!trackStartNeedsDelayedPlay(action)) return
         val play = playMethod ?: return
@@ -756,15 +769,20 @@ private const val QUEUE_FILL_AHEAD = 3
             val scheduledFor = trackId
             try {
                 delayedPlayExecutor.schedule({
-                    // 补 play 前确认仍是同一首：用户可能已经切走了，
-                    // 对旧曲目补 play 会把新歌打断（比不补更糟）。
-                    if (TrackWatcher.currentTrackId() == scheduledFor) {
-                        runCatching { play.invoke(ctrl) }
-                            .onSuccess { Diag.info(TAG, "延迟补 play（第 ${i + 1} 次，${delayMs}ms）「${song.title}」") }
-                            .onFailure { Diag.warn(TAG, "延迟补 play 失败「${song.title}」：${it.message}") }
-                    } else {
-                        Diag.info(TAG, "延迟补 play 取消（已切歌）「${song.title}」")
+                    // 补之前先确认「要不要补」：已切歌不补、宿主已在播不补、
+                    // 未播或状态未知才补。详见 [shouldDelayedPlay]。
+                    val sameTrack = TrackWatcher.currentTrackId() == scheduledFor
+                    if (!shouldDelayedPlay(isPlaying = queryIsPlaying(), sameTrack = sameTrack)) {
+                        if (!sameTrack) {
+                            Diag.info(TAG, "延迟补 play 取消（已切歌）「${song.title}」")
+                        } else {
+                            Diag.info(TAG, "延迟补 play 跳过（宿主已在播放）「${song.title}」")
+                        }
+                        return@schedule
                     }
+                    runCatching { play.invoke(ctrl) }
+                        .onSuccess { Diag.info(TAG, "延迟补 play（第 ${i + 1} 次，${delayMs}ms）「${song.title}」") }
+                        .onFailure { Diag.warn(TAG, "延迟补 play 失败「${song.title}」：${it.message}") }
                 }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (e: Exception) {
                 Diag.warn(TAG, "调度延迟补 play 失败「${song.title}」：${e.message}")
