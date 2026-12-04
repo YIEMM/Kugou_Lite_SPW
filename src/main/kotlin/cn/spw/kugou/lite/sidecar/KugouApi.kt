@@ -734,8 +734,45 @@ object KugouApi {
      * @param artistId 酷狗内部 author_id（搜索结果 `Singers[].id`）
      * @param sort `hot` = 按热度，其它值按时间
      */
-    fun artistSongs(artistId: String, page: Int = 1, pageSize: Int = 30, sort: String = "hot"): List<Song> {
-        if (artistId.isBlank()) return emptyList()
+    fun artistSongs(artistId: String, page: Int = 1, pageSize: Int = 30, sort: String = "hot"): List<Song> =
+        artistSongPage(artistId, page, pageSize, sort).songs
+
+    /**
+     * 歌手单曲的一页，**额外带服务端声明的总数**（P1 歌手页拉全）。
+     *
+     * ## 为什么不能只看 [artistSongs] 的 List
+     *
+     * 原方法只返回 `List<Song>`，调用方拿到 30 首后**无从判断是否还有更多**：
+     * 不知道 total，就只能靠「本页是否 == pageSize」猜。于是歌手页永远停在
+     * 第一页的 30 首（用户以为歌手只有这么多歌）。
+     *
+     * ## total 从哪来（三个位置都要试）
+     *
+     * `/artist/audios` 实测把 `data` 直接给成**数组**，总数不在数组里。不同
+     * 上游版本/参数下也可能返回对象形态，所以按常见命名依次探测：
+     *
+     * - `data.total` / `data.total_count`
+     * - 顶层 `total`（`/artist/albums` 就是这种）
+     *
+     * 全都没有时返回 0（= 未知），调用方退化成「本页是否拉满」的保守判据。
+     *
+     * ## 为什么返回体不塞进 [SongPage]
+     *
+     * [SongPage] 的 `total` / `rawCount` 语义是为歌单的「屏蔽占位」设计的，
+     * 混用会让后来人以为这里也有同一套位置语义。单独一个类型更清楚。
+     *
+     * @param artistId 酷狗内部 author_id
+     * @param page 页码（从 1 开始）
+     * @param pageSize 每页条数
+     * @param sort `hot` = 按热度，其它值按时间
+     */
+    fun artistSongPage(
+        artistId: String,
+        page: Int = 1,
+        pageSize: Int = 30,
+        sort: String = "hot",
+    ): ArtistSongPage {
+        if (artistId.isBlank()) return ArtistSongPage(emptyList(), 0)
         val json = get(
             "/artist/audios",
             mapOf(
@@ -744,18 +781,40 @@ object KugouApi {
                 "pagesize" to pageSize.toString(),
                 "sort" to sort,
             ),
-        ) ?: return emptyList()
+        ) ?: return ArtistSongPage(emptyList(), 0, failed = true)
 
         // data 可能是数组，也可能包在 songs/info 里
         val list = JsonLite.asArray(JsonLite.dig(json, "data"))
             ?: JsonLite.asArray(JsonLite.dig(json, "data", "songs"))
             ?: JsonLite.asArray(JsonLite.dig(json, "data", "info"))
-            ?: return emptyList()
+            ?: return ArtistSongPage(emptyList(), 0, failed = json != null)
 
         val songs = list.mapNotNull { parseSong(it) }
-        Diag.info(TAG, "歌手 $artistId → ${songs.size} 首")
-        return songs
+        // 三个候选位置依次探测；都取不到就是 0（未知），不要编一个假总数。
+        // data 在实测响应里是**数组**，asObject 会拿到 null —— 必须判空再用。
+        // 用 firstPositiveIntOrZeroSkips 而不是 firstInt：占位 0 会挡住后面的真值。
+        val dataObj = JsonLite.asObject(JsonLite.dig(json, "data"))
+        val fromData = if (dataObj != null) firstPositiveIntOrZeroSkips(dataObj, "total", "total_count") else 0
+        val total = fromData.takeIf { it > 0 }
+            ?: JsonLite.asInt(JsonLite.dig(json, "total")).takeIf { it > 0 }
+            ?: 0
+        Diag.info(
+            TAG,
+            "歌手 $artistId 第 $page 页 → ${songs.size} 首（原始 ${list.size}，总数 ${if (total > 0) total else "未知"}）",
+        )
+        return ArtistSongPage(songs = songs, total = total, rawCount = list.size)
     }
+
+    /** 歌手单曲一页的结果（见 [artistSongPage]）。 */
+    data class ArtistSongPage(
+        val songs: List<Song>,
+        /** 服务端声明的总数；**0 = 未知**（该接口多数情况下不返回总数）。 */
+        val total: Int,
+        /** 本页原始条目数（含无法解析的条目），用于诊断。 */
+        val rawCount: Int = songs.size,
+        /** 请求链路是否失败（与「成功但空列表」区分，见 [SongPage.failed]）。 */
+        val failed: Boolean = false,
+    )
 
     // ---------------------------------------------------------------- 歌单 / 榜单 / 推荐
 
@@ -1260,19 +1319,59 @@ object KugouApi {
      * 早期实现只读 `data.info`（那是**榜单列表**用的字段，不是歌曲），
      * 所以永远拿到空列表，导致「排行榜内列表无法点击」。
      */
-    fun rankSongs(rankId: String, page: Int = 1, pageSize: Int = 50): List<Song> {
+    fun rankSongs(rankId: String, page: Int = 1, pageSize: Int = 50): List<Song> =
+        rankSongPage(rankId, page, pageSize).songs
+
+    /**
+     * 榜单歌曲的一页 —— 额外返回**原始条数**与**服务端声明的总数**（供分页判定）。
+     *
+     * ## 为什么要单独一个方法（P1 榜单拉全）
+     *
+     * [rankSongs] 只回 `List<Song>`，调用方拿不到两件对分页很关键的信息：
+     *
+     * 1. **原始条数**：列表里可能有版权屏蔽占位（`{"fileid":95,"shield":1}`），
+     *    解析时被丢弃。于是「请求 50 条只解析出 47 首」是常态；若用解析后的
+     *    条数判断「不满页 → 到底」，第 48 首之后的歌就永远拉不到（歌单侧
+     *    同一个坑见 [SongPage.rawCount] 的注释）。
+     * 2. **总数**：有的话分页判定最准。
+     *
+     * ## total 字段是**探测**出来的，不是假设
+     *
+     * 实测上游 `/openapi/kmr/v2/rank/audio` 的 `data` 下主要是歌曲数组
+     * （`songlist`/`list`/`songs`），未见列表接口那种 `list_info.count`。
+     * 但不同端/不同榜单版本可能带 `data.total`/`total_songs`，所以这里按
+     * 「有就用、没有就是 0」的方式取：**取不到不臆造**，调用方会退回
+     * 「满页续拉」的判据。字段名实测记录见 `RankPagingTest` 与交付报告。
+     */
+    fun rankSongPage(rankId: String, page: Int = 1, pageSize: Int = 50): SongPage {
         val json = get(
             "/rank/audio",
             mapOf("rankid" to rankId, "page" to page.toString(), "pagesize" to pageSize.toString()),
-        ) ?: return emptyList()
+        ) ?: return SongPage(emptyList(), 0, 0, failed = true)
 
         val candidates = listOf("songlist", "list", "songs", "info")
         val list = candidates.firstNotNullOfOrNull { JsonLite.asArray(JsonLite.dig(json, "data", it)) }
-            ?: return emptyList()
+            ?: return SongPage(emptyList(), 0, 0, failed = true)
 
+        val rawCount = list.size
         val songs = list.mapNotNull { parseSong(it) }
-        Diag.info(TAG, "榜单 $rankId → ${songs.size} 首")
-        return songs
+        // 总数探测：先看 data 下的 total/total_songs，再看 list_info.count（少数版本会带）。
+        // 取不到就是 0 —— 不猜、不兜底成 rawCount（那会把「未知」伪装成「已知」，
+        // 分页会当场停在第 1 页）。
+        val total = firstInt(
+            JsonLite.asObject(JsonLite.dig(json, "data", "list_info")).orEmpty(),
+            "count",
+            "song_count",
+        ).takeIf { it > 0 }
+            ?: firstInt(JsonLite.asObject(JsonLite.dig(json, "data")).orEmpty(), "total", "total_songs")
+        val dropped = (rawCount - songs.size).coerceAtLeast(0)
+        Diag.info(
+            TAG,
+            "榜单 $rankId 第 $page 页 → 解析 ${songs.size} 首" +
+                if (dropped > 0) "（原始 $rawCount 条，$dropped 条被屏蔽/无效已跳过）" else "（原始 $rawCount 条）" +
+                "，声明总数 $total",
+        )
+        return SongPage(songs, total, rawCount, dropped)
     }
 
     /**

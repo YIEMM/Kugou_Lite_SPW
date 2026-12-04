@@ -48,7 +48,11 @@ internal const val FM_REFILL_THRESHOLD = 2
  * <p>榜单 / 每日推荐 / 发现区块本来就是一次性列表，没有分页，返回 false。</p>
  */
 internal fun supportsAutoExtend(type: String): Boolean =
-    type == "playlist" || type == "square" || type == "album"
+    // 榜单（P1 拉全）现在也有分页了：`/rank/audio` 支持 page/pagesize，
+    // 详情页会循环追加到 RANK_TOP_CAP。所以它和歌单一样需要「播完一页继续拉」。
+    // 早期这里不含 rank 是因为当时榜单只拉一页（没有下一页可续），
+    // 修好分页之后那个前提不再成立。
+    type == "playlist" || type == "square" || type == "album" || type == "rank"
 
 /**
  * 翻完第 [pageNo] 页后，是否还有下一页。

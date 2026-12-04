@@ -99,7 +99,10 @@ class QueueExtendTest {
         assertTrue(supportsAutoExtend("square"), "广场歌单同样分页")
         assertTrue(supportsAutoExtend("album"), "专辑也走 requestNextPage")
 
-        assertFalse(supportsAutoExtend("rank"), "榜单一次性返回，没有下一页")
+        // 榜单以前只拉一页（pagesize=50），所以这里断言过 false。
+        // P1 拉全之后榜单也有分页了（/rank/audio 支持 page/pagesize，
+        // 详情页循环追加到 RANK_TOP_CAP），前提变了，断言随之改为 true。
+        assertTrue(supportsAutoExtend("rank"), "榜单现在分页拉全，播完一页要续拉")
         assertFalse(supportsAutoExtend("daily"), "每日推荐没有分页")
         assertFalse(supportsAutoExtend("discover"), "发现区块没有分页")
         assertFalse(supportsAutoExtend(""))

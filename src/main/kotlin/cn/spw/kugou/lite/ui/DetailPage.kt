@@ -100,6 +100,18 @@ fun DetailPage() {
     /** 点无版权歌曲时的提示文案（显示成一条横幅）。 */
     var playNotice by remember { mutableStateOf("") }
     /**
+     * 榜单拉取上限（P1 TOP500）。
+     *
+     * 由列表页传来的 `songcount` 推导（[rankSongsCap]）：TOP100 只拉到 100 首就够，
+     * 不必为了 500 白拉空页；未知时才按 [RANK_TOP_CAP] 兜底。
+     * 非榜单详情页这个值不参与任何判定。
+     */
+    var rankCap by remember { mutableStateOf(RANK_TOP_CAP) }
+    /** 榜单服务端声明的总数（0 = 该榜单响应里没有这个字段，退回「满页续拉」）。 */
+    var rankServerTotal by remember { mutableStateOf(0) }
+    /** 榜单首页的**原始**条数（含屏蔽占位），用于「满页 → 还有下一页」的判定。 */
+    var rankFirstRawCount by remember { mutableStateOf(0) }
+    /**
      * 已探测到的无版权曲目：`hash → true`。
      *
      * 判定只认**实际取流结果**（`media_privilege` 与可播性无关，实测反证见
@@ -136,8 +148,25 @@ fun DetailPage() {
         serverTotal = 0
         firstPageRawCount = 0
         droppedTotal = 0
+        // 榜单上限按列表页声明的曲目数推导（见 rankSongsCap 的注释）。
+        // 声明数未知（0）时退回 RANK_TOP_CAP，也就是 TOP500 的最大规模。
+        rankCap = rankSongsCap(declaredCount)
+        rankServerTotal = 0
+        rankFirstRawCount = 0
         when (type) {
-            "rank" -> songs.load { KugouApi.rankSongs(rankId) }
+            // 榜单只拉首屏一页，剩下的交给下方 rankRequestNextPage 循环追加。
+            // 不能用 ALL_AT_ONCE_PAGE_SIZE：榜单接口的安全 pagesize 没有实测过，
+            // 沿用 rankSongs 的既有默认值才能保证行为不回归。
+            "rank" -> songs.load {
+                val p = KugouApi.rankSongPage(rankId, page = 1, pageSize = RANK_PAGE_SIZE)
+                // 失败必须显式报错：空列表会被渲染成「暂无歌曲」，
+                // 用户会以为榜单真的没歌（与歌单/专辑同一条 BUG-03 教训）。
+                if (p.failed) error(LOAD_FAILED_MESSAGE)
+                // 分页记账：用**原始**条数（含屏蔽占位），否则会提前判定到底
+                rankServerTotal = p.total
+                rankFirstRawCount = p.rawCount
+                p.songs
+            }
             "album" -> songs.load {
                 val p = KugouApi.albumSongPage(albumId, page = 1, pageSize = ALL_AT_ONCE_PAGE_SIZE)
                 // 接口失败必须显式报错：否则空列表会被渲染成「暂无歌曲」，
@@ -226,6 +255,17 @@ fun DetailPage() {
                 )
                 // 专辑没有屏蔽占位问题，按已解析条数判断
                 "album" -> hasMorePages(s.value.size, total)
+                // 榜单：服务端没有可信 total，只能按「本页是否满页」+ 上限判断。
+                // 首屏这一页就是 lastBatchSize，后面每页由 rankRequestNextPage 再判一次。
+                "rank" -> rankSongsHasMore(
+                    loadedCount = s.value.size,
+                    pageSize = RANK_PAGE_SIZE,
+                    // 用原始条数而非解析条数：屏蔽占位会让解析结果少几首，
+                    // 拿它判满页会误判成「到底」（详见 KugouApi.SongPage.rawCount）。
+                    lastBatchSize = if (rankFirstRawCount > 0) rankFirstRawCount else s.value.size,
+                    cap = rankCap,
+                    serverTotal = rankServerTotal,
+                )
                 else -> false
             }
         }
@@ -237,8 +277,93 @@ fun DetailPage() {
      * 自动续拉由 [TrackWatcher] 在「队列快播完」时回调，跑在监听线程上；
      * 所以这里自己负责防重入（[loadingMore]）。
      */
+
+    /**
+     * 榜单「一次拉全」：拉下一页并追加，拉到 [rankCap] 或拉不动为止。
+     *
+     * ## 为什么要专门一套（P1 TOP500）
+     *
+     * 榜单详情以前只调一次 `rankSongs(rankId)`（默认 pagesize=50），于是
+     * TOP500 这类榜单永远只显示前 50 首，用户看到的就是「榜单少了 450 首」。
+     *
+     * 与歌单/搜索的差异（也是不能直接复用的原因）：
+     * - **没有可信 total**：`/rank/audio` 的 `data` 下只有歌曲数组，
+     *   没有列表接口那种 `list_info.count`，所以只能按「满页 → 还有下一页」推进；
+     * - **有天然上限**：榜单是有限长度的（TOP500 = 500），攒够上限就停，
+     *   顺序拉取的页数因此有界（500/50 = 最多 10 页）。
+     *
+     * ## 失败与去重
+     *
+     * - 失败**不丢已加载部分**：只停下并记日志，已经拉到的歌继续显示；
+     * - 按 hash/albumAudioId 去重：服务端分页窗口在边界可能重叠，
+     *   重复项会让列表「跳一下」并打断滚动位置，所以绝不重复追加。
+     *
+     * 追加是**只在尾部增长**（前缀不变），宿主滚动容器因此能保持滚动位置。
+     */
+    fun rankRequestNextPage() {
+        if (loadingMore || !hasMore) return
+        loadingMore = true
+        val next = page + 1
+        cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = { res ->
+            val pageData = res.getOrNull()
+            // 失败判定要**同时**看异常和 failed 标志：
+            // rankSongPage 在「有响应但解析不出数组 / 请求失败」时返回的是
+            // SongPage(failed = true) 而不是抛异常。只判 null 的话失败页会被当成
+            // 空批继续推进页码，看起来像「拉完了」，实际是静默丢数据（BUG-03 同类）。
+            if (pageData == null || pageData.failed) {
+                // 失败：保留已加载部分，只停下并留下可诊断的日志（R22）
+                loadingMore = false
+                hasMore = false
+                Diag.warn(
+                    "[detail] 榜单 ${rankId} 第 $next 页失败，保留已加载 ${allSongs.size} 首：" +
+                        (res.exceptionOrNull()?.message ?: "接口未返回曲目数组"),
+                )
+                return@run
+            }
+            val batch = pageData.songs
+            page = next
+            // 总数只在「还没拿到过」时采纳（与歌单一致：后续页的计数字段不总可靠）
+            if (rankServerTotal <= 0 && pageData.total > 0) rankServerTotal = pageData.total
+            // 去重：同一首（按 hash，空则退回 albumAudioId）只保留首次出现
+            val existingKeys = allSongs.map { s -> s.hash.ifBlank { s.albumAudioId } }.toHashSet()
+            val fresh = batch.filter { s ->
+                val key = s.hash.ifBlank { s.albumAudioId }
+                key.isNotBlank() && existingKeys.add(key)
+            }
+            if (fresh.isNotEmpty()) {
+                // 只在尾部追加：列表前缀不变，滚动位置不会被重置
+                allSongs = ArrayList<Song>(allSongs.size + fresh.size).apply {
+                    addAll(allSongs)
+                    addAll(fresh)
+                }
+            }
+            hasMore = rankSongsHasMore(
+                loadedCount = allSongs.size,
+                pageSize = RANK_PAGE_SIZE,
+                // 原始条数（含屏蔽占位）才是「这页是否满页」的真实依据
+                lastBatchSize = pageData.rawCount,
+                cap = rankCap,
+                serverTotal = rankServerTotal,
+            )
+            loadingMore = false
+            Diag.info(
+                "[detail] 榜单 ${rankId} 第 $next 页：本批 ${batch.size} 首（原始 ${pageData.rawCount} 条），" +
+                    "累计 ${allSongs.size}/$rankCap，声明总数 $rankServerTotal，还有更多=$hasMore",
+            )
+            // 还有就接着拉。上限保证递归深度有界（最多 rankCap/RANK_PAGE_SIZE 轮）。
+            if (hasMore) rankRequestNextPage()
+        }) {
+            KugouApi.rankSongPage(rankId, page = next, pageSize = RANK_PAGE_SIZE)
+        }
+    }
+
     fun requestNextPage() {
         if (loadingMore || !hasMore) return
+        // 榜单走单独的循环拉取（判据不同：没有可信 total，靠满页 + 上限）
+        if (type == "rank") {
+            rankRequestNextPage()
+            return
+        }
         if (type != "playlist" && type != "square" && type != "album") return
         loadingMore = true
         val next = page + 1
@@ -337,7 +462,9 @@ fun DetailPage() {
     // 首屏拉完后，如果还有剩余页就自动接着拉（用户要求一次全量加载）
     LaunchedEffect(hasMore, allSongs.size) {
         if (hasMore && allSongs.isNotEmpty() && !loadingMore &&
-            (type == "playlist" || type == "square" || type == "album")
+            // 榜单也在首屏后自动续拉：TOP500 首屏只有 50 首，其余靠这里补齐。
+            // 追加只在尾部，滚动位置由宿主容器保持（用户正在看第 1 页时不会被拽走）。
+            (type == "playlist" || type == "square" || type == "album" || type == "rank")
         ) {
             requestNextPage()
         }
@@ -362,7 +489,15 @@ fun DetailPage() {
                 PageHero(
                     coverUrl = heroCover,
                     title = title,
-                    meta = heroMeta(type, list.size, albumList.size, declaredCount, droppedTotal),
+                    meta = heroMeta(
+                        type = type,
+                        songCount = list.size,
+                        albumCount = albumList.size,
+                        declared = declaredCount,
+                        dropped = droppedTotal,
+                        rankCap = rankCap,
+                        rankLoading = loadingMore,
+                    ),
                 ) {
                     if (list.isNotEmpty()) {
                         // 播放全部：自动剔除无版权曲目（用户需求）。
@@ -436,7 +571,7 @@ fun DetailPage() {
                             onRanking = { showRankingFor.open(it) },
                         )
                         // 手动「加载更多」（与自动续拉共用同一个 requestNextPage）
-                        if (hasMore && (type == "playlist" || type == "square" || type == "album")) {
+                        if (hasMore && (type == "playlist" || type == "square" || type == "album" || type == "rank")) {
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 12.dp),
                                 horizontalArrangement = Arrangement.Center,
@@ -521,10 +656,20 @@ private fun heroMeta(
     albumCount: Int,
     declared: Int = 0,
     dropped: Int = 0,
+    rankCap: Int = 0,
+    rankLoading: Boolean = false,
 ): String {
     val base = when (type) {
         "album" -> if (songCount > 0) "专辑 · $songCount 首" else "专辑"
-        "rank" -> if (songCount > 0) "榜单 · $songCount 首" else "榜单"
+        // 榜单要显示「已加载 N/M 首」：TOP500 首屏只有 50 首，
+        // 只写「榜单 · 50 首」会让人以为榜单被截断了。上限已知时给进度，
+        // 还在后台续拉时补一句「加载中」，用户才知道列表还会继续变长。
+        "rank" -> if (songCount > 0) {
+            val progress = rankProgressText(songCount, rankCap)
+            if (rankLoading) "榜单 · $progress（加载中…）" else "榜单 · $progress"
+        } else {
+            "榜单"
+        }
         "daily" -> if (songCount > 0) "每日推荐 · $songCount 首" else "每日推荐"
         "discover" -> if (albumCount > 0) "新碟 · $albumCount 张" else if (songCount > 0) "$songCount 首" else "发现"
         else -> if (songCount > 0) "歌单 · $songCount 首" else "歌单"
