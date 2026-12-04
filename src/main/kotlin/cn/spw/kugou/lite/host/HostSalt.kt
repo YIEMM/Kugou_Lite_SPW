@@ -2,8 +2,6 @@ package cn.spw.kugou.lite.host
 
 import androidx.compose.runtime.Composer
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.style.TextOverflow
 import cn.spw.kugou.lite.diag.Diag
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import java.lang.reflect.Method
@@ -168,17 +166,9 @@ internal object HostSalt {
     // 由 validate/isAvailable 降级（R22）。原始名依据保留在注释里。
     // ------------------------------------------------------------------
 
-    /** SaltUI `Text`：`com.moriafly.salt.ui.Text.Text`，`Text.kt:101`。 */
-    private val TEXT_CLASS: String get() = obf("com.moriafly.salt.ui.Text", "Text", "androidx.compose.ui.")
 
-    /** SaltUI `Card`：`com.moriafly.salt.ui.Card.Card`，`Card.kt:57`。 */
-    private val CARD_CLASS: String get() = obf("com.moriafly.salt.ui.Card", "Card", "androidx.compose.ui.")
 
-    /** SaltUI `Item`：`com.moriafly.salt.ui.Item.Item`，`Item.kt:209`。 */
-    private val ITEM_CLASS: String get() = obf("com.moriafly.salt.ui.Item", "Item", "androidx.compose.ui.")
 
-    /** SaltUI `ItemOuterTitle`：`com.moriafly.salt.ui.ItemOuterTitle`，`ItemOuter.kt:44`。 */
-    private val OUTER_CLASS: String get() = obf("com.moriafly.salt.ui.ItemOuterTitle", "ItemOuterTitle", "androidx.compose.ui.")
 
     /**
      * 宿主二级页面外框 `com.xuncorp.voxzen.ui.screen.BasicScreenColumn`（`BasicScreen.kt:83`）。
@@ -235,88 +225,10 @@ internal object HostSalt {
     // 组件句柄。lazy：只有真正用到才解析，解析失败抛出可读异常。
     // ------------------------------------------------------------------
 
-    /**
-     * SaltUI `Text`。javap 实测 21 个业务参数：
-     * `(String, Modifier, long color, long fontSize, FontStyle, FontWeight, FontFamily,
-     * long letterSpacing, TextDecoration, TextAlign, long lineHeight, int overflow,
-     * boolean softWrap, int maxLines, int minLines, Function1 onTextLayout,
-     * TextStyle style, Composer, int changed, int defaultMask)`。
-     */
-    private val text: Method by lazy {
-        component(
-            TEXT_CLASS,
-            "java.lang.String", M, "long", "long",
-            "androidx.compose.ui.text.font.FontStyle", "androidx.compose.ui.text.font.FontWeight",
-            "androidx.compose.ui.text.font.FontFamily", "long",
-            "androidx.compose.ui.text.style.TextDecoration", "androidx.compose.ui.text.style.TextAlign",
-            "long", "int", "boolean", "int", "int", F1,
-            "androidx.compose.ui.text.TextStyle", C, "int", "int", "int",
-        )
-    }
 
-    /** `TextOverflow` 是 value class，JVM 签名是 `int`，需 `unbox-impl` 取位模式。 */
-    private val overflowUnbox: Method by lazy {
-        TextOverflow::class.java.getDeclaredMethod("unbox-impl").apply { isAccessible = true }
-    }
 
-    /**
-     * SaltUI `Card`。javap 实测：
-     * `(Modifier, Shape, long color, BorderStroke, Function3<ColumnScope>, Composer, int, int)`。
-     * 注意 **Shape 在 color 之前**（与 Material3 Card 相反，极易写错）。
-     */
-    private val card: Method by lazy {
-        component(
-            CARD_CLASS,
-            M, "androidx.compose.ui.graphics.Shape", "long",
-            "androidx.compose.foundation.BorderStroke", F3, C, "int", "int",
-        )
-    }
 
-    /**
-     * SaltUI `Item` 的完整重载。javap 实测 13 个业务参数：
-     * `(Function0 onClick, String title, Modifier, boolean showArrow, Painter leadingPainter,
-     * PaddingValues contentPadding, Color textColor, long titleColor, String subtitle,
-     * long subtitleColor, Function2 trailingContent, String leadingContent,
-     * <混淆类型>, Composer, int changed, int defaultMask, int)`。
-     * 末尾比普通入口**多一个 int**，共 3 个尾部 int。
-     */
-    private val item: Method by lazy {
-        component(
-            ITEM_CLASS,
-            F0, "java.lang.String", M, "boolean",
-            "androidx.compose.ui.graphics.painter.Painter",
-            "androidx.compose.foundation.layout.PaddingValues",
-            "androidx.compose.ui.graphics.Color", "long", "java.lang.String", "long",
-            F2, "java.lang.String", ANY, C, "int", "int", "int",
-        )
-    }
 
-    /**
-     * SaltUI `ItemOuterTitle(String, Modifier, Composer, int, int)`。
-     *
-     * `ItemOuter.kt` 里 `ItemOuterTitle`（:44）与 `ItemOuterTip`（:70）签名完全相同，
-     * 被重命名成两个不同的方法名。因此这里**不能要求唯一**，改为按入口名精确取 ——
-     * `ItemOuterTitle` 源码位置在前，重命名后仍是 U+037F。
-     * 这是本文件唯一一处「按名而非按签名」的解析。
-     */
-    private val outerTitle: Method by lazy { resolveOuterTitle(loader) }
-
-    private fun resolveOuterTitle(loader: ClassLoader): Method {
-        val type = type(loader, OUTER_CLASS)
-        val candidates = type.declaredMethods.filter {
-            JavaModifier.isStatic(it.modifiers) &&
-                it.parameterCount == 5 &&
-                it.parameterTypes[0] == String::class.java &&
-                it.parameterTypes[1] == Modifier::class.java
-        }
-        check(candidates.isNotEmpty()) { "宿主 ItemOuterTitle 签名缺失" }
-        // ItemOuterTitle 与 ItemOuterTip 同形，且在新宿主里都**未被改名**（同形函数少，
-        // Kotlin 不改写）。按源码位置选：宿主编译时同名重载会共享一个混淆类，但这两个是
-        // 不同源函数，各自保留源名。优先取名字里含 Title 的那个；都没有时退回第一个。
-        val picked = candidates.firstOrNull { it.name.contains("Title", ignoreCase = true) }
-            ?: candidates.first { isEntryIn(it.name, type.declaredMethods.map { m -> m.name }) }
-        return picked.apply { isAccessible = true }
-    }
 
     /**
      * 宿主 `BasicCaptionButton` 的 10 参重载 —— 标题栏「账户 / 刷新应用库」那一条用的就是它。
@@ -451,10 +363,8 @@ internal object HostSalt {
     /** 预检全部符号；任一缺失以异常暴露给安装层，而不是等宿主组合时才崩。 */
     fun validate() {
         val steps = listOf<Pair<String, () -> Any>>(
-            "SaltUI Text" to { text },
-            "SaltUI Card" to { card },
-            "SaltUI Item" to { item },
-            "SaltUI ItemOuterTitle" to { outerTitle },
+            // SaltUI Text / Card / Item / ItemOuterTitle 已改为 compileOnly 直接调用
+            // （见 ui/SaltUi.kt），不再需要运行时解析，因此不在此预检。
             "SaltUI BasicScreen" to { screen },
             "SaltUI BackButton" to { back },
             "宿主 BasicCaptionButton" to { captionButton },
@@ -474,7 +384,8 @@ internal object HostSalt {
 
     /** 全部符号是否齐备；安装层据此决定要不要注册 UI hook。 */
     fun isAvailable(): Boolean = try {
-        text; card; item; outerTitle; screen; back; captionButton
+        // SaltUI 四件套已改直接调用，只剩宿主内部组件仍需反射。
+        screen; back; captionButton
         true
     } catch (t: Throwable) {
         Diag.warn("[$TAG] 原生组件不可用：" + (t.message ?: t.javaClass.simpleName))
@@ -489,65 +400,9 @@ internal object HostSalt {
     // 把它编译成对应 FunctionN，原样透传即可，绝不能手工包一层。
     // ------------------------------------------------------------------
 
-    /**
-     * 画一行 Salt 文字。
-     *
-     * 只显式传 value / modifier / overflow / softWrap / maxLines / minLines，
-     * 其余走宿主默认 —— 颜色、字号、字体、字重、字距、对齐、行高、onTextLayout、style
-     * 都取自 `SaltTheme`，与设置页里的说明文字完全一致。
-     */
-    fun drawText(
-        value: String,
-        modifier: Modifier,
-        maxLines: Int,
-        overflow: TextOverflow,
-        composer: Composer,
-    ) {
-        // 显式：0=value, 1=modifier, 11=overflow, 12=softWrap, 13=maxLines, 14=minLines
-        // 默认：其余全部
-        val mask = defaults(2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16)
-        text.invoke(
-            null, value, modifier, 0L, 0L, null, null, null, 0L, null, null, 0L,
-            overflowUnbox.invoke(overflow), true, maxLines, 1, null,
-            TextStyle.Default, composer, 0, 0, mask,
-        )
-    }
 
-    /**
-     * 画 SaltUI 卡片。shape / color / border 全部走宿主默认 ——
-     * 卡片底色、圆角、描边直接取自 `SaltTheme`，明暗主题自动跟随。
-     */
-    fun drawCard(modifier: Modifier, content: Any, composer: Composer) {
-        card.invoke(null, modifier, null, 0L, null, content, composer, 0, defaults(1, 2, 3))
-    }
 
-    /**
-     * 画 SaltUI `Item` 行（标题 + 副标题 + 右箭头，整行可点）。
-     *
-     * 显式：onClick / title / modifier / subtitle（第 8 位）。
-     * 其余（showArrow 取默认 true、leadingPainter、contentPadding、textColor、
-     * titleColor、subtitleColor、trailingContent、leadingContent、末尾混淆参数）
-     * 全部走宿主默认。
-     */
-    fun drawItem(
-        title: String,
-        subtitle: String,
-        modifier: Modifier,
-        onClick: () -> Unit,
-        composer: Composer,
-    ) {
-        val explicit = defaults(0, 1, 2, 8)
-        val all = (1 shl 13) - 1
-        item.invoke(
-            null, onClick, title, modifier, true, null, null, null, 0L, subtitle,
-            0L, null, null, null, composer, 0, 0, all xor explicit,
-        )
-    }
 
-    /** 画 SaltUI `ItemOuterTitle` 分组标题。title 与 modifier 都显式，掩码 0。 */
-    fun drawOuterTitle(title: String, modifier: Modifier, composer: Composer) {
-        outerTitle.invoke(null, title, modifier, composer, 0, 0)
-    }
 
     /**
      * 用宿主 `BasicCaptionButton` 画标题栏按钮。

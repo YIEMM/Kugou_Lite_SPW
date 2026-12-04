@@ -1,3 +1,5 @@
+@file:OptIn(com.moriafly.salt.ui.UnstableSaltUiApi::class)
+
 package cn.spw.kugou.lite.ui
 
 import androidx.compose.foundation.clickable
@@ -12,6 +14,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.spw.kugou.lite.host.HostSalt
 import cn.spw.kugou.lite.host.SidebarHost
+import com.moriafly.salt.ui.Card as SaltCardImpl
+import com.moriafly.salt.ui.Item as SaltItemImpl
+import com.moriafly.salt.ui.ItemArrowType
+import com.moriafly.salt.ui.ItemOuterTitle as SaltItemOuterTitleImpl
+import com.moriafly.salt.ui.Text as SaltTextImpl
 
 /**
  * 宿主原生 Salt 控件的 `@Composable` 包装层。
@@ -55,7 +62,7 @@ fun SaltText(
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
 ) {
-    HostSalt.drawText(text, modifier, maxLines, overflow, currentComposer)
+    SaltTextImpl(text = text, modifier = modifier, maxLines = maxLines, overflow = overflow)
 }
 
 /**
@@ -69,7 +76,7 @@ fun SaltCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    HostSalt.drawCard(modifier, content, currentComposer)
+    SaltCardImpl(modifier = modifier, content = content)
 }
 
 /**
@@ -96,7 +103,7 @@ fun SaltGroupTitle(
     title: String,
     modifier: Modifier = Modifier,
 ) {
-    HostSalt.drawOuterTitle(title, modifier, currentComposer)
+    SaltItemOuterTitleImpl(text = title, modifier = modifier)
 }
 
 /**
@@ -112,7 +119,13 @@ fun SaltItem(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    HostSalt.drawItem(title, subtitle, modifier, onClick, currentComposer)
+    SaltItemImpl(
+        onClick = onClick,
+        text = title,
+        modifier = modifier,
+        sub = subtitle,
+        arrowType = ItemArrowType.Arrow,
+    )
 }
 
 /**
