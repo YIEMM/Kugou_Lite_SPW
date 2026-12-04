@@ -652,6 +652,35 @@ object KugouApi {
     }
 
     /**
+     * 判断某首歌是否已在指定歌单里（T1#1 歌单收藏按钮的幂等输入）。
+     *
+     * ## 为什么不复用 [isFavorite]
+     *
+     * [isFavorite] 只认「我喜欢」，且结果进 [favoriteCache] 单例缓存。
+     * 把别的歌单塞进同一个缓存会让爱心按钮读到错误的集合 —— 所以这里
+     * 独立按 listId 判断，**不写 favoriteCache**。
+     *
+     * ## 成本
+     *
+     * 每个歌单一次 playlistSongs(pageSize=500)。弹层是在用户主动长按后
+     * 才打开的，歌单通常个位数，可以接受；调用方应只对自建歌单调用。
+     *
+     * @return 已含返回 true；未含、未登录、请求失败一律 false（宁可漏判
+     *         一次 add，也不要在读失败时误判「已含」而拒绝用户的加入操作）
+     */
+    fun songInPlaylist(listId: String, song: Song): Boolean {
+        if (listId.isBlank()) return false
+        val target = favoriteKey(song)
+        if (target.isBlank()) return false
+        val cid = buildCollectionId(listId) ?: return false
+        val songs = runCatching { playlistSongs(cid, pageSize = 500) }.getOrDefault(emptyList())
+        return songs.any {
+            (target.isNotBlank() && it.hash.equals(target, ignoreCase = true)) ||
+                (song.mixSongId.isNotBlank() && it.mixSongId == song.mixSongId)
+        }
+    }
+
+    /**
      * 判断歌曲是否已在「我喜欢」里。
      *
      * ## 缓存（N11）
@@ -800,6 +829,84 @@ object KugouApi {
         )
         return sorted
     }
+
+    /**
+     * 新建歌单（T1#1「歌单收藏按钮转正」的配套写操作）。
+     *
+     * ## 契约（sidecar rust playlist.rs:900 handle_add 已核实）
+     *
+     * `/playlist/add` 走 GET，参数：
+     * - `name`：歌单名
+     * - `type`：0=自建。**私有歌单也用 type=0**，私密性由 `is_pri` 表达
+     *   （rust 侧 `if ptype == 0 { dm.insert("is_pri", …) }`），
+     *   所以 [private] 映射到 `is_pri=1`，绝不改 type —— 传 1 会变成
+     *   「收藏别人的歌单」，语义完全不同。
+     *
+     * 成功响应：`status=1` 且 `data.info.listid` 为新歌单 id。
+     *
+     * ## 为什么不复用 PlaylistManage.create
+     *
+     * `PlaylistManage.create` 返回三元组 (listid, gid, total_ver)，面向「歌单管理」
+     * 页面（需要 gid 与版本号做后续排序）。收藏按钮只要一个 listid；且这里
+     * 走同一个 [get] 管线，登录态判定、20028 需登录、超时兜底全部与其它
+     * 收藏写操作一致，错误文案也统一写进 [lastError] 供 UI 展示。
+     *
+     * @param name 歌单名；空白名直接失败（不发请求）
+     * @param private 是否私密歌单（映射为 `is_pri=1`）
+     * @return 新歌单 listid；失败返回 null 并写 [lastError]
+     */
+    fun createPlaylist(name: String, private: Boolean = false): String? {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            lastError = "歌单名不能为空"
+            return null
+        }
+        if (!AuthStore.isLoggedIn) {
+            lastError = "需要登录酷狗账号"
+            lastNeedsLogin = true
+            return null
+        }
+        val params = buildCreatePlaylistParams(trimmed, private)
+        // noCache=true 是必须的，不是保守：sidecar 的 apicache 按 URL 回放 2 分钟，
+        // 而「新建同名歌单」两次请求的 URL 完全相同 —— 走缓存就会把第一次的
+        // listid 再返回一遍，用户以为建了两个歌单其实只有一个，随后 add 全落进
+        // 第一个。追加时间戳让写操作必然打到上游。
+        val json = get("/playlist/add", params, noCache = true) ?: return null
+        val status = JsonLite.asInt(JsonLite.dig(json, "status"), -1)
+        if (status != 1) {
+            val err = JsonLite.asString(JsonLite.dig(json, "error"))
+                ?: JsonLite.asString(JsonLite.dig(json, "error_msg"))
+                ?: JsonLite.asString(JsonLite.dig(json, "errmsg"))
+                ?: "status=$status"
+            lastError = "新建歌单失败：$err"
+            Diag.warn(TAG, "新建歌单失败「$trimmed」：$err")
+            return null
+        }
+        val listid = JsonLite.asString(JsonLite.dig(json, "data", "info", "listid"))
+        if (listid.isNullOrBlank()) {
+            // 上游偶尔 status=1 却不给 listid：当作失败，否则调用方会往
+            // 一个空 id 上发 add，白白多一次写请求。
+            lastError = "新建歌单成功但未返回歌单 id"
+            Diag.warn(TAG, "新建歌单「$trimmed」缺少 listid")
+            return null
+        }
+        lastError = null
+        Diag.info(TAG, "新建歌单「$trimmed」listid=$listid private=$private")
+        return listid
+    }
+
+    /**
+     * 新建歌单的请求参数（纯函数，供 KugouApi 的单测锁定契约）。
+     *
+     * 单独拎出来是因为 `type` / `is_pri` 的语义极易写反：type 决定
+     * 「自建 vs 收藏」，is_pri 才是私密开关（见 rust playlist.rs handle_add）。
+     */
+    internal fun buildCreatePlaylistParams(name: String, private: Boolean): Map<String, String> =
+        if (private) {
+            mapOf("name" to name, "type" to "0", "is_pri" to "1")
+        } else {
+            mapOf("name" to name, "type" to "0")
+        }
 
     /**
      * 歌单内的歌曲。

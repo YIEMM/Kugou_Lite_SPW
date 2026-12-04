@@ -1,7 +1,9 @@
 package cn.spw.kugou.lite.ui
 
 import java.util.Locale
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -693,22 +695,32 @@ internal fun playSongsFromQueue(
 private fun onSongPicked(queue: List<Song>, index: Int) = playSongsFromQueue(queue, index)
 
 /**
- * 收藏按钮。
+ * 收藏按钮（T1#1 转正）。
  *
- * ## 状态来源
+ * ## 交互：点击 = 喜欢，长按 = 加入歌单
  *
- * 每次组合时读一次「我喜欢」列表判断是否已收藏 —— 简单但可靠。
- * 列表通常几十首，命中内存缓存后开销可接受。
+ * 长按而不是右键：与酷狗移动端「长按更多」一致，宿主也没有稳定的右键菜单
+ * 包装（SaltUi 未暴露 ContextMenu）。长按打开 [PlaylistPickerSheet]，
+ * 由用户勾选要加入（或移除）的自建歌单。
  *
  * ## 为什么用字符
  *
  * 宿主图标组件类名被混淆，跨版本不稳定。用字符 ♡/♥ 兼容性最好，
  * 而且天然支持主题着色。
+ *
+ * ## 组合手势
+ *
+ * 用 foundation 的 combinedClickable（compose-foundation 已 compileOnly 引入），
+ * 不自绘 pointerInput —— 后者需要自己处理触摸 slop 与长按时长，
+ * 与宿主自带的点击语义也会打架。
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun FavoriteButton(song: Song) {
     var favorited by remember(song.hash) { mutableStateOf(false) }
     var busy by remember(song.hash) { mutableStateOf(false) }
+    // 长按弹层：可见性 + 当前曲（弹层内部按 hash 重置状态机）
+    var pickerVisible by remember(song.hash) { mutableStateOf(false) }
 
     // 首次组合时查询一次收藏状态
     LaunchedEffect(song.hash) {
@@ -716,6 +728,14 @@ internal fun FavoriteButton(song: Song) {
         favorited = withContext(Dispatchers.IO) {
             runCatching { KugouApi.isFavorite(song) }.getOrDefault(false)
         }
+    }
+
+    if (pickerVisible) {
+        PlaylistPickerSheet(
+            visible = pickerVisible,
+            song = song,
+            onDismiss = { pickerVisible = false },
+        )
     }
 
     Text3(
@@ -730,30 +750,40 @@ internal fun FavoriteButton(song: Song) {
         },
         modifier = Modifier
             .padding(start = 8.dp)
-            .clickable(enabled = !busy) {
-                if (!AuthStore.isLoggedIn) {
-                    Diag.warn("[ui] 收藏需要先登录酷狗账号")
-                    return@clickable
-                }
-                busy = true
-                ApiExec.run({ r ->
-                    busy = false
-                    r.onSuccess { ok ->
-                        if (ok) {
-                            favorited = !favorited
+            .combinedClickable(
+                enabled = !busy,
+                onLongClick = {
+                    if (!AuthStore.isLoggedIn) {
+                        Diag.warn("[ui] 加入歌单需要先登录酷狗账号")
+                        return@combinedClickable
+                    }
+                    pickerVisible = true
+                },
+                onClick = {
+                    if (!AuthStore.isLoggedIn) {
+                        Diag.warn("[ui] 收藏需要先登录酷狗账号")
+                        return@combinedClickable
+                    }
+                    busy = true
+                    ApiExec.run({ r ->
+                        busy = false
+                        r.onSuccess { ok ->
+                            if (ok) {
+                                favorited = !favorited
+                            } else {
+                                Diag.warn("[ui] 收藏失败：${KugouApi.lastError ?: "未知原因"}")
+                            }
+                        }
+                        r.onFailure { busy = false }
+                    }) {
+                        if (favorited) {
+                            KugouApi.removeFromFavorites(song)
                         } else {
-                            Diag.warn("[ui] 收藏失败：${KugouApi.lastError ?: "未知原因"}")
+                            KugouApi.addToFavorites(song)
                         }
                     }
-                    r.onFailure { busy = false }
-                }) {
-                    if (favorited) {
-                        KugouApi.removeFromFavorites(song)
-                    } else {
-                        KugouApi.addToFavorites(song)
-                    }
-                }
-            },
+                },
+            ),
     )
 }
 
