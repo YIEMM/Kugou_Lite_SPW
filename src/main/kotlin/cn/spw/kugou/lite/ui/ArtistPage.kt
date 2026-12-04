@@ -45,27 +45,218 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
  * - 请求失败才回滚
  *
  * 这是装饰性功能，短暂不一致可接受；真机验证时会确认最终语义。
+ *
+ * ## 「一次拉全」（P1）
+ *
+ * 两个列表接口默认只回 30 条，早期各调一次就完事 → **歌手页永远只有
+ * 30 首歌 / 30 张专辑**，第 31 条之后对用户不存在，也没有任何提示。
+ *
+ * 现在改成「先出第一页 → 后台循环追加」，判据抽成纯函数放在
+ * [ArtistPaging] 里（[artistSongsHasMore] / [shouldContinueArtistPaging]），
+ * 这里只负责编排。三个关键约束：
+ *
+ * 1. **首屏状态与累计列表分开存**。`hotState` 只表示首屏的 Async 状态；
+ *    追加只写 [hotSongs]。否则每翻一页都把状态打回 Loading，整块内容会
+ *    闪一下、滚动位置也归零。
+ * 2. **失败保留已加载部分**。追加失败只记一条 `hotLoadError`，不清空列表
+ *    —— 用户至少还能听/看前面拿到的。诊断信息走 [Diag]（R22）。
+ * 3. **有页上限**（[ARTIST_MAX_PAGES]）。头部歌手 1000+ 首，无上限地连发
+ *    请求会触发酷狗频控（详情页已有实测教训），反而把本来能用的页面拖死。
  */
 @Composable
 fun ArtistPage() {
     val artistId = PageNav.artistId
     val detailState = rememberAsyncState<ExploreApi.ArtistDetail?>()
-    val hotState = rememberAsyncState<List<Song>>()
+    // 首屏状态：只表示「第一页」的加载结果（Idle/Loading/Failure/Success）
+    val hotState = rememberAsyncState<KugouApi.ArtistSongPage>()
     val albumState = rememberAsyncState<ExploreApi.AlbumPage>()
     var tab by remember { mutableStateOf(0) }
     var following by remember { mutableStateOf(false) }
     var followBusy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
 
+    // ------------------------------------------------ 分页累计状态（歌曲）
+    //
+    // 全部按 artistId remember：切换歌手时整体重建，避免上一个歌手的列表串进来。
+    var hotSongs by remember(artistId) { mutableStateOf<List<Song>>(emptyList()) }
+    var hotTotal by remember(artistId) { mutableStateOf(0) }
+    var hotPage by remember(artistId) { mutableStateOf(0) }
+    var hotHasMore by remember(artistId) { mutableStateOf(false) }
+    var hotCapped by remember(artistId) { mutableStateOf(false) }
+    var hotLoadingMore by remember(artistId) { mutableStateOf(false) }
+    var hotLoadError by remember(artistId) { mutableStateOf<String?>(null) }
+
+    // ------------------------------------------------ 分页累计状态（专辑）
+    var albumItems by remember(artistId) { mutableStateOf<List<AlbumBrief>>(emptyList()) }
+    var albumTotal by remember(artistId) { mutableStateOf(0) }
+    var albumPage by remember(artistId) { mutableStateOf(0) }
+    var albumHasMore by remember(artistId) { mutableStateOf(false) }
+    var albumCapped by remember(artistId) { mutableStateOf(false) }
+    var albumLoadingMore by remember(artistId) { mutableStateOf(false) }
+    var albumLoadError by remember(artistId) { mutableStateOf<String?>(null) }
+
     LaunchedEffect(artistId) {
         if (artistId.isBlank()) return@LaunchedEffect
+        // 切换歌手：先把上一个歌手的累计状态清掉（remember(artistId) 已重建，
+        // 这里再显式清一次是为了「同一 artistId 但页面被重新进入」的情况）
+        hotSongs = emptyList(); hotTotal = 0; hotPage = 0
+        hotHasMore = false; hotCapped = false; hotLoadingMore = false; hotLoadError = null
+        albumItems = emptyList(); albumTotal = 0; albumPage = 0
+        albumHasMore = false; albumCapped = false; albumLoadingMore = false; albumLoadError = null
+
         detailState.load { ExploreApi.artistDetail(artistId) }
         // 不要把 Result 就地抹平成空列表（N23）：网络失败 / 未登录 / JSON 异常
         // 全都变成 Success(emptyList()) → UI 显示「该歌手暂无歌曲」，
         // 用户永远不知道该去登录还是重试。这里保留失败态交给 UI 呈现。
-        hotState.load { KugouApi.artistSongs(artistId, sort = "hot") }
-        albumState.load { ExploreApi.artistAlbums(artistId) }
+        hotState.load {
+            KugouApi.artistSongPage(artistId, page = 1, pageSize = ARTIST_SONGS_PAGE_SIZE, sort = "hot")
+        }
+        albumState.load { ExploreApi.artistAlbums(artistId, page = 1, pageSize = ARTIST_ALBUMS_PAGE_SIZE) }
     }
+
+    /**
+     * 拉下一批热门歌曲并**追加**到 [hotSongs]。
+     *
+     * 防重入靠 [hotLoadingMore]。为什么用回调递归而不是 suspend 循环：与
+     * [DetailPage.requestNextPage] 保持同一套写法 —— 每次 `ApiExec.run` 只是
+     * 往线程池**提交**一个任务然后返回，不会在栈上叠递归。
+     */
+    fun requestNextHotPage() {
+        if (hotLoadingMore || !hotHasMore) return
+        val next = hotPage + 1
+        if (!shouldContinueArtistPaging(hotPage, ARTIST_MAX_PAGES)) {
+            // 数据层面还有更多，但已经到上限：记下来给 UI 提示「可能未拉全」
+            hotCapped = true
+            hotHasMore = false
+            Diag.info("[artist] 热门歌曲已达页数上限 $ARTIST_MAX_PAGES，停止续拉（已 ${hotSongs.size} 首）")
+            return
+        }
+        hotLoadingMore = true
+        ApiExec.run(onResult = { res ->
+            // 页面已经切到别的歌手：这批结果作废，不能写进新歌手的列表
+            if (PageNav.artistId != artistId) return@run
+            val page = res.getOrNull()
+            if (res.isFailure || page == null || page.failed) {
+                // 失败**保留已加载部分**（R22）：只记诊断 + 一条轻提示，不清空列表
+                val msg = res.exceptionOrNull()?.message ?: "网络请求失败"
+                hotLoadError = msg
+                hotHasMore = false
+                hotLoadingMore = false
+                Diag.warn("[artist] 热门歌曲第 $next 页失败，保留已加载 ${hotSongs.size} 首：$msg")
+                return@run
+            }
+            hotPage = next
+            // 总数只有首页可信（与 DetailPage 的教训一致：后续页的 total 常被服务端
+            // 改写成 1）。所以只在「还没有可信总数」时采纳。
+            if (hotTotal <= 0 && page.total > 0) hotTotal = page.total
+            // 去重：服务端在边界会重复返回上一页末尾的曲目
+            val existing = hotSongs.map { it.hash.ifBlank { it.albumAudioId } }.toHashSet()
+            val fresh = page.songs.filter { s ->
+                val key = s.hash.ifBlank { s.albumAudioId }
+                key.isNotBlank() && existing.add(key)
+            }
+            if (fresh.isNotEmpty()) hotSongs = hotSongs + fresh
+            hotHasMore = artistSongsHasMore(
+                loadedCount = hotSongs.size,
+                pageSize = ARTIST_SONGS_PAGE_SIZE,
+                lastBatchSize = page.rawCount,
+                total = hotTotal.takeIf { it > 0 },
+            )
+            hotLoadingMore = false
+            Diag.info(
+                "[artist] 热门歌曲第 $next 页：${page.songs.size} 首（新增 ${fresh.size}，累计 ${hotSongs.size}，" +
+                    "总数 ${if (hotTotal > 0) hotTotal else "未知"}，还有更多=$hotHasMore）",
+            )
+            if (hotHasMore) requestNextHotPage()
+        }) {
+            KugouApi.artistSongPage(artistId, page = next, pageSize = ARTIST_SONGS_PAGE_SIZE, sort = "hot")
+        }
+    }
+
+    /**
+     * 拉下一批专辑并追加到 [albumItems]。
+     *
+     * 专辑的 total 在响应顶层且每页都可信，所以直接按 total 判。
+     */
+    fun requestNextAlbumPage() {
+        if (albumLoadingMore || !albumHasMore) return
+        val next = albumPage + 1
+        if (!shouldContinueArtistPaging(albumPage, ARTIST_MAX_PAGES)) {
+            albumCapped = true
+            albumHasMore = false
+            Diag.info("[artist] 专辑已达页数上限 $ARTIST_MAX_PAGES，停止续拉（已 ${albumItems.size} 张）")
+            return
+        }
+        albumLoadingMore = true
+        ApiExec.run(onResult = { res ->
+            if (PageNav.artistId != artistId) return@run
+            val page = res.getOrNull()
+            if (res.isFailure || page == null) {
+                val msg = res.exceptionOrNull()?.message ?: "网络请求失败"
+                albumLoadError = msg
+                albumHasMore = false
+                albumLoadingMore = false
+                Diag.warn("[artist] 专辑第 $next 页失败，保留已加载 ${albumItems.size} 张：$msg")
+                return@run
+            }
+            albumPage = next
+            if (albumTotal <= 0 && page.total > 0) albumTotal = page.total
+            val existing = albumItems.mapNotNull { it.id }.toHashSet()
+            val fresh = page.items.filter { al -> existing.add(al.id) }
+            if (fresh.isNotEmpty()) albumItems = albumItems + fresh
+            albumHasMore = artistSongsHasMore(
+                loadedCount = albumItems.size,
+                pageSize = ARTIST_ALBUMS_PAGE_SIZE,
+                lastBatchSize = page.items.size,
+                total = albumTotal.takeIf { it > 0 },
+            )
+            albumLoadingMore = false
+            Diag.info(
+                "[artist] 专辑第 $next 页：${page.items.size} 张（新增 ${fresh.size}，累计 ${albumItems.size}，" +
+                    "总数 ${if (albumTotal > 0) albumTotal else "未知"}，还有更多=$albumHasMore）",
+            )
+            if (albumHasMore) requestNextAlbumPage()
+        }) {
+            // ExploreApi.artistAlbums 的既有返回结构不动（别的调用方在用），
+            // 这里的 total 就取它的 AlbumPage.total
+            ExploreApi.artistAlbums(artistId, page = next, pageSize = ARTIST_ALBUMS_PAGE_SIZE)
+        }
+    }
+
+    // 首屏到达后回填累计列表，并启动续拉
+    LaunchedEffect(hotState.value) {
+        val s = hotState.value
+        if (s !is Async.Success) return@LaunchedEffect
+        val page = s.value
+        // 走到这里一定是「请求成功」——失败是 Failure 态，不会进 Success。
+        // 所以空列表就是该歌手确实没歌。
+        hotSongs = page.songs
+        hotTotal = page.total
+        hotPage = 1
+        hotHasMore = artistSongsHasMore(
+            loadedCount = page.songs.size,
+            pageSize = ARTIST_SONGS_PAGE_SIZE,
+            lastBatchSize = page.rawCount,
+            total = page.total.takeIf { it > 0 },
+        )
+        if (hotHasMore) requestNextHotPage()
+    }
+    LaunchedEffect(albumState.value) {
+        val s = albumState.value
+        if (s !is Async.Success) return@LaunchedEffect
+        val page = s.value
+        albumItems = page.items
+        albumTotal = page.total
+        albumPage = 1
+        albumHasMore = artistSongsHasMore(
+            loadedCount = page.items.size,
+            pageSize = ARTIST_ALBUMS_PAGE_SIZE,
+            lastBatchSize = page.items.size,
+            total = page.total.takeIf { it > 0 },
+        )
+        if (albumHasMore) requestNextAlbumPage()
+    }
+
     // 详情到达后初始化关注状态：服务端 user_status 或本地记录（R3 关注态不回落）
     LaunchedEffect(detailState.value) {
         (detailState.value as? Async.Success)?.value?.let { d ->
@@ -117,7 +308,8 @@ fun ArtistPage() {
                             if (target) ExploreApi.follow(artistId) else ExploreApi.unfollow(artistId)
                         }
                     }
-                    val hot = (hotState.value as? Async.Success)?.value.orEmpty()
+                    // 「播放热门」用**累计**列表：用户看到的全部就是能播的全部
+                    val hot = hotSongs.ifEmpty { (hotState.value as? Async.Success)?.value?.songs.orEmpty() }
                     if (hot.isNotEmpty()) {
                         HeroChip("▶ 播放热门") { playSongsFromQueue(hot, 0) }
                     }
@@ -138,8 +330,23 @@ fun ArtistPage() {
                 )
 
                 when (tab) {
-                    0 -> HotSongs(hotState.value, showAlbum)
-                    1 -> Albums(albumState.value)
+                    0 -> HotSongs(
+                        state = hotState.value,
+                        songs = hotSongs,
+                        loadingMore = hotLoadingMore,
+                        remaining = artistRemainingHint(hotSongs.size, hotTotal.takeIf { it > 0 }),
+                        capped = hotCapped,
+                        loadError = hotLoadError,
+                        showAlbum = showAlbum,
+                    )
+                    1 -> Albums(
+                        state = albumState.value,
+                        items = albumItems,
+                        loadingMore = albumLoadingMore,
+                        remaining = artistRemainingHint(albumItems.size, albumTotal.takeIf { it > 0 }),
+                        capped = albumCapped,
+                        loadError = albumLoadError,
+                    )
                     else -> Info(detail)
                 }
         }
@@ -169,12 +376,21 @@ private fun HeroChip(label: String, onClick: () -> Unit) {
 
 /** Tab 1：热门歌曲。 */
 @Composable
-private fun HotSongs(state: Async<List<Song>>, showAlbum: Boolean) {
-    when (val s = state) {
+private fun HotSongs(
+    state: Async<KugouApi.ArtistSongPage>,
+    songs: List<Song>,
+    loadingMore: Boolean,
+    remaining: Int?,
+    capped: Boolean,
+    loadError: String?,
+    showAlbum: Boolean,
+) {
+    when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
-        is Async.Failure -> ArtistStatus("加载失败：${s.message}")
+        is Async.Failure -> ArtistStatus("加载失败：${state.message}")
         is Async.Success -> {
-            val list = s.value
+            // 渲染**累计**列表；songs 为空时才回落到首屏快照（防时序空窗）
+            val list = songs.ifEmpty { state.value.songs }
             if (list.isEmpty()) {
                 ArtistStatus("该歌手暂无歌曲")
             } else {
@@ -200,6 +416,14 @@ private fun HotSongs(state: Async<List<Song>>, showAlbum: Boolean) {
                         }
                     }
                 }
+                PagingFooter(
+                    loadingMore = loadingMore,
+                    remaining = remaining,
+                    capped = capped,
+                    loadError = loadError,
+                    loaded = list.size,
+                    unit = "首",
+                )
             }
         }
     }
@@ -207,18 +431,25 @@ private fun HotSongs(state: Async<List<Song>>, showAlbum: Boolean) {
 
 /** Tab 2：专辑网格。 */
 @Composable
-private fun Albums(state: Async<ExploreApi.AlbumPage>) {
-    when (val s = state) {
+private fun Albums(
+    state: Async<ExploreApi.AlbumPage>,
+    items: List<AlbumBrief>,
+    loadingMore: Boolean,
+    remaining: Int?,
+    capped: Boolean,
+    loadError: String?,
+) {
+    when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
-        is Async.Failure -> ArtistStatus("加载失败：${s.message}")
+        is Async.Failure -> ArtistStatus("加载失败：${state.message}")
         is Async.Success -> {
-            val page = s.value
-            if (page.items.isEmpty()) {
+            val list = items.ifEmpty { state.value.items }
+            if (list.isEmpty()) {
                 ArtistStatus("该歌手暂无专辑")
             } else {
                 SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                     Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                        gridRows(page.items, ARTIST_GRID_COLUMNS).forEach { row ->
+                        gridRows(list, ARTIST_GRID_COLUMNS).forEach { row ->
                             Row(Modifier.fillMaxWidth()) {
                                 row.forEach { al: AlbumBrief ->
                                     CoverGridCard(
@@ -233,9 +464,46 @@ private fun Albums(state: Async<ExploreApi.AlbumPage>) {
                         }
                     }
                 }
+                PagingFooter(
+                    loadingMore = loadingMore,
+                    remaining = remaining,
+                    capped = capped,
+                    loadError = loadError,
+                    loaded = list.size,
+                    unit = "张",
+                )
             }
         }
     }
+}
+
+/**
+ * 续拉进度 / 失败提示。
+ *
+ * 只做**轻提示**，不占位、不遮内容：追加是后台行为，不该打断浏览。
+ * 失败时保留「已加载 N」，让用户知道前面的是好的（R22）。
+ */
+@Composable
+private fun PagingFooter(
+    loadingMore: Boolean,
+    remaining: Int?,
+    capped: Boolean,
+    loadError: String?,
+    loaded: Int,
+    unit: String,
+) {
+    val text = when {
+        loadError != null -> "已加载 $loaded $unit，后续加载失败：$loadError"
+        loadingMore && remaining != null && remaining > 0 -> "正在加载剩余 $remaining $unit…"
+        loadingMore -> "正在加载更多…"
+        capped -> "已加载 $loaded $unit（已达上限，可能未拉全）"
+        else -> null
+    } ?: return
+    Text3(
+        text = text,
+        color = KugouTheme.colors.muted,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+    )
 }
 
 /** Tab 3：歌手信息。 */
