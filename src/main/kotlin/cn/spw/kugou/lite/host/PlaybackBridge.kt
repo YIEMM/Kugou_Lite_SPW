@@ -714,11 +714,16 @@ private const val QUEUE_FILL_AHEAD = 3
 
         if (plan.rebuildSource) {
             Diag.info(TAG, "已重建音频源并播放「${song.title}」")
-            // 重建源后宿主异步加载，同步块里的 play 可能被吞（用户报告：某首卡住不动，
-            // 切走再切回就正常）。这里自动补几次 play，把「手动切回」变成自动。
-            scheduleDelayedPlay(ctrl, song, trackId)
         } else if (plan.play) {
             Diag.info(TAG, "已补启动播放「${song.title}」（宿主已加载，只补 play 不 prepare）")
+        }
+        // 两条路径都要补 play（2026-12-05 修正）：
+        // 起初只给 RebindAndPlay 补，但用户随后报「肯定」也卡住 —— 日志显示它走的是
+        // PlayOnly（「已补启动播放…只补 play 不 prepare」）且没有补 play 记录。
+        // 说明单次 play() 在宿主正在切索引/刚从暂停恢复时同样会被吞。
+        // 差别只在延迟起点：PlayOnly 无换源，200ms 起；RebindAndPlay 要等异步加载，400ms 起。
+        if (plan.play) {
+            scheduleDelayedPlay(ctrl, song, trackId, action)
         }
     }
 
@@ -743,11 +748,11 @@ private const val QUEUE_FILL_AHEAD = 3
      * 最多 [TRACK_START_MAX_DELAYED_PLAYS] 次，间隔递增（400ms → 800ms）。
      * 补完仍不播说明宿主真出问题，继续打扰只会制造更多杂音。
      */
-    private fun scheduleDelayedPlay(ctrl: Any, song: Song, trackId: String) {
-        if (!trackStartNeedsDelayedPlay(TrackStartPolicy.Action.RebindAndPlay)) return
+    private fun scheduleDelayedPlay(ctrl: Any, song: Song, trackId: String, action: TrackStartPolicy.Action) {
+        if (!trackStartNeedsDelayedPlay(action)) return
         val play = playMethod ?: return
         repeat(TRACK_START_MAX_DELAYED_PLAYS) { i ->
-            val delayMs = trackStartDelayedPlayDelay(i + 1)
+            val delayMs = trackStartDelayedPlayDelay(i + 1, action)
             val scheduledFor = trackId
             try {
                 delayedPlayExecutor.schedule({

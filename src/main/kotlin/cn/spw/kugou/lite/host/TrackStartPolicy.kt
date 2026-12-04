@@ -41,6 +41,9 @@ package cn.spw.kugou.lite.host
  */
 internal const val TRACK_START_DELAYED_PLAY_MS = 400L
 
+/** PlayOnly 路径的补 play 基准（毫秒）。没有换源，宿主无需重载，可更早补。 */
+internal const val TRACK_START_DELAYED_PLAY_PLAYONLY_MS = 200L
+
 /** 最多补几次 play。1 次足够覆盖绝大多数加载抖动；再多说明宿主真出问题，不该继续打扰。 */
 internal const val TRACK_START_MAX_DELAYED_PLAYS = 2
 
@@ -57,7 +60,7 @@ internal const val TRACK_START_MAX_DELAYED_PLAYS = 2
  * 「用户手动切走再切回」这个恢复动作自动化。
  */
 internal fun trackStartNeedsDelayedPlay(action: TrackStartPolicy.Action): Boolean =
-    action == TrackStartPolicy.Action.RebindAndPlay
+    action == TrackStartPolicy.Action.RebindAndPlay || action == TrackStartPolicy.Action.PlayOnly
 
 /**
  * 第 [attempt] 次延迟补 play 该等多久（attempt 从 1 开始）。
@@ -65,10 +68,20 @@ internal fun trackStartNeedsDelayedPlay(action: TrackStartPolicy.Action): Boolea
  * 递增给宿主更多加载时间（400 → 800 → 1200…），但封顶在 4 倍基准，
  * 避免指数爆炸把「补 play」变成「迟到几十秒的乱播」。
  */
-internal fun trackStartDelayedPlayDelay(attempt: Int): Long {
+internal fun trackStartDelayedPlayDelay(
+    attempt: Int,
+    action: TrackStartPolicy.Action = TrackStartPolicy.Action.RebindAndPlay,
+): Long {
     val n = if (attempt < 1) 1 else attempt
-    val raw = TRACK_START_DELAYED_PLAY_MS * n
-    return raw.coerceAtMost(TRACK_START_DELAYED_PLAY_MS * 4)
+    // PlayOnly 没有换源，宿主不需要重新加载文件 —— 等太久反而像卡顿，起点取 200ms；
+    // RebindAndPlay 要等 setAudioSource 的异步加载，起点取 400ms。
+    val base = if (action == TrackStartPolicy.Action.PlayOnly) {
+        TRACK_START_DELAYED_PLAY_PLAYONLY_MS
+    } else {
+        TRACK_START_DELAYED_PLAY_MS
+    }
+    val raw = base * n
+    return raw.coerceAtMost(base * 4)
 }
 
 internal object TrackStartPolicy {
