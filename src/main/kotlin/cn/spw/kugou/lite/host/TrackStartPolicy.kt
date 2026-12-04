@@ -172,3 +172,30 @@ internal object TrackStartPolicy {
         }
     }
 }
+
+/**
+ * 延迟补 play 之前，判断「这一次到底要不要补」。
+ *
+ * ## 为什么要这个判定
+ *
+ * 早期补 play 是**盲补**：切歌后无条件到点再 play() 一次，靠次数上限（2 次）兜底。
+ * 盲补的副作用是：宿主本来就在正常播放时，多出来的 play() 会打断刚开始的播放，
+ * 用户感知为「卡一下」。
+ *
+ * 宿主 1.20.0 起有 `Playback.isPlaying()`（`@SinceApi("1.20.0", "0.1.0-dev24")`），
+ * 可以直接问「现在在不在播」，只在真的没播时才补。
+ *
+ * ## 三条规则
+ *
+ * 1. **已切歌 → 不补**。用户主动切走了，对旧曲目补 play 会把新歌打断，比不补更糟。
+ * 2. **在播放 → 不补**。宿主已经播上了，多补一次只会打断。
+ * 3. **未播放 或 状态未知 → 补**。未播放正是卡住的情形；状态未知（老宿主没有
+ *    isPlaying、或调用抛异常）时不能因为「不知道」就放弃，否则等于把「卡住」问题退回去。
+ *
+ * @param isPlaying 宿主当前是否在播放；null 表示查不到（老宿主/调用失败）
+ * @param sameTrack 目标曲目是否仍是当前曲目
+ */
+internal fun shouldDelayedPlay(isPlaying: Boolean?, sameTrack: Boolean = true): Boolean {
+    if (!sameTrack) return false
+    return isPlaying != true
+}
