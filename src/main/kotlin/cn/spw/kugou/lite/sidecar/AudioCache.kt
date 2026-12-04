@@ -260,6 +260,34 @@ object AudioCache {
     /** 一首歌的最小合理体积（字节）。8KB 以下不可能是有效音频。 */
     private const val MIN_AUDIO_BYTES = 8L * 1024L
 
+    /**
+     * 下载是否完整（纯函数，可单测）。
+     *
+     * ## 为什么只看 `total > 0` 不够（真机缺陷：China-X 播一半就断）
+     *
+     * 网络中断时 HTTP 连接断在半路，`input.read` 返回 -1 让循环**正常** break，
+     * total 是「已收到那部分」> 0 → 旧实现判成功 → 写进缓存。
+     * 而 [isPlausibleAudio] 只查「≥8KB + 容器魔数」，截断的 mp3 完全满足
+     * （前 12 字节是正常的 ID3/帧同步）→ **半截文件成为永久有效缓存**，
+     * 播放到断点即停，且因为 isPlausibleAudio=true 永不重下。
+     *
+     * ## 判据
+     *
+     * - 收到 0 字节：无论如何都失败
+     * - 服务端给了正的 Content-Length：必须**严格相等**（多出也判坏，链路异常）
+     * - 服务端未给长度（chunked / -1 / 0）：无法校验，退回「至少有内容」
+     *
+     * @param received 实际收到并写盘的字节数
+     * @param contentLength 服务端声明的 Content-Length（`conn.contentLengthLong`）
+     */
+    internal fun downloadLooksComplete(received: Long, contentLength: Long): Boolean {
+        if (received <= 0L) return false
+        // <= 0 表示服务端没给长度（chunked 传输常见 -1，部分 CDN 回 0）。
+        // 此时没有对照基准，不能因「长度未知」就把所有下载判死。
+        if (contentLength <= 0L) return true
+        return received == contentLength
+    }
+
     /** 按容器类型校验文件头。 */
     private fun hasAudioMagic(head: ByteArray, read: Int, ext: String): Boolean {
         fun u(i: Int) = head[i].toInt() and 0xFF
@@ -796,7 +824,16 @@ object AudioCache {
                     }
                 }
             }
-            total > 0
+            // 下载完整性：必须与 Content-Length 对齐，否则是半截文件。
+            // 旧实现只判 total > 0，网络中断的截断下载会被当成成功写进缓存
+            // （isPlausibleAudio 也能通过：8KB + 魔数足够），于是永久坏缓存。
+            val declared = conn.contentLengthLong
+            val complete = downloadLooksComplete(total, declared)
+            if (!complete) {
+                Diag.warn(TAG, "下载不完整，丢弃：" + target.name + "（收到 " + total + " / 声明 " + declared + " 字节）")
+                runCatching { target.delete() }
+            }
+            complete
         } catch (e: Exception) {
             Diag.warn(TAG, "下载异常：${e.javaClass.simpleName}: ${e.message}")
             runCatching { target.delete() }
