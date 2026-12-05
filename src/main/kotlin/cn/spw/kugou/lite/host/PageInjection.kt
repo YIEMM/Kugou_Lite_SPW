@@ -11,6 +11,7 @@ import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.ui.KugouLitePage
 import cn.spw.kugou.lite.ui.KugouLiteTitleButton
 import cn.spw.kugou.lite.ui.PageState
+import cn.spw.kugou.lite.sidecar.Settings
 
 /**
  * 注入层：**标题栏入口 + 导航内页面**。
@@ -321,7 +322,15 @@ object PageInjection {
             // 标题栏同样位于宿主组合树内，在这里读 Navigator 可以覆盖
             // 「用户从未打开过页面 hook 就点了按钮」的情形。
             NavigatorBridge.rememberHostNavigator()
-            KugouLiteTitleButton()
+            // 默认隐藏（用户要求 2026-12-05）：侧栏「酷狗音乐」已经是主入口，
+            // 标题栏再放一个图标属于重复入口，而且会挤进宿主自己的 chrome。
+            //
+            // 注意这里只是**不画**，hook 本身照常注册 —— 这样用户改开关后
+            // 下一次重组立即生效（无需重装插件），宿主那行 Row 也不会因缺少
+            // 子项而塌陷。详见 Settings.titleButton 的注释。
+            if (Settings.titleButton) {
+                KugouLiteTitleButton()
+            }
         }
     }
 

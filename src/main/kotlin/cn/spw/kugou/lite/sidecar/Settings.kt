@@ -43,6 +43,9 @@ object Settings {
     private const val KEY_LISTEN_REPORT_ENABLED = "listenReportEnabled"
     private const val KEY_LISTEN_REPORT_THRESHOLD = "listenReportThresholdSec"
 
+    /** 标题栏按钮开关的键名。**已发布，不可更改**（用户配置文件里已有此键）。 */
+    internal const val KEY_TITLE_BUTTON = "titleButton"
+
     /**
      * 封面请求限流（次/秒，用户需求 2026-11-21：视图内 5~8、视图外 2）。
      * 视图内默认 6（范围中段），可在设置页调整；视图外固定 2 也开放调整。
@@ -114,6 +117,23 @@ object Settings {
     var amllBridge: Boolean = false
         private set
 
+    /**
+     * 标题栏 caption 按钮是否显示，键 `titleButton`，**默认 false（隐藏）**。
+     *
+     * 用户要求（2026-12-05）：标题栏按钮默认藏起来。
+     *
+     * 插件本来有两个入口：左侧栏「酷狗音乐」（主入口，与音乐库/设置平级）与
+     * 标题栏 caption 按钮（早期备用入口）。侧栏已经足够显眼，标题栏再放一个图标
+     * 属于重复入口；而且标题栏是宿主自己的 chrome，第三方图标挤进去容易被误认成
+     * 播放器自带功能。
+     *
+     * 隐藏只是「不绘制」，[cn.spw.kugou.lite.host.PageInjection] 仍然注册 hook ——
+     * 这样用户改开关后无需重装插件，且宿主那行 Row 不会因缺少子项而塌陷。
+     */
+    @Volatile
+    var titleButton: Boolean = false
+        private set
+
     /** G10：切歌自动预载开关（默认开——用户主动要求的功能）。 */
     var preloadAhead: Boolean = true
 
@@ -140,6 +160,15 @@ object Settings {
     /**
      * 解析调试日志开关：仅 "true"（忽略大小写）为 true，null / 其他一律 false。
      */
+    /**
+     * 解析标题栏按钮开关：仅 "true"（忽略大小写与首尾空白）为 true，
+     * null / 缺失 / 其他值一律 false。
+     *
+     * 与 [logDebugFrom] 同样的「严格 true」语义：手改配置文件写成 "1"/"yes"
+     * 不算数，避免歧义值带来「以为开了其实没开」的困惑。
+     */
+    fun titleButtonFrom(raw: String?): Boolean = raw?.trim()?.equals("true", ignoreCase = true) == true
+
     fun logDebugFrom(raw: String?): Boolean =
         raw?.trim()?.equals("true", ignoreCase = true) == true
 
@@ -256,6 +285,7 @@ object Settings {
             startupTab = startupTabFrom(props.getProperty(KEY_STARTUP_TAB))
             logDebug = logDebugFrom(props.getProperty(KEY_LOG_DEBUG))
             amllBridge = amllBridgeFrom(props.getProperty(KEY_AMLL_BRIDGE))
+        titleButton = titleButtonFrom(props.getProperty(KEY_TITLE_BUTTON))
             preloadAhead = preloadAheadFrom(props.getProperty(KEY_PRELOAD_AHEAD))
             preloadAheadCount = preloadAheadCountFrom(props.getProperty(KEY_PRELOAD_AHEAD_COUNT))
             listenReportEnabled = listenReportEnabledFrom(props.getProperty(KEY_LISTEN_REPORT_ENABLED))
@@ -321,6 +351,17 @@ object Settings {
         save()
         Diag.info(TAG, "调试日志已${if (v) "开启" else "关闭"}")
     }
+    /**
+     * 保存标题栏按钮开关。
+     *
+     * 无需重启：`TitleButtonHook.Content` 每次组合都读 [titleButton]，
+     * 改完下一次重组就生效（hook 一直注册着，只是画或不画）。
+     */
+    fun setTitleButton(v: Boolean) {
+        titleButton = v
+        save()
+        Diag.info(TAG, "标题栏按钮已${if (v) "显示" else "隐藏"}")
+    }
 
     /**
      * 保存「AMLL适配」总开关。
@@ -384,6 +425,7 @@ object Settings {
                 setProperty(KEY_STARTUP_TAB, startupTab)
                 setProperty(KEY_LOG_DEBUG, logDebug.toString())
                 setProperty(KEY_AMLL_BRIDGE, amllBridge.toString())
+                setProperty(KEY_TITLE_BUTTON, titleButton.toString())
             setProperty(KEY_PRELOAD_AHEAD, preloadAhead.toString())
             setProperty(KEY_PRELOAD_AHEAD_COUNT, preloadAheadCount.toString())
                 setProperty(KEY_LISTEN_REPORT_ENABLED, listenReportEnabled.toString())

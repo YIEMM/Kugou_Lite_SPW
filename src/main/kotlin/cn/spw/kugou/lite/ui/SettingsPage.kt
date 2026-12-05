@@ -77,6 +77,8 @@ fun SettingsPage() {
     var logDebug by remember { mutableStateOf(Settings.logDebug) }
     // 「AMLL适配」总开关：镜像 Settings.amllBridge（默认 false）
     var amllBridge by remember { mutableStateOf(Settings.amllBridge) }
+    // 标题栏按钮（默认隐藏，用户要求 2026-12-05）
+    var titleButton by remember { mutableStateOf(Settings.titleButton) }
     // G10 预载：开关 + 向后预载数（即时生效，切歌时读 Settings）
     var preloadAhead by remember { mutableStateOf(Settings.preloadAhead) }
     var preloadCount by remember { mutableStateOf(Settings.preloadAheadCount) }
@@ -179,6 +181,27 @@ fun SettingsPage() {
                     AmllExternalPlayback.setEnabled(next)
                     amllBridge = next
                     Diag.info("[settings] AMLL适配已${if (next) "开启" else "关闭"}")
+                },
+            )
+            // 标题栏按钮开关（默认隐藏）。
+            //
+            // ## 为什么默认关
+            //
+            // 侧栏「酷狗音乐」已经是主入口（与音乐库/设置平级），标题栏再放一个图标
+            // 是重复入口；而且标题栏是宿主自己的 chrome，第三方图标挤进去容易被
+            // 误认成播放器自带功能。
+            //
+            // ## 为什么改完不用重启
+            //
+            // hook 一直注册着，`TitleButtonHook.Content` 每次组合都读 Settings.titleButton，
+            // 只是画或不画 —— 下一次重组立即生效。
+            SaltSwitchRow(
+                title = "标题栏按钮",
+                subtitle = "在宿主标题栏显示酷狗入口图标。默认关闭（左侧栏「酷狗音乐」已是主入口）",
+                checked = titleButton,
+                onCheckedChange = { next ->
+                    Settings.setTitleButton(next)
+                    titleButton = next
                 },
             )
 
