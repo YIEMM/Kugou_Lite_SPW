@@ -2268,6 +2268,32 @@ object KugouApi {
     }
 
     /**
+     * MV 链路专用：GET 并返回**已解析的 JSON 根对象**。
+     *
+     * ## 为什么单独开一个入口，而不是让 [MvApi] 直接用 [get]
+     *
+     * [get] 是 private，且它的契约是「失败返回 null 并写 lastError」——
+     * 对 MV 来说这正是想要的（拿不到就当这首歌没有 MV，藏掉菜单项）。
+     * 但 MV 需要的返回值是 `Map<String, Any?>` 而不是 `Any?`（可能是数组或标量），
+     * 所以在这里做一次类型收敛：非对象根一律当失败，避免上层到处写 as?
+     *
+     * 另外 MV 接口**不需要登录**，所以这里不触发 token 刷新逻辑的重试分支，
+     * 也不做 needsLogin 判定 —— 未登录用户同样能看 MV。
+     */
+    internal fun getJsonForMv(
+        path: String,
+        params: Map<String, String>,
+        noCache: Boolean = false,
+    ): Map<String, Any?>? {
+        val root = get(path, params, noCache)
+        val obj = JsonLite.asObject(root)
+        if (obj == null && root != null) {
+            Diag.warn(TAG, "$path 返回根节点不是对象：${root.javaClass.simpleName}")
+        }
+        return obj
+    }
+
+    /**
      * 发一个 POST 请求。
      *
      * ## 为什么把参数放在 query 而不是 body

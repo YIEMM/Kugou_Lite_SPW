@@ -192,6 +192,7 @@ fun HistoryPage() {
                                             duration = song.durationText,
                                             onRowClick = { playSongsFromQueue(day.songs, i) },
                                             favorite = song,
+                                            onMv = { requestMv(song) },
                                         )
                                     }
                                 }

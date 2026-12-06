@@ -772,6 +772,8 @@ private fun SongTableBlock(
                             // 点击把该行 id 上抛给 DetailPage 开弹层；与 favorite=null 隐藏
                             // 收藏按钮是同一可选参数模式，未接线时零改动。
                             onRanking = rankingEntryFor(song)?.let { id -> { onRanking(id) } },
+                            // 右键「播放 MV」：详情页是主要入口（歌单/榜单/每日推荐的歌都在这）
+                            onMv = { requestMv(song) },
                         )
                     }
                 }

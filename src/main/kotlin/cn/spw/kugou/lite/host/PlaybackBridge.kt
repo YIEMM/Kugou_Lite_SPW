@@ -171,6 +171,65 @@ private const val QUEUE_FILL_AHEAD = 3
      * @param localFile 已下载到本地的音频文件；取流成功后由调用方准备
      * @return 成功返回 true；失败返回 false 并写诊断日志。
      */
+    /**
+     * 暂停主播放器（MV 播放期间用）。
+     *
+     * ## 为什么走反射方法而不是宿主公开 API
+     *
+     * 宿主 Workshop API 只在 1.20.0 起有 `playback().isPlaying()`，**没有** pause/play；
+     * 播放控制的唯一通路是 `PlaybackController` 的混淆方法，本项目已经在
+     * [ensureController] 里解析并缓存了 pause/prepare/play（R19/R21）。
+     *
+     * ## 语义
+     *
+     * - 返回 true 表示「本次确实发出了暂停」；
+     * - 返回 false 表示控制器还没解析出来或调用失败 —— 调用方据此不要再假装暂停过，
+     *   否则退出 MV 时会去「恢复播放」一首根本没被暂停的歌。
+     *
+     * 静默失败不能吞（R22）：失败写诊断日志。
+     */
+    fun pauseForMv(): Boolean = runCatching {
+        val ctrl = ensureController() ?: run {
+            Diag.warn(TAG, "MV 前暂停失败：播放控制器未就绪")
+            return false
+        }
+        val pause = pauseMethod ?: run {
+            Diag.warn(TAG, "MV 前暂停失败：找不到 pause()")
+            return false
+        }
+        pause.invoke(ctrl)
+        Diag.info(TAG, "已暂停主播放器（进入 MV）")
+        true
+    }.getOrElse { t ->
+        val cause = (t as? InvocationTargetException)?.targetException ?: t
+        Diag.warn(TAG, "MV 前暂停失败：${cause.javaClass.simpleName}: ${cause.message}")
+        false
+    }
+
+    /**
+     * 恢复主播放器（离开 MV 时用）。
+     *
+     * 只 [play]，不 prepare：MV 期间曲目没有被换掉，prepare 会从头加载，
+     * 表现为「退出 MV 后歌从头开始」。
+     */
+    fun resumeAfterMv(): Boolean = runCatching {
+        val ctrl = ensureController() ?: return false
+        val play = playMethod ?: run {
+            Diag.warn(TAG, "MV 后恢复失败：找不到 play()")
+            return false
+        }
+        play.invoke(ctrl)
+        Diag.info(TAG, "已恢复主播放器（离开 MV）")
+        true
+    }.getOrElse { t ->
+        val cause = (t as? InvocationTargetException)?.targetException ?: t
+        Diag.warn(TAG, "MV 后恢复失败：${cause.javaClass.simpleName}: ${cause.message}")
+        false
+    }
+
+    /** 主播放器当前是否在播放；查不到时 null（宿主 < 1.20.0 或调用失败）。 */
+    fun isHostPlaying(): Boolean? = queryIsPlaying()
+
     fun play(song: Song, stream: StreamInfo, localFile: File?): Boolean {
         return try {
             val ctrl = ensureController() ?: return false

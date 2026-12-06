@@ -477,6 +477,8 @@ private fun SongResultList(
                                     showAlbum = showAlbum,
                                     onRowClick = { onPick(song, result.songs, index) },
                                     favorite = song,
+                                    // 右键「播放 MV」：没有关联 MV 的歌点下去不会有反应（见 requestMv）
+                                    onMv = { requestMv(song) },
                                 )
                             }
                         }

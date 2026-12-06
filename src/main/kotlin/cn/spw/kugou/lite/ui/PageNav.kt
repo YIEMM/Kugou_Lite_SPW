@@ -51,6 +51,14 @@ object PageNav {
          * 表现为「打开歌曲列表直接刷新替代了原来的歌」（用户报告 2026-11-28）。
          */
         val discoverBatch: List<Song> = emptyList(),
+
+        /**
+         * MV 页要播放的那首歌。
+         *
+         * 直接放 Song 对象而不是 id：MV 页要标题/歌手/album_audio_id 三样，
+         * 按 id 反查要么再打一次接口、要么依赖某个列表驻留，都不如随帧带走。
+         */
+        val mvSong: Song? = null,
     )
 
     /** 导航栈：`stack[0]` 是 Home 帧之下被压住的帧，最后一个元素是当前帧之下的一层。 */
@@ -104,6 +112,11 @@ object PageNav {
     var declaredCount: Int
         get() = current.declaredCount
         internal set(value) { current = current.copy(declaredCount = value) }
+
+    /** MV 页要播放的歌（栈顶帧投影）。 */
+    var mvSong: Song?
+        get() = current.mvSong
+        internal set(value) { current = current.copy(mvSong = value) }
 
     /** 数字 listid（走 ownList 接口用）。 */
     var numericListId: String
@@ -240,6 +253,16 @@ object PageNav {
         go(KugouLiteTab.History)
     }
 
+    /**
+     * 打开 MV 播放页。
+     *
+     * 用 pushDetail 而不是 go：MV 是从「当前列表」里点开的，返回必须回到那个列表，
+     * 而不是回到首页。帧里带上整首 Song，页面不再反查。
+     */
+    fun openMv(song: Song) {
+        pushDetail(Frame(KugouLiteTab.Mv, title = "${song.title} MV", mvSong = song))
+    }
+
     /** 打开发现页编辑面板。 */
     fun openDiscoverEditor() {
         pushDetail(Frame(KugouLiteTab.DiscoverEditor))
@@ -307,4 +330,7 @@ enum class KugouLiteTab {
 
     /** 发现页编辑面板。 */
     DiscoverEditor,
+
+    /** MV 播放页（歌曲行右键进入）。 */
+    Mv,
 }

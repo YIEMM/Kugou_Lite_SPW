@@ -570,6 +570,7 @@ private fun SongTableState(state: Async<List<Song>?>, emptyText: String) {
                                 duration = song.durationText,
                                 onRowClick = { playSongsFromQueue(list, i) },
                                 favorite = song,
+                                onMv = { requestMv(song) },
                             )
                         }
                     }

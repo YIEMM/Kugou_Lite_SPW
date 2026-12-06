@@ -107,6 +107,7 @@ fun AlbumPage() {
                                     showAlbum = false,
                                     onRowClick = { playSongsFromQueue(list, index) },
                                     favorite = song,
+                                    onMv = { requestMv(song) },
                                 )
                             }
                         }

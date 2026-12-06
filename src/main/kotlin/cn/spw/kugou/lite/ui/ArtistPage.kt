@@ -406,6 +406,7 @@ private fun HotSongs(
                                 duration = song.durationText,
                                 showAlbum = showAlbum,
                                 onRowClick = { playSongsFromQueue(list, index) },
+                                onMv = { requestMv(song) },
                                 cells = DataTableCells(
                                     onAlbum = if (song.albumId.isNotBlank()) {
                                         { PageNav.openAlbum(song.albumId, song.albumName ?: "专辑") }

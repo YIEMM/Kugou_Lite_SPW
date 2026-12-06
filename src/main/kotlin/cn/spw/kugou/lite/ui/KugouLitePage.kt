@@ -91,6 +91,7 @@ internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().low
     "welfare" -> KugouLiteTab.Welfare
     "discoverdetail" -> KugouLiteTab.DiscoverDetail
     "discovereditor" -> KugouLiteTab.DiscoverEditor
+    "mv" -> KugouLiteTab.Mv
     else -> KugouLiteTab.Home // home / discover 别名 / 未知值
 }
 
@@ -180,6 +181,19 @@ private fun KugouLiteBody() {
             onBack = { PageNav.backHome() },
         ) {
             AlbumPage()
+        }
+
+        // MV 页：帧里带着歌；万一帧丢了（理论上不会）也不崩，给一句提示。
+        KugouLiteTab.Mv -> SubPage(
+            title = PageNav.detailTitle.ifBlank { "MV" },
+            onBack = { PageNav.backHome() },
+        ) {
+            val song = PageNav.mvSong
+            if (song == null) {
+                Text3("没有要播放的 MV", color = KugouTheme.colors.muted)
+            } else {
+                MvPlayerPage(song)
+            }
         }
     }
 }

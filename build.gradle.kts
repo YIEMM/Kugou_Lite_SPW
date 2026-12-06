@@ -50,6 +50,21 @@ dependencies {
     // NoSuchMethodError，而不是运行到组合期才静默失败。
     compileOnly(libs.salt.ui)
 
+    // SPW Media Runtime 的编译期 SDK（MV 播放用）。
+    //
+    // ## 为什么是 implementation 而不是 compileOnly
+    //
+    // SDK 是**每个插件各带一份**的轻量控制层（官方文档明确要求不要 compileOnly）：
+    // 它只含协议与 JMX 客户端，不含 FFmpeg/libmpv。真正的解码器在用户从创意工坊
+    // 安装并启用的「SPW Media Runtime」插件里，通过 JVM 内 JMX MBean 通信
+    // （dev.gaboron.spwmedia:type=Runtime,protocol=1）。
+    //
+    // 所以：SDK 打在插件 lib/ 里；Runtime 缺失时 SDK.connect() 抛
+    // RUNTIME_UNAVAILABLE，MV 页面据此降级提示，插件本体照常工作（R22）。
+    implementation("io.github.gaboron.spwmedia:spw-media-sdk:0.2.1")
+    // Compose 视频帧显示（MediaSurface）。与 SDK 同版本，由宿主 Skia 渲染。
+    implementation("io.github.gaboron.spwmedia:spw-media-sdk-compose:0.2.1")
+
     // ASM 是插件自己的依赖，要打包进 lib/
     implementation("org.ow2.asm:asm:9.10.1")
 

@@ -31,7 +31,17 @@ import androidx.compose.ui.geometry.Offset
 import cn.spw.kugou.lite.sidecar.Song
 import cn.spw.kugou.lite.sidecar.BadgePolicy
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
+import cn.spw.kugou.lite.diag.Diag
+import cn.spw.kugou.lite.sidecar.MvApi
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -278,6 +288,15 @@ internal fun DataTableRow(
      * 弹层本体见 [SongRankingSheet]；DetailPage 的接线由 lead 统一提交。
      */
     onRanking: (() -> Unit)? = null,
+    /**
+     * 传入时该行支持右键 →「播放 MV」。
+     *
+     * 与 [favorite] / [onRanking] 同为可选参数，现有调用点零改动。
+     * 菜单项**只在调用方确认这首歌有 MV 时**才传（由调用方负责查询），
+     * 所以这里不做「有没有 MV」的判断 —— 那是 [MvApi] 的职责，且要触网，
+     * 不能在每行组合时同步查。
+     */
+    onMv: (() -> Unit)? = null,
 ) {
     val c = KugouTheme.colors
     var hovered by remember { mutableStateOf(false) }
@@ -286,6 +305,9 @@ internal fun DataTableRow(
     // 零网络请求。media_privilege 与实际可播性无相关性（Models.playabilityOf
     // 反证），所以声明受限只标弱提示「受限」，不标死「无版权」；点击后
     // probePlayability 回写 probed，effectiveBadge 自动升级/降级修正。
+    // 右键菜单是否展开（只有传了 onMv 才会用到）
+    var menuOpen by remember { mutableStateOf(false) }
+
     val resolvedBadge = badge ?: favorite?.let { song ->
         BadgePolicy.badgeText(
             BadgePolicy.effectiveBadge(
@@ -294,6 +316,7 @@ internal fun DataTableRow(
             ),
         )
     }
+    Box {
     Row(
         modifier
             .fillMaxWidth()
@@ -302,6 +325,16 @@ internal fun DataTableRow(
             .clickable { onRowClick() }
             .onPointerEvent(PointerEventType.Enter) { hovered = true }
             .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            // 右键：只有调用方声明了 onMv 才拦截。
+            //
+            // 宿主没有 ContextMenu 扩展点（SaltUi 未暴露右键菜单包装），
+            // 所以插件自绘 Popup。这里只负责「识别右键并打开菜单」，
+            // 菜单内容由本组件在下方 Popup 里渲染。
+            .onPointerEvent(PointerEventType.Press) { event ->
+                if (onMv != null && event.button == PointerButton.Secondary) {
+                    menuOpen = true
+                }
+            }
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -382,6 +415,84 @@ internal fun DataTableRow(
             maxLines = 1,
         )
     }
+
+    // 右键菜单（只有传了 onMv 的行才有）
+    //
+    // 为什么不用 Material3 的 DropdownMenu：本插件**没有** material3 依赖
+    // （只用 compose foundation + 宿主 SaltUI），引入它会在宿主类路径上
+    // 多一份 Material 主题，与宿主外观冲突。所以用基础 Popup 自绘，
+    // 配色全部走 [KugouColors]，与菜单外的界面同一套色。
+    if (onMv != null && menuOpen) {
+        Popup(
+            popupPositionProvider = remember {
+                object : PopupPositionProvider {
+                    override fun calculatePosition(
+                        anchorBounds: IntRect,
+                        windowSize: IntSize,
+                        layoutDirection: LayoutDirection,
+                        popupContentSize: IntSize,
+                    ): IntOffset {
+                        // 贴在行左下方；下方放不下时翻到上方
+                        val below = anchorBounds.bottom + 4
+                        val top = if (below + popupContentSize.height <= windowSize.height) {
+                            below
+                        } else {
+                            (anchorBounds.top - popupContentSize.height - 4).coerceAtLeast(0)
+                        }
+                        return IntOffset(anchorBounds.left + 48, top)
+                    }
+                }
+            },
+            onDismissRequest = { menuOpen = false },
+            properties = PopupProperties(focusable = true),
+        ) {
+            Column(
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.cardBackground)
+                    .width(120.dp)
+                    .padding(vertical = 4.dp),
+            ) {
+                Text3(
+                    text = "播放 MV",
+                    color = c.text,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            menuOpen = false
+                            onMv.invoke()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+    }
+    }
+}
+
+/**
+ * 歌曲行右键「播放 MV」的接线助手。
+ *
+ * ## 为什么要有这个函数
+ *
+ * 「这一行要不要右键菜单」取决于**这首歌有没有 MV**，而那是一次网络查询。
+ * 如果在每行组合时同步查，列表滚动会把边车打爆；而完全不查、一律给菜单，
+ * 用户点开就会发现一半的歌没有 MV —— 与确认过的「没有就静默隐藏」相悖。
+ *
+ * 折中做法：
+ *
+ * 1. 组合时不查（[onMv] 直接给回调，菜单项永远存在）；
+ * 2. 用户真的右键下去时，在执行动作前查一次，查不到就打一句日志、不跳页。
+ *
+ * 这样既没有预查询的性能问题，也不会把用户送进一个空页面。
+ * 查询结果由 [MvApi] 自己缓存 10 分钟，同一首歌重复右键不会再打接口。
+ */
+internal fun requestMv(song: Song) {
+    if (!MvApi.hasMvFor(song)) {
+        Diag.info("[mv] 「${song.title}」没有可播放的 MV，静默忽略（确认卡：无 MV 不显示、不跳转）")
+        return
+    }
+    PageNav.openMv(song)
 }
 
 /**
