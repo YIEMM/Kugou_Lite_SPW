@@ -14,11 +14,70 @@ class ListenReporterTest {
         thresholdSec: Int = 60,
         reportFn: (mixsongid: String, durationMs: Long) -> Boolean = { _, _ -> true },
         clock: () -> Long = { System.currentTimeMillis() },
+        startFn: (mixsongid: String) -> Boolean = { _ -> true },
     ): ListenReporter = ListenReporter(
         thresholdSec = thresholdSec,
         reportFn = reportFn,
         clock = clock,
+        startFn = startFn,
     )
+
+    // ---------------- 2026-12-06 增：start 事件（用户报「上报成功但历史看不到」） ----------------
+    // 诊断：MD3（实证可进历史）报 start+end 成对开会话；我们只发孤 end，服务端
+    // 接受（status 1）但不记账。新契约：每曲目首个播放采样先发 start（一次），
+    // 失败不重试（MD3 同款），end 照旧。
+
+    @org.junit.jupiter.api.Test
+    fun `首个播放采样发一次 start`() {
+        val starts = mutableListOf<String>()
+        val r = reporter(thresholdSec = 60, startFn = { id -> starts.add(id); true })
+        repeat(5) { r.onSample("kugou-1", "123", playing = true, deltaMs = 7_000L) }
+        org.junit.jupiter.api.Assertions.assertEquals(listOf("123"), starts, "start 只发一次，且在首次播放采样")
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `start 失败不影响后续 end 上报`() {
+        var ends = 0
+        val r = reporter(thresholdSec = 10, reportFn = { _, _ -> ends++; true }, startFn = { _ -> false })
+        repeat(2) { r.onSample("kugou-1", "123", playing = true, deltaMs = 6_000L) }
+        assertEquals(1, ends, "start 失败不阻断 end")
+        assertTrue(r.reportedOnce("kugou-1"))
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `暂停采样不发 start`() {
+        var starts = 0
+        val r = reporter(thresholdSec = 60, startFn = { _ -> starts++; true })
+        r.onSample("kugou-1", "123", playing = false, deltaMs = 7_000L)
+        assertEquals(0, starts, "非播放采样不 start")
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `skip 过的曲目不发 start`() {
+        var starts = 0
+        val r = reporter(thresholdSec = 60, startFn = { _ -> starts++; true })
+        r.skip("kugou-bad")
+        repeat(3) { r.onSample("kugou-bad", "123", playing = true, deltaMs = 7_000L) }
+        assertEquals(0, starts, "永久跳过的曲目不 start")
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `不同曲目各自 start 一次`() {
+        val starts = mutableListOf<String>()
+        val r = reporter(thresholdSec = 60, startFn = { id -> starts.add(id); true })
+        r.onSample("kugou-1", "11", playing = true, deltaMs = 1_000L)
+        r.onSample("kugou-1", "11", playing = true, deltaMs = 1_000L)
+        r.onSample("kugou-2", "22", playing = true, deltaMs = 1_000L)
+        org.junit.jupiter.api.Assertions.assertEquals(listOf("11", "22"), starts)
+    }
+
+    @org.junit.jupiter.api.Test
+    fun `阈值 0 禁用时不发 start`() {
+        var starts = 0
+        val r = reporter(thresholdSec = 0, startFn = { _ -> starts++; true })
+        r.onSample("kugou-1", "123", playing = true, deltaMs = 7_000L)
+        assertEquals(0, starts, "禁用 = 完全不采样")
+    }
 
     @org.junit.jupiter.api.Test
     fun `累计达到阈值即上报一次 end 事件`() {
@@ -163,5 +222,25 @@ class ListenReporterTest {
         // 成功后下一首全新曲目：退避已重置，立即可试
         r.onSample("kugou-s2", "9", playing = true, deltaMs = 12_000L)
         assertTrue(r.reportedOnce("kugou-s2"), "退避状态已清，新曲达标即报")
+    }
+
+    // ---------------- 2026-12-06 增：inBackoff（误导日志修复的判定依据） ----------------
+    // 旧调用方拿 !reportedOnce(id) 当失败依据 → 每曲在时长没攒够时也打一条
+    // 「未确认成功（保留累计值…重试）」。新契约：只有真实尝试且失败才算重试态。
+
+    @org.junit.jupiter.api.Test
+    fun `inBackoff 只在真实失败后为真`() {
+        var now = 0L
+        var fail = true
+        val r = reporter(thresholdSec = 10, reportFn = { _, _ -> !fail }, clock = { now })
+        assertFalse(r.inBackoff(), "未尝试过 = 不在重试态（未达阈值的静默不是失败）")
+        r.onSample("kugou-1", "1", playing = true, deltaMs = 3_000L) // 3s < 10s，还没到阈值
+        assertFalse(r.inBackoff(), "未达阈值的采样不产生失败")
+        r.onSample("kugou-1", "1", playing = true, deltaMs = 9_000L) // 12s ≥ 10s → 尝试 → 失败
+        assertTrue(r.inBackoff(), "真实失败后进入重试态")
+        fail = false
+        now += 2_000L
+        r.onSample("kugou-1", "1", playing = true, deltaMs = 0L) // 重试成功
+        assertFalse(r.inBackoff(), "成功后重试态清零")
     }
 }

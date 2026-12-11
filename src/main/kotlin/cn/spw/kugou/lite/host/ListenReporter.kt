@@ -17,12 +17,21 @@ class ListenReporter(
     private val reportFn: (mixsongid: String, playedMs: Long) -> Boolean,
     /** 时钟（可注入：退避判定纯逻辑化，测试推进虚拟时间不真等）。 */
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /**
+     * start 事件通道（2026-12-06）：/user/listen/report 是「开始 + 结束」成对的会话，
+     * 只发孤 end 服务端接受但不进播放历史（MD3 的做法是切歌先 start）。
+     * 每曲首个播放采样发一次，失败不重试（MD3 同款，等下次 start 重建会话）。
+     */
+    private val startFn: (mixsongid: String) -> Boolean = { _ -> true },
 ) {
     /** 同会话已成功上报/永久跳过的曲目（一次性集合，两种终态共用）。 */
     private val reported = HashSet<String>()
 
     /** 每曲累计真实播放毫秒（暂停不计）。 */
     private val accumulated = HashMap<String, Long>()
+
+    /** 本会话已发过 start 的曲目。 */
+    private val started = HashSet<String>()
 
     /** 连续失败次数（成功或曲目一次性锁定后清零）。退避按通道算——频控是整条 CSCC 通道的事。 */
     private var consecutiveFailures = 0
@@ -33,6 +42,14 @@ class ListenReporter(
 
     /** 供测试断言一次性状态。 */
     fun reportedOnce(trackId: String): Boolean = trackId in reported
+
+    /**
+     * 是否处于「上报失败后的退避态」（2026-12-06 误导日志修复的判定依据）。
+     * 未达阈值的静默**不是**失败——旧调用方拿 `!reportedOnce(id)` 当失败依据，
+     * 导致每首歌在时长没攒够时也打一条「未确认成功（保留累计值…重试）」。
+     * 只有真实尝试且失败（consecutiveFailures > 0）才算进入重试态。
+     */
+    fun inBackoff(): Boolean = consecutiveFailures > 0
 
     /** 仅供测试：距 nowMs 是否已过退避窗口（生产路径用 System.currentTimeMillis() 自查）。 */
     fun shouldAttemptNow(): Boolean = clock() >= nextAttemptAtMs
@@ -52,6 +69,9 @@ class ListenReporter(
     fun onSample(trackId: String, mixsongid: String, playing: Boolean, deltaMs: Long): Boolean {
         if (thresholdSec <= 0) return false // 0=禁用
         if (trackId in reported) return false
+        if (playing && started.add(trackId)) {
+            runCatching { startFn(mixsongid) }
+        }
         if (playing) {
             val total = (accumulated[trackId] ?: 0L) + deltaMs.coerceAtLeast(0L)
             accumulated[trackId] = total
@@ -76,3 +96,4 @@ class ListenReporter(
         return false
     }
 }
+

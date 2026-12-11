@@ -2,6 +2,7 @@ package cn.spw.kugou.lite.host
 
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.AudioCache
+import cn.spw.kugou.lite.sidecar.EmbeddedCover
 import cn.spw.kugou.lite.sidecar.KugouApi
 import cn.spw.kugou.lite.sidecar.Song
 import cn.spw.kugou.lite.sidecar.StreamInfo
@@ -123,16 +124,34 @@ private const val QUEUE_FILL_AHEAD = 3
     /**
      * `refreshCurrentCover()` —— 让宿主重新从本地文件读封面。
      *
-     * 宿主的封面链路是 `PlaybackService.refreshCurrentCover`
-     * → `TagParser.readImage(path)`，只在切歌时自动读一次。
-     * 首次下载时我们写 ID3 之前它已经读过，于是停在 ♪ 占位，
-     * 必须显式再触发一次。
+     * 只在两种情形调用（见 [requestCoverRefresh]）：重建音源之后 —— 那是托管加载，
+     * 宿主不读封面；或探针发现宿主确实没有封面（[scheduleCoverEnsure]）。宿主每收到
+     * 一次重读，都会向 UI 发一条新的封面内容并播一次过渡动画，所以不能每次切歌都调。
      */
     @Volatile
     private var refreshCoverMethod: java.lang.reflect.Method? = null
 
     /** 封面刷新的冷却，避免连续切歌时反复重解码。 */
     private val coverCooldown = CoverRefreshPolicy.Cooldown()
+
+    /** 控制器上取宿主 `PlaybackService` 的方法（解析成功才缓存，R21）。 */
+    @Volatile
+    private var hostServiceGetter: java.lang.reflect.Method? = null
+
+    /** 取不到上面的方法时，退回控制器里类型为 `PlaybackService` 的字段（解析成功才缓存）。 */
+    @Volatile
+    private var hostServiceField: java.lang.reflect.Field? = null
+
+    /** `PlaybackService` 里的 `imageBitmapOwner` 字段，连同它所属的类一起缓存。 */
+    @Volatile
+    private var coverOwnerField: java.lang.reflect.Field? = null
+
+    @Volatile
+    private var coverOwnerFieldClass: Class<*>? = null
+
+    /** 「读不到宿主封面状态」只警告一次，免得每轮探测刷屏。 */
+    @Volatile
+    private var coverStateFailureReported = false
 
     /**
      * 播放一首歌。
@@ -618,12 +637,48 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /** 更新队列里的某一项。 */
-    private fun updateItem(ctrl: Any, item: Any) {
+    private fun updateItem(ctrl: Any, item: Any) = updateItems(ctrl, listOf(item))
+
+    /** 一次更新队列里的多项（宿主接口本来就收数组，合并成一次命令）。 */
+    private fun updateItems(ctrl: Any, items: List<Any>) {
+        if (items.isEmpty()) return
         updateMediaItemsMethod?.let { m ->
             val paramType = m.parameterTypes[0]
-            val arr = java.lang.reflect.Array.newInstance(paramType.componentType, 1)
-            java.lang.reflect.Array.set(arr, 0, item)
+            val arr = java.lang.reflect.Array.newInstance(paramType.componentType, items.size)
+            items.forEachIndexed { i, item -> java.lang.reflect.Array.set(arr, i, item) }
             m.invoke(ctrl, arr)
+        }
+    }
+
+    /**
+     * 把「缓存里已经有文件、但宿主队列里还是空壳」的队列项补上地址（见 [QueueBackfillPolicy]）。
+     *
+     * 预载一批结束后调用。合并成**一次** `updateMediaItems`，不做逐首更新。
+     * 逐首判定见 [QueueBackfillPolicy]；这里只负责取数、下发、登记。
+     *
+     * @return 回填的项数；没有可回填的、或宿主接口不可用时返回 0，绝不抛异常
+     */
+    internal fun backfillCachedPaths(): Int {
+        val songs = runCatching { TrackWatcher.snapshot() }.getOrDefault(emptyList())
+        val picked = QueueBackfillPolicy.select(
+            songs = songs,
+            currentTrackId = TrackWatcher.currentTrackId(),
+            registeredPath = { lastQueuedPath[buildTrackId(it)] },
+            cachedPath = { cachedLocalPath(it) },
+        )
+        if (picked.isEmpty()) return 0
+        return try {
+            val items = picked.mapNotNull { (s, path) -> newMediaItem(s, buildTrackId(s), path) }
+            val ctrl = ensureController() ?: return 0
+            updateItems(ctrl, items)
+            // 下发之后再登记：登记即「宿主正在用的地址」，没发出去就不算
+            picked.forEach { (s, path) -> lastQueuedPath[buildTrackId(s)] = path }
+            Diag.info(TAG, "队列地址回填 ${items.size} 首（预载后，已缓存但队列里还是空壳）")
+            items.size
+        } catch (t: Throwable) {
+            val cause = (t as? InvocationTargetException)?.targetException ?: t
+            Diag.warn(TAG, "队列地址回填失败（切歌时会现补）：${cause.javaClass.simpleName}: ${cause.message}")
+            0
         }
     }
 
@@ -644,7 +699,12 @@ private const val QUEUE_FILL_AHEAD = 3
      * - path 已正确（命中缓存）→ 什么都不做
      * - path 需要更新 → 只 `updateMediaItems`，让宿主按新 path 加载
      */
-    fun rebindCurrent(song: Song, stream: StreamInfo, localFile: File?): Boolean {
+    internal fun rebindCurrent(
+        song: Song,
+        stream: StreamInfo,
+        localFile: File?,
+        switchSnapshot: SwitchPathSnapshot? = null,
+    ): Boolean {
         val ctrl = controller ?: ensureController() ?: return false
         val trackId = buildTrackId(song)
         val path = localFile?.absolutePath
@@ -654,9 +714,34 @@ private const val QUEUE_FILL_AHEAD = 3
                 return false
             }
 
-        // 切歌发生时，这一项在宿主队列里原本有没有可用地址？
-        // 这决定了下面的启动方式（见 TrackStartPolicy 的注释表格）。
-        val hadValidPath = lastQueuedPath[trackId].orEmpty().isNotBlank()
+        // 切歌发生时，这一项在宿主队列里原本的地址。有没有可用地址决定了下面的启动方式
+        //（见 TrackStartPolicy 的注释表格）；是不是空占位、有没有变，还决定封面要管到哪一步。
+        //
+        // 只认检测到切歌那一刻的快照，不在这里现读 lastQueuedPath：从检测到切歌到走到这里，
+        // 后台补齐线程可能刚好把这首下完并登记了有效地址（见 SwitchPathSnapshot 的说明）。
+        // 两个判定（启动、封面）同源于这一个值。
+        val registeredPath = lastQueuedPath[trackId]
+        val previousPath = pathBeforeRebind(switchSnapshot, trackId, registeredPath)
+        if (previousPath.isBlank() && !registeredPath.isNullOrBlank()) {
+            Diag.info(TAG, "切歌时「${song.title}」还是空占位（事后才登记了地址），按重建处理")
+        }
+        val hadValidPath = previousPath.isNotBlank()
+
+        // 从未写过元数据（writeAt <= 0）按「无记录」交给判定处理
+        val writeAt = AudioCache.lastMetadataWriteAt
+        val msSinceWrite = if (writeAt <= 0L) null else System.currentTimeMillis() - writeAt
+        val action = CoverRefreshPolicy.coverAction(
+            pathWasBlank = previousPath.isBlank(),
+            pathChanged = previousPath != path,
+            msSinceMetadataWrite = msSinceWrite,
+        )
+
+        // 文件里有没有封面帧：后面「等不等宿主应用」「重读还是探测」都只看它，只解析一次。
+        // 没有本地文件（纯 HTTP 流）无从判断，按没有处理。
+        // 按格式判断（ID3 的 APIC / FLAC 的 PICTURE 块）：只认 ID3 的话无损恒为「没有封面」，
+        // 而用户曲库几乎全是无损，见 EmbeddedCover。
+        val coverRefreshable = localFile != null && EmbeddedCover.hasEmbeddedCover(localFile)
+        val startedAt = System.currentTimeMillis()
 
         return try {
             val item = newMediaItem(song, trackId, path)
@@ -664,6 +749,48 @@ private const val QUEUE_FILL_AHEAD = 3
                 updateItem(ctrl, item)
                 lastQueuedPath[trackId] = path
                 Diag.info(TAG, "已更新队列项「${song.title}」path=${if (localFile != null) "本地" else "HTTP"}")
+            }
+
+            // ---------------------------------------------------------------
+            // 地址是从空占位补上的：先等宿主把这条队列项用上，再重建音源。
+            //
+            // 插件重建音源是「托管加载」：宿主在 onLoaded 回调里跳过封面读取
+            // （managed == true 时直接 return），三个子路径都是如此。所以这次的封面
+            // 只能由插件自己在重建之后重读，指望不上宿主自读。
+            //
+            // 等，是为了插件那次重读读得到：refreshCurrentCover() 读的是
+            // player.currentMediaItem，宿主处理 updateMediaItems 这条异步命令时才把
+            // 新地址换进播放器的当前对象。抢在前面重读，读到的是空占位：重读落空，
+            // 还要吃 5 秒冷却。
+            //
+            // 重建本身不依赖这次等待，所以没有封面可重读就不等（白等只是让起播晚
+            // 100–200ms）；没有队列项可等（item == null）时也不等。等待期间切歌则
+            // 放弃重建。判定见 CoverRefreshPolicy.shouldWaitForHostApply 与 CoverRefreshGate，
+            // 阻塞等待见 CoverRefreshWaiter。
+            // ---------------------------------------------------------------
+            if (
+                CoverRefreshPolicy.shouldWaitForHostApply(
+                    itemSent = item != null,
+                    action = action,
+                    coverRefreshable = coverRefreshable,
+                )
+            ) {
+                val waitStartedAt = System.currentTimeMillis()
+                val outcome = CoverRefreshWaiter().await(
+                    trackId = trackId,
+                    expectedPath = path,
+                    now = { System.currentTimeMillis() },
+                    sleep = { Thread.sleep(it) },
+                    read = { TrackWatcher.readIdentityFromQueueState() },
+                )
+                if (outcome == CoverRefreshWaiter.Outcome.SWITCHED_AWAY) {
+                    Diag.info(TAG, "重建前已切歌，放弃重建「${song.title}」")
+                    return false
+                }
+                // gate 要连续两次匹配才放行，所以无论哪种结果都至少等过一个轮询周期
+                val waitedMs = System.currentTimeMillis() - waitStartedAt
+                val timedOut = if (outcome == CoverRefreshWaiter.Outcome.TIMED_OUT) "（超时，照常重建）" else ""
+                Diag.info(TAG, "等待宿主应用队列项 ${waitedMs}ms「${song.title}」$timedOut")
             }
 
             // ---------------------------------------------------------------
@@ -678,10 +805,20 @@ private const val QUEUE_FILL_AHEAD = 3
             // ---------------------------------------------------------------
             ensurePlaying(ctrl, song, trackId, path, hadValidPath)
 
-            // 若刚才真的写了封面/歌词，宿主的播放条还停在旧状态（或 ♪ 占位），
-            // 必须让它重读一次文件 —— 否则表现为「第一次播放没封面没歌词，
-            // 切一下别的歌再回来才正常」。判定见 CoverRefreshPolicy。
-            maybeRefreshCover(ctrl, song, trackId)
+            // 重建/补 play 之后的封面动作（判定见 CoverRefreshPolicy.followUp）：
+            // - 重建了音源 → 托管加载，宿主不读封面：立刻由插件重读；
+            // - 只换了地址 / 刚写过元数据 → 宿主可能自己读到：走探针，确实没有才兜底重读；
+            // - 文件没有封面帧 → 什么都不做，重读也读不出图，只会多一次过渡动画。
+            when (CoverRefreshPolicy.followUp(action, coverRefreshable)) {
+                CoverRefreshPolicy.FollowUp.REFRESH_NOW ->
+                    requestCoverRefresh(
+                        ctrl, song, trackId,
+                        what = "重建音源后重读封面",
+                        elapsedMs = System.currentTimeMillis() - startedAt,
+                    )
+                CoverRefreshPolicy.FollowUp.PROBE -> scheduleCoverEnsure(ctrl, song, trackId)
+                CoverRefreshPolicy.FollowUp.NOTHING -> Unit
+            }
             true
         } catch (t: Throwable) {
             val cause = (t as? InvocationTargetException)?.targetException ?: t
@@ -691,38 +828,103 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /**
-     * 元数据刚写入时，让宿主重新读取封面（与歌词）。
+     * 探针：只在宿主确实没有封面时，才请它重读一次。
      *
-     * ## 为什么必须显式触发
+     * ## 为什么不能每次切歌都重读
      *
-     * 宿主的封面链路 `PlaybackService.refreshCurrentCover` →
-     * `TagParser.readImage(path)` 只在**切歌**时自动跑一次。首次播放时
-     * 我们才刚下载文件并写入 APIC 帧，宿主的读取早于写入完成，于是拿到
-     * 空结果并停在 ♪ 占位 —— 这正是用户看到的「第一次没封面没歌词，
-     * 先放别的歌再回来就正常」。
+     * 宿主 1.20.0 反汇编查实（2026-12-05）：`refreshCurrentCover()` →
+     * `updateImageBitmap` → `PlaybackMonitorKt.updateImageBitmap(monitor, owner, key)`
+     * → `mutableImageBitmap.tryEmit(PlaybackCoverContent(key, owner))`。
+     * **每重读一次，就向 UI 发一条新的封面内容，UI 因此播一次「切歌」过渡动画。**
+     * 宿主已经有封面时再重读，只会多一次动画。
      *
-     * 参考实现 Salt-Extend-Online 的 PlaybackCoverRefresh 也是同样做法：
-     * 写完后在 **UI 线程**显式调 `refreshCurrentCover()`。
+     * ## 探针只管「宿主可能自己读到」的情形
      *
-     * ## 线程
+     * 宿主只在**非托管加载**时自己读封面：`PlaybackService$onPlayerSet$1.onLoaded` →
+     * `lyricsLoader.onLoaded(item, managed)` → 协程里
+     * `applyReplayGain(item); if (managed) return; updateImageBitmap(item); updateJMTC(item)`。
+     * 普通切歌（宿主自己选的队列项）是非托管加载，它会自读；只换地址时
+     * （`updateCurrentPlayerMediaItem` 只换对象不重载）则不会。所以地址变了、或近期
+     * 写过元数据这两类不立刻重读，先探测。
      *
-     * 宿主该方法会碰 Compose 状态，必须在 EDT（Swing 事件线程）执行。
-     * 用 `SwingUtilities.invokeLater` 投递，失败静默降级（封面缺失
-     * 不该影响播放）。
+     * 插件重建音源是**托管加载**（`MusicVideoAudioSwitcher` 的三个子路径键都匹配），
+     * 宿主不读封面 —— 那条路不走探针，重建之后由 [rebindCurrent] 直接重读
+     * （见 [CoverRefreshPolicy.followUp]）。
+     *
+     * ## 探测什么、什么时候重读
+     *
+     * `updateImageBitmap` 读不到图时把 `PlaybackService.imageBitmapOwner` 置为 null，
+     * 读到时非空 —— 这就是「宿主当前有没有封面」，见 [hostHasNoCover]。
+     * 补 play 之后不立刻下结论，按 [CoverEnsurePlan] 的时间表探测
+     * （[ENSURE_FIRST_CHECK_MS] 探第一次，[ENSURE_DEADLINE_MS] 探第二次，只探两次）：
+     * 宿主已有封面 → 结束；连续两次都没有 → 重读一次；期间切歌 → 静默结束。
+     *
+     * 探测跑在 [delayedPlayExecutor] 上。
      */
-    private fun maybeRefreshCover(ctrl: Any, song: Song, trackId: String) {
-        val refresh = refreshCoverMethod ?: return
-        val writeAt = AudioCache.lastMetadataWriteAt
-        if (writeAt <= 0L) return
-        // 只在「刚刚写过」时才刷新（10 秒窗口内），避免陈旧写入误触发
-        if (System.currentTimeMillis() - writeAt > 10_000L) return
-        if (!coverCooldown.shouldRefresh(trackId, System.currentTimeMillis())) return
+    private fun scheduleCoverEnsure(ctrl: Any, song: Song, trackId: String) {
+        val startedAt = System.currentTimeMillis()
 
+        fun check(plannedElapsedMs: Long) {
+            val elapsedMs = System.currentTimeMillis() - startedAt
+            // 用计划时刻作下限：最后一次探测的计划时刻就是截止点。系统时钟的读数可能
+            // 比执行器的计时差一两毫秒，不给下限的话这次会判成「继续等」，而后面已经
+            // 没有探测了，「到截止重读」就落空了。
+            val decision = CoverEnsurePlan.decide(
+                elapsedMs = maxOf(elapsedMs, plannedElapsedMs),
+                hostHasNoCover = hostHasNoCover(ctrl),
+                sameTrack = TrackWatcher.currentTrackId() == trackId,
+            )
+            when (decision) {
+                CoverEnsurePlan.Decision.SATISFIED ->
+                    Diag.info(TAG, "宿主已有封面，无需重读「${song.title}」（${elapsedMs} ms）")
+                CoverEnsurePlan.Decision.REFRESH ->
+                    requestCoverRefresh(ctrl, song, trackId, what = "封面兜底重读", elapsedMs = elapsedMs)
+                // 已切歌：这一轮是给旧曲目排的，什么都不做
+                CoverEnsurePlan.Decision.CANCEL -> Unit
+                CoverEnsurePlan.Decision.WAIT -> try {
+                    delayedPlayExecutor.schedule(
+                        { check(plannedElapsedMs + ENSURE_POLL_MS) },
+                        ENSURE_POLL_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS,
+                    )
+                } catch (e: Exception) {
+                    Diag.warn(TAG, "调度封面探测失败「${song.title}」：${e.message}")
+                }
+            }
+        }
+
+        try {
+            delayedPlayExecutor.schedule(
+                { check(ENSURE_FIRST_CHECK_MS) },
+                ENSURE_FIRST_CHECK_MS,
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        } catch (e: Exception) {
+            Diag.warn(TAG, "调度封面探测失败「${song.title}」：${e.message}")
+        }
+    }
+
+    /**
+     * 请宿主重读封面：冷却放行后，照旧经 EDT 调宿主的 `refreshCurrentCover()`。
+     *
+     * 两种来由共用这一条路：重建音源之后（托管加载，宿主不读封面，必须由插件读）
+     * 与探针发现宿主确实没有封面。冷却沿用 [CoverRefreshPolicy.Cooldown]：同一首
+     * 5 秒内只重读一次，避免宿主状态抖动时反复重解码、反复播过渡动画。
+     *
+     * @param what 日志里说明这次重读的来由，便于真机分类
+     * @param elapsedMs 日志用的耗时
+     */
+    private fun requestCoverRefresh(ctrl: Any, song: Song, trackId: String, what: String, elapsedMs: Long) {
+        val refresh = refreshCoverMethod ?: return
+        if (!coverCooldown.shouldRefresh(trackId, System.currentTimeMillis())) {
+            Diag.info(TAG, "${what}跳过（同一首冷却中）「${song.title}」")
+            return
+        }
         runCatching {
             javax.swing.SwingUtilities.invokeLater {
                 runCatching {
                     refresh.invoke(ctrl)
-                    Diag.info(TAG, "已请求宿主重读封面「${song.title}」")
+                    Diag.info(TAG, "${what}「${song.title}」（${elapsedMs} ms）")
                 }.onFailure {
                     Diag.warn(TAG, "刷新封面失败（不影响播放）：${it.message}")
                 }
@@ -730,6 +932,85 @@ private const val QUEUE_FILL_AHEAD = 3
         }.onFailure {
             Diag.warn(TAG, "投递封面刷新失败：${it.message}")
         }
+    }
+
+    /**
+     * 宿主当前**有没有封面**：`true` = 没有，`false` = 有，`null` = 读不到状态。
+     *
+     * 宿主 1.20.0 反汇编查实：`updateImageBitmap` 读不到图时把
+     * `PlaybackService.imageBitmapOwner`（private volatile，`RefCountedImageBitmap`）
+     * 置为 null，读到时非空。所以这个字段是不是 null，就是「宿主当前有没有封面」。
+     *
+     * 服务对象的取法：插件手里的控制器是 `PlaybackController.INSTANCE`，它的
+     * `getService$…()` 返回 `PlaybackService`。方法名后缀会随版本变，所以按
+     * 「前缀 getService + 无参 + 返回 PlaybackService」解析；取不到再退回控制器里
+     * 类型为 `PlaybackService` 的字段。
+     *
+     * 句柄解析成功才缓存（R21）；**失败不缓存**（R22），返回 null 并只警告一次 ——
+     * 调用方把 null 按「无封面」处理，到截止会兜底重读，不会因为读不到状态就不重读。
+     */
+    private fun hostHasNoCover(ctrl: Any): Boolean? {
+        try {
+            val service = hostService(ctrl)
+            if (service == null) {
+                // 方法/字段都没找到，或找到了但此刻返回的是空
+                reportCoverStateFailure("取不到宿主的 PlaybackService")
+                return null
+            }
+            val ownerField = coverOwnerFieldOf(service)
+            if (ownerField == null) {
+                reportCoverStateFailure("PlaybackService 上找不到 imageBitmapOwner 字段")
+                return null
+            }
+            return ownerField.get(service) == null
+        } catch (t: Throwable) {
+            val cause = (t as? InvocationTargetException)?.targetException ?: t
+            reportCoverStateFailure("${cause.javaClass.simpleName}: ${cause.message}")
+            return null
+        }
+    }
+
+    /** 取宿主的 `PlaybackService`；两条路都取不到返回 null（异常上抛给调用方统一报告）。 */
+    private fun hostService(ctrl: Any): Any? {
+        hostServiceGetter?.let { return it.invoke(ctrl) }
+        hostServiceField?.let { return it.get(ctrl) }
+        ctrl.javaClass.methods.firstOrNull {
+            it.name.startsWith("getService") && it.parameterCount == 0 &&
+                it.returnType.name.endsWith(".PlaybackService")
+        }?.let { m ->
+            m.isAccessible = true
+            hostServiceGetter = m
+            return m.invoke(ctrl)
+        }
+        ctrl.javaClass.declaredFields.firstOrNull {
+            it.type.name == "com.xuncorp.voxzen.service.PlaybackService"
+        }?.let { f ->
+            f.isAccessible = true
+            hostServiceField = f
+            return f.get(ctrl)
+        }
+        return null
+    }
+
+    /** 取 `PlaybackService` 里的 `imageBitmapOwner`；找不到返回 null。 */
+    private fun coverOwnerFieldOf(service: Any): java.lang.reflect.Field? {
+        val cls = service.javaClass
+        if (coverOwnerField != null && coverOwnerFieldClass === cls) return coverOwnerField
+        val found = cls.declaredFields.firstOrNull { it.name == "imageBitmapOwner" }
+            // 字段名被混淆时退回按类型找
+            ?: cls.declaredFields.firstOrNull { it.type.name.endsWith("RefCountedImageBitmap") }
+            ?: return null
+        found.isAccessible = true
+        coverOwnerField = found
+        coverOwnerFieldClass = cls
+        return found
+    }
+
+    /** 「读不到宿主封面状态」只警告一次，免得每轮探测刷屏。 */
+    private fun reportCoverStateFailure(reason: String) {
+        if (coverStateFailureReported) return
+        coverStateFailureReported = true
+        Diag.warn(TAG, "读不到宿主封面状态，按无封面兜底：$reason")
     }
 
     /**
@@ -782,7 +1063,7 @@ private const val QUEUE_FILL_AHEAD = 3
         // 说明单次 play() 在宿主正在切索引/刚从暂停恢复时同样会被吞。
         // 差别只在延迟起点：PlayOnly 无换源，200ms 起；RebindAndPlay 要等异步加载，400ms 起。
         if (plan.play) {
-            scheduleDelayedPlay(ctrl, song, trackId, action)
+            scheduleDelayedPlay(ctrl, song, trackId, action, path)
         }
     }
 
@@ -820,7 +1101,13 @@ private const val QUEUE_FILL_AHEAD = 3
         com.xuncorp.spw.workshop.api.WorkshopApi.playback.isPlaying()
     }.getOrNull()
 
-    private fun scheduleDelayedPlay(ctrl: Any, song: Song, trackId: String, action: TrackStartPolicy.Action) {
+    private fun scheduleDelayedPlay(
+        ctrl: Any,
+        song: Song,
+        trackId: String,
+        action: TrackStartPolicy.Action,
+        path: String,
+    ) {
         if (!trackStartNeedsDelayedPlay(action)) return
         val play = playMethod ?: return
         repeat(TRACK_START_MAX_DELAYED_PLAYS) { i ->
@@ -829,19 +1116,39 @@ private const val QUEUE_FILL_AHEAD = 3
             try {
                 delayedPlayExecutor.schedule({
                     // 补之前先确认「要不要补」：已切歌不补、宿主已在播不补、
-                    // 未播或状态未知才补。详见 [shouldDelayedPlay]。
+                    // 未播或状态未知才补。详见 [shouldDelayedPlay] / [decideDelayedPlay]。
                     val sameTrack = TrackWatcher.currentTrackId() == scheduledFor
-                    if (!shouldDelayedPlay(isPlaying = queryIsPlaying(), sameTrack = sameTrack)) {
-                        if (!sameTrack) {
-                            Diag.info(TAG, "延迟补 play 取消（已切歌）「${song.title}」")
-                        } else {
-                            Diag.info(TAG, "延迟补 play 跳过（宿主已在播放）「${song.title}」")
+                    val isPlaying = queryIsPlaying()
+                    when (decideDelayedPlay(isPlaying, sameTrack, i + 1 == TRACK_START_MAX_DELAYED_PLAYS, action)) {
+                        DelayedPlayDecision.SKIP -> {
+                            if (!sameTrack) {
+                                Diag.info(TAG, "延迟补 play 取消（已切歌）「${song.title}」")
+                            } else {
+                                Diag.info(TAG, "延迟补 play 跳过（宿主已在播放）「${song.title}」")
+                            }
                         }
-                        return@schedule
+
+                        DelayedPlayDecision.PLAY ->
+                            runCatching { play.invoke(ctrl) }
+                                .onSuccess { Diag.info(TAG, "延迟补 play（第 ${i + 1} 次，${delayMs}ms）「${song.title}」") }
+                                .onFailure { Diag.warn(TAG, "延迟补 play 失败「${song.title}」：${it.message}") }
+
+                        // 兜底升级（判定见 [decideDelayedPlay]）：只补 play 到最后一次，宿主手里
+                        // 仍没有加载好的音频。这里直接重建，不走 [ensurePlaying] —— 它的 3 秒
+                        // 冷却已经被这次切歌占住，会被「跳过重复启动」拦下；也不给它再排延迟补 play，
+                        // 免得兜底自己又递归出一轮。
+                        DelayedPlayDecision.REBUILD ->
+                            runCatching {
+                                pauseMethod?.invoke(ctrl)
+                                setAudioSourceMethod?.invoke(ctrl, trackId, path, 0L, true)
+                                prepareMethod?.invoke(ctrl)
+                                play.invoke(ctrl)
+                            }.onSuccess {
+                                Diag.warn(TAG, "补 play 无效，改为重建音源「${song.title}」")
+                            }.onFailure {
+                                Diag.warn(TAG, "兜底重建音源失败「${song.title}」：${it.message}")
+                            }
                     }
-                    runCatching { play.invoke(ctrl) }
-                        .onSuccess { Diag.info(TAG, "延迟补 play（第 ${i + 1} 次，${delayMs}ms）「${song.title}」") }
-                        .onFailure { Diag.warn(TAG, "延迟补 play 失败「${song.title}」：${it.message}") }
                 }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (e: Exception) {
                 Diag.warn(TAG, "调度延迟补 play 失败「${song.title}」：${e.message}")
@@ -953,10 +1260,10 @@ private const val QUEUE_FILL_AHEAD = 3
         }
         setSource?.isAccessible = true
 
-        // 封面刷新：宿主的封面链路只在切歌时读一次文件，
-        // 首次下载/写 ID3 时读到的是「还没有封面」的版本，于是停在 ♪ 占位。
-        // 参考实现 Salt-Extend-Online 的 PlaybackCoverRefresh 同样在写入后
-        // 显式调 refreshCurrentCover()。
+        // 封面重读：宿主只在非托管加载时自己读封面；插件重建音源是托管加载，
+        // 宿主不读，所以要自己补一次（见 requestCoverRefresh）；其余情形先探测、
+        // 宿主确实没有封面才补（见 scheduleCoverEnsure）。宿主每收到一次重读都会
+        // 播一次过渡动画，所以不能每次切歌都调。
         val refreshCover = ctrl.javaClass.methods.firstOrNull {
             it.name == "refreshCurrentCover" && it.parameterCount == 0
         }

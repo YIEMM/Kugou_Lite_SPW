@@ -78,4 +78,99 @@ class TrackStartPolicyTest {
         c.reset()
         assertTrue(c.shouldStart("kugou-A", nowMs = 200))
     }
+
+    // ---------------------------------------------------------------- 4d：切歌时地址的快照
+
+    @Test
+    fun `切歌时的地址取自快照，不看事后登记的地址`() {
+        // 检测到切歌时是空占位；重绑执行前补齐线程已把有效地址登记进去
+        val snapshot = SwitchPathSnapshot(trackId = "kugou-A", pathAtSwitch = "")
+        assertEquals("", pathBeforeRebind(snapshot, "kugou-A", registeredPath = "C:/cache/A.flac"))
+    }
+
+    @Test
+    fun `快照里地址有效时照实返回`() {
+        val snapshot = SwitchPathSnapshot(trackId = "kugou-A", pathAtSwitch = "C:/cache/A.flac")
+        assertEquals("C:/cache/A.flac", pathBeforeRebind(snapshot, "kugou-A", registeredPath = "C:/cache/A.flac"))
+    }
+
+    @Test
+    fun `快照不是当前曲目的时回退到登记值`() {
+        val snapshot = SwitchPathSnapshot(trackId = "kugou-B", pathAtSwitch = "")
+        assertEquals("C:/cache/A.flac", pathBeforeRebind(snapshot, "kugou-A", registeredPath = "C:/cache/A.flac"))
+    }
+
+    @Test
+    fun `没有快照时用登记值，登记也为空时按空占位`() {
+        assertEquals("C:/cache/A.flac", pathBeforeRebind(null, "kugou-A", registeredPath = "C:/cache/A.flac"))
+        assertEquals("", pathBeforeRebind(null, "kugou-A", registeredPath = null))
+    }
+
+    @Test
+    fun `快照是空占位时启动判定与封面判定走同一条重建路径`() {
+        // 两个判定都只吃 pathBeforeRebind 的结果：启动要重建，封面也要「重建后重读」
+        val snapshot = SwitchPathSnapshot(trackId = "kugou-A", pathAtSwitch = "")
+        val before = pathBeforeRebind(snapshot, "kugou-A", registeredPath = "C:/cache/A.flac")
+        assertEquals(TrackStartPolicy.Action.RebindAndPlay, TrackStartPolicy.decide(hadValidPath = before.isNotBlank()))
+        assertEquals(
+            CoverRefreshPolicy.CoverAction.REBUILD_AND_REFRESH_COVER,
+            CoverRefreshPolicy.coverAction(pathWasBlank = before.isBlank(), pathChanged = true, msSinceMetadataWrite = null),
+        )
+    }
+
+    // ---------------------------------------------------------------- 4d：补 play 无效时兜底升级
+
+    @Test
+    fun `只补 play 的最后一次仍没在播时升级为重建音频源`() {
+        assertEquals(
+            DelayedPlayDecision.REBUILD,
+            decideDelayedPlay(isPlaying = false, sameTrack = true, isLastAttempt = true, action = TrackStartPolicy.Action.PlayOnly),
+        )
+    }
+
+    @Test
+    fun `不是最后一次时仍只补 play`() {
+        assertEquals(
+            DelayedPlayDecision.PLAY,
+            decideDelayedPlay(isPlaying = false, sameTrack = true, isLastAttempt = false, action = TrackStartPolicy.Action.PlayOnly),
+        )
+    }
+
+    @Test
+    fun `已经重建过音源的路径不再重建`() {
+        assertEquals(
+            DelayedPlayDecision.PLAY,
+            decideDelayedPlay(isPlaying = false, sameTrack = true, isLastAttempt = true, action = TrackStartPolicy.Action.RebindAndPlay),
+        )
+    }
+
+    @Test
+    fun `播放状态未知时只补 play，不重建`() {
+        // 未知则补：万一宿主其实在播，重建就是「抖动」
+        assertEquals(
+            DelayedPlayDecision.PLAY,
+            decideDelayedPlay(isPlaying = null, sameTrack = true, isLastAttempt = true, action = TrackStartPolicy.Action.PlayOnly),
+        )
+    }
+
+    @Test
+    fun `已切歌或已在播放时什么都不做`() {
+        for (action in listOf(TrackStartPolicy.Action.PlayOnly, TrackStartPolicy.Action.RebindAndPlay)) {
+            assertEquals(DelayedPlayDecision.SKIP, decideDelayedPlay(false, sameTrack = false, isLastAttempt = true, action = action))
+            assertEquals(DelayedPlayDecision.SKIP, decideDelayedPlay(true, sameTrack = true, isLastAttempt = true, action = action))
+        }
+    }
+
+    @Test
+    fun `shouldDelayedPlay 与 decideDelayedPlay 对「要不要动」的结论一致`() {
+        for (playing in listOf(false, true, null)) {
+            for (same in listOf(false, true)) {
+                for (last in listOf(false, true)) {
+                    val expected = shouldDelayedPlay(playing, same)
+                    val actual = decideDelayedPlay(playing, same, last, TrackStartPolicy.Action.PlayOnly) != DelayedPlayDecision.SKIP
+                    assertEquals(expected, actual, "isPlaying=$playing sameTrack=$same isLast=$last")
+                }
+            }
+        }
+    }
 }

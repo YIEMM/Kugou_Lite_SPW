@@ -206,6 +206,25 @@ object HostTargets {
         )
     }
 
+    /**
+     * 从归档里按类名定点取一个类的字节（安装期用，见 [MiniPlayerGlass.install]）。
+     *
+     * 与整库索引分开：索引只留声明与调用点，不留字节，而这里要的是某个类的完整方法体。
+     * 每次调用都重新打开归档，**不要放进循环**。混淆名里有非 ASCII 字符也没关系：
+     * 逐条比对条目名，不依赖 `getEntry` 对名字的编码处理。找不到、归档打不开都返回 null。
+     */
+    internal fun classBytesOf(archive: File, obfClass: String): ByteArray? = runCatching {
+        val want = obfClass.replace('.', '/') + ".class"
+        JarFile(archive).use { jar ->
+            val entries = jar.entries()
+            while (entries.hasMoreElements()) {
+                val e = entries.nextElement()
+                if (e.name == want) return jar.getInputStream(e).use { it.readBytes() }
+            }
+            null
+        }
+    }.getOrNull()
+
     /** 诊断用：说明为什么解析不出来。 */
     fun explain(idx: Index, calleeClass: String, functionName: String): String {
         val all = idx.byOriginal[calleeClass]

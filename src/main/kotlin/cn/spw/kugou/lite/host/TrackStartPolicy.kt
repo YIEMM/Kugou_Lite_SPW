@@ -199,3 +199,84 @@ internal fun shouldDelayedPlay(isPlaying: Boolean?, sameTrack: Boolean = true): 
     if (!sameTrack) return false
     return isPlaying != true
 }
+/**
+ * 切歌那一刻，这一项在宿主队列里的地址。
+ *
+ * ## 为什么要快照
+ *
+ * [PlaybackBridge.rebindCurrent] 原先在**执行时**才读 `lastQueuedPath[trackId]`，把它当成
+ * 「切歌时这一项的地址」。可是从检测到切歌到执行重绑之间有几十毫秒到几秒
+ * （命中缓存要补元数据；没命中要下载，还可能等后台补齐线程的并发下载），这段时间里
+ * 补齐线程完全可能刚好下完这首、把有效地址登记进去。于是判定看到的是「地址一直有效」
+ * → 只补 play；而宿主切歌那次加载的其实是空占位，从来没加载成功 → 补 play 无效，静音。
+ *
+ * 真机案例（2026-12-05 13:53「夏空」）：全日志 226 次「只补 play」里静音 1 次，就是它。
+ * 每文件锁加上之后补齐线程与等待方不再互相删文件，这个窗口只会更容易撞上。
+ *
+ * 所以地址要在检测到切歌的那一刻，从宿主队列状态里读出来（[TrackWatcher]），
+ * 之后判定只认这份快照。
+ */
+internal data class SwitchPathSnapshot(
+    val trackId: String,
+    /** 宿主队列里这一项当时的地址；空串表示空占位。 */
+    val pathAtSwitch: String,
+)
+
+/**
+ * 重绑之前，这一项「切歌时」的地址。
+ *
+ * 快照存在且就是当前曲目 → 用快照。其余情况（没有快照：读不到宿主队列状态；或快照是
+ * 别的曲目的：快照与重绑之间又切过歌）→ 退回 `lastQueuedPath`，也就是旧做法。
+ * 返回值非空即「切歌时地址有效」，[PlaybackBridge.rebindCurrent] 的启动判定与封面判定都只用它。
+ *
+ * @param registeredPath `lastQueuedPath[trackId]`，可能为 null
+ */
+internal fun pathBeforeRebind(
+    snapshot: SwitchPathSnapshot?,
+    trackId: String,
+    registeredPath: String?,
+): String =
+    if (snapshot != null && snapshot.trackId == trackId) snapshot.pathAtSwitch else registeredPath.orEmpty()
+
+/** 延迟补 play 到点后要做的事。 */
+internal enum class DelayedPlayDecision {
+    /** 照常补一次 play。 */
+    PLAY,
+
+    /** 前面的补 play 都没起效：改为重建音频源。 */
+    REBUILD,
+
+    /** 什么都不做（已切歌，或宿主已在播放）。 */
+    SKIP,
+}
+
+/**
+ * 延迟补 play 到点后：补 play、重建音源、还是什么都不做。
+ *
+ * 前两条规则见 [shouldDelayedPlay]（已切歌不补；在播放不补）。
+ *
+ * 第三条是兜底升级：走的是只补 play（[TrackStartPolicy.Action.PlayOnly]），而且已经是最后一次
+ * 补 play，宿主**明确**没在播 —— 说明前面几次 play 都被吞了，宿主手里根本没有加载好的音频。
+ * 再补一次还是没用，改为重建音频源。
+ *
+ * 只在最后一次升级：前面的次数仍按原样补 play，绝大多数卡顿一次 play 就够，重建会打断
+ * 已经正常开始的播放。只在 [isPlaying] 明确为 false 时升级：状态未知（null）时按老规矩
+ * 「未知则补」，不能因为不知道就重建 —— 万一宿主其实在播，重建就是用户说的「抖动」。
+ * 已经重建过的（[TrackStartPolicy.Action.RebindAndPlay]）不重复重建。
+ *
+ * @param isPlaying 宿主当前是否在播放；null 表示查不到
+ * @param sameTrack 目标曲目是否仍是当前曲目
+ * @param isLastAttempt 这是不是最后一次延迟补 play
+ */
+internal fun decideDelayedPlay(
+    isPlaying: Boolean?,
+    sameTrack: Boolean,
+    isLastAttempt: Boolean,
+    action: TrackStartPolicy.Action,
+): DelayedPlayDecision = when {
+    !sameTrack -> DelayedPlayDecision.SKIP
+    isPlaying == true -> DelayedPlayDecision.SKIP
+    isLastAttempt && action == TrackStartPolicy.Action.PlayOnly && isPlaying == false ->
+        DelayedPlayDecision.REBUILD
+    else -> DelayedPlayDecision.PLAY
+}

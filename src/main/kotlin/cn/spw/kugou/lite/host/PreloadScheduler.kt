@@ -32,12 +32,29 @@ object PreloadScheduler {
     internal var cachedProbeForTest: ((Song) -> Boolean)? = null
     internal var downloadForTest: ((Song) -> Boolean)? = null
     internal var workerForTest: ((Runnable) -> Unit)? = null
+    internal var backfillForTest: (() -> Unit)? = null
+
+    /**
+     * 把「已有缓存但队列里还是空壳」的歌的地址回填进宿主队列（见 [QueueBackfillPolicy]）。
+     *
+     * 每下好一首调一次，而不是等一整批结束：一批十几首，限速时要几分钟；用户一切歌这批就
+     * 作废，等到批末才回填等于大多数字时候不回填。每次只有刚下好的那一首满足条件，
+     * 实际就是一次单项更新，与队列补齐线程下完一首的更新是同一量级。
+     *
+     * 默认走 [PlaybackBridge.backfillCachedPaths]；测试可替换。失败只记日志 —— 预载是尽力而为，
+     * 回填失败无非退回原状（切歌时由 TrackWatcher 现补地址），不该连累预载本身。
+     */
+    private fun backfillQueuePaths() {
+        runCatching { backfillForTest?.invoke() ?: PlaybackBridge.backfillCachedPaths() }
+            .onFailure { Diag.warn(TAG, "预载后回填队列地址失败（切歌时会现补）：${it.javaClass.simpleName}: ${it.message}") }
+    }
 
     internal fun resetForTest() {
         queueForTest = null
         cachedProbeForTest = null
         downloadForTest = null
         workerForTest = null
+        backfillForTest = null
     }
 
     /**
@@ -100,7 +117,12 @@ object PreloadScheduler {
                     AudioCache.ensureLocal(song, stream, lrc) != null
                 }.getOrDefault(false)
             }
-            if (ok) downloaded.add(song.title) else Diag.warn(TAG, "预载失败「${song.title}」（播放时会正路重试）")
+            if (ok) {
+                downloaded.add(song.title)
+                backfillQueuePaths()
+            } else {
+                Diag.warn(TAG, "预载失败「${song.title}」（播放时会正路重试）")
+            }
         }
         if (downloaded.isNotEmpty()) {
             Diag.info(TAG, "预载完成 $downloaded")
@@ -111,7 +133,7 @@ object PreloadScheduler {
         // 串行低频）。注意：正在播放的文件不在本目录豁免清单里也不会被删错——
         // 宿主播放走的是已打开的文件句柄，Windows/Linux 都允许删除已打开文件。
         runCatching {
-            val dir = cn.spw.kugou.lite.sidecar.AudioCache.audioDirForTest() ?: return
+            val dir = cn.spw.kugou.lite.sidecar.AudioCache.audioDirForTest() ?: return@runCatching
             val limit = cn.spw.kugou.lite.sidecar.Settings.cacheLimitGb * 1024L * 1024L * 1024L
             // G7-①：邻位（当前曲 ±4 首）缓存进 keepNames——把正要听/刚听完的
             // 邻位挤掉等于白下载一遍，预载收益归零。队列未登记/未开播 → 空集零豁免。

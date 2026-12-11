@@ -6,6 +6,7 @@ import cn.spw.kugou.lite.sidecar.Id3CoverWriter
 import cn.spw.kugou.lite.sidecar.KugouApi
 import cn.spw.kugou.lite.sidecar.Song
 import cn.spw.kugou.lite.sidecar.StreamInfo
+import cn.spw.kugou.lite.sidecar.normalizeCachePath
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -115,6 +116,26 @@ object TrackWatcher {
      */
     private val listenLogGate = ListenLogGate()
 
+    /** 历史列表上传通道的日志门（与 CSCC 的 [listenLogGate] 同款，通道独立计数）。 */
+    private val uploadLogGate = ListenLogGate()
+
+    /**
+     * G15 遗留①（2026-12-06）：上报专用单线程执行器。真机 12:35 实锤：CSCC 每首
+     * 首个请求必读超时（约 10s）+ 502 重试，在轮询线程上把切歌监听卡住 10~20s
+     * （[buffer] 判定日志出现 12.7s 空档）。网络调用全部挪到这里串行执行（保序），
+     * 轮询线程只算增量。守护线程、不随 stop 关闭（闲置无害，避免 start 复用已
+     * shutdown 执行器的拒绝异常——主轮询执行器有同类隐患，此处不复制它）。
+     */
+    private val reportExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kugou-lite-report").apply { isDaemon = true }
+    }
+
+    /** 可注入分发器：生产 = [reportExecutor] 串行执行；测试可置为调用线程直跑（确定性）。 */
+    @Volatile
+    internal var reportDispatch: (Runnable) -> Unit = { r -> reportExecutor.execute(r) }
+
+
+
     /**
      * 登记当前播放队列，供切歌时查表。
      *
@@ -135,6 +156,10 @@ object TrackWatcher {
         streamRetry.onResolved()
         songs.getOrNull(startIndex)?.let { lastHandled.set(trackIdOf(it)) }
         Diag.info(TAG, "已登记队列 ${queueMap.size} 首（起始曲目已标记为已处理，续拉=${needMore != null}）")
+        // 新队列取代了宿主手里的旧队列：上次因「宿主队列在用」而没改名的旧缓存，
+        // 这下可以改了。排一轮后台扫描（见 CacheMigration）；失败不影响建队。
+        runCatching { AudioCache.scheduleLegacySweep(delayMs = 3_000L) }
+            .onFailure { Diag.warn(TAG, "排旧缓存扫描失败（下次再试）：${it.message}") }
     }
 
     /**
@@ -301,9 +326,12 @@ object TrackWatcher {
         running = false
         runCatching { executor.shutdownNow() }
         lastHandled.set(null)
+        BufferIndicator.clear()
         queueMap = emptyMap()
         streamRetry.onResolved()
         listenLogGate.clear() // G15：会话重启，日志门复位（下一段失败重新放行一条）
+        uploadLogGate.clear() // 历史列表上传通道的日志门同复位
+        playHistoryUploaderForTest?.reset() // 会话重启：上传判定器的段/积压/退避全部清零
         Diag.info(TAG, "切歌监听已停止")
     }
 
@@ -350,6 +378,7 @@ object TrackWatcher {
                     Diag.info(TAG, "当前曲目非酷狗来源（$currentId），已清外部播放源")
                 }
             }
+            BufferIndicator.clear()
             return
         }
         // ④进度采样：每个轮询周期取一次真实进度喂给 AMLL 外部源。
@@ -359,6 +388,15 @@ object TrackWatcher {
         runCatching { sampleProgress() }
 
         val nowMs = System.currentTimeMillis()
+
+        // 缓冲条（见 BufferDetector）：每轮问一次「卡没卡住」。距切歌的时间以本曲上次绑定
+        // 时刻为准；播放位置取本轮 sampleProgress 采到的值。
+        BufferIndicator.poll(
+            trackId = currentId,
+            sinceSwitchMs = nowMs - (lastBoundAt[currentId] ?: nowMs),
+            isPlaying = runCatching { com.xuncorp.spw.workshop.api.WorkshopApi.playback.isPlaying() }.getOrNull(),
+            positionMs = sampledPositionMs,
+        )
 
         // ------------------------------------------------------ BUG-05 重试判定
         // 补流失败后同一曲目仍是「当前曲目」，会被下面的 currentId == previous
@@ -441,6 +479,13 @@ object TrackWatcher {
 
         Diag.info(TAG, "检测到切歌：「${song.title}」")
 
+        // 4d：切歌那一刻这一项在宿主队列里的地址，立刻读出来定格（见 SwitchPathSnapshot）。
+        // 必须在补元数据 / 下载**之前**取：那之后的任何时刻，后台补齐线程都可能把这首的
+        // 有效地址登记进去，再读就不再是「切歌时」的状态了。读不到（null）就退回旧做法。
+        val switchSnapshot = runCatching { readIdentityFromQueueState() }
+            .getOrNull()
+            ?.let { (id, p) -> SwitchPathSnapshot(id, p) }
+
         // G15：切歌重置位置基准——上一首的位置对新歌无意义，留着会把
         // 「旧曲末尾→新曲开头」算成负增量（截 0，无害）或拖动跨曲灌时长。
         lastSeenPositionMs = -1L
@@ -472,7 +517,7 @@ object TrackWatcher {
             // 早期版本（修好 hash 回退之前）缓存的歌就没有 .lrc，而这里直接
             // return 会让它们永远补不上 —— 表现为「这些歌一直没歌词」。
             backfillMetadata(song, cached)
-            PlaybackBridge.rebindCurrent(song, FAKE_STREAM_FOR_LOCAL, cached)
+            PlaybackBridge.rebindCurrent(song, FAKE_STREAM_FOR_LOCAL, cached, switchSnapshot)
             return
         }
 
@@ -503,8 +548,13 @@ object TrackWatcher {
         val lrc = runCatching {
             KugouApi.lyricByHash(KugouApi.lyricKeyFor(song.hash, song.albumAudioId), song.title, song.singer)
         }.getOrNull()
-        val local = AudioCache.ensureLocal(song, stream, lrc)
-        PlaybackBridge.rebindCurrent(song, stream, local)
+        // 慢路径要等下载：这段时间监听线程被占着、没有轮询，所以由缓冲条自己计时、自己
+        // 把「等待 / 下载百分比」推给界面，下完（不论成败）再交回给轮询
+        BufferIndicator.begin(currentId)
+        val local = AudioCache.ensureLocal(song, stream, lrc) { fraction ->
+            BufferIndicator.download(currentId, fraction)
+        }.also { BufferIndicator.end(currentId) }
+        PlaybackBridge.rebindCurrent(song, stream, local, switchSnapshot)
     }
 
     /**
@@ -680,13 +730,30 @@ object TrackWatcher {
     /** 路径 1：从 PlaybackController 的队列状态里取当前曲目。 */
     private fun readFromQueueState(): String? = readIdentityFromQueueState()?.first
 
+    /** 队列状态的一次读取：完整队列，以及读下标要用的状态对象与字段表。 */
+    private class QueueStateRead(val list: List<*>?, val state: Any, val fields: List<java.lang.reflect.Field>) {
+        /**
+         * 当前下标：状态里落在队列范围内的那个 int；没有返回 -1。
+         * PlaybackQueueState 有 6 个字段（两个 List、两个 int、一个 Mode、一个 boolean），
+         * 字段名被混淆，只能按类型与取值认。
+         */
+        fun currentIndex(): Int {
+            val l = list ?: return -1
+            for (f in fields) {
+                f.isAccessible = true
+                val v = runCatching { f.get(state) }.getOrNull()
+                if (v is Int && v >= 0 && v < l.size) return v
+            }
+            return -1
+        }
+    }
+
     /**
-     * 路径 1 的完整形态：一次取回当前曲目的 (id, path)。
+     * 读宿主的队列状态。状态流还没有值返回 null；反射失败抛给调用方。
      *
-     * [readFromQueueState] 只是它的 id 投影；AMLL 桥需要 path 时用本函数。
-     * path 可能是空串（非当前曲目是空占位），照实返回。
+     * 「完整队列」取元素最多的那个非空 List：状态里有两个 List，字段名被混淆。
      */
-    private fun readIdentityFromQueueState(): Pair<String, String>? = try {
+    private fun readQueueState(): QueueStateRead? {
         // R21：控制器实例与 getter 走缓存（实例判等失效），不再每轮全量重跑反射。
         val (ctrl, stateFlowMethod) = queueControllerCache.resolve()
         // 与原实现一致：getPlaybackQueueState 返回 null 时在解引用处 NPE，
@@ -699,13 +766,9 @@ object TrackWatcher {
         val valueMethod = stateFlowValueMethod(stateFlow)
         val state = valueMethod.invoke(stateFlow) ?: return null
 
-        // PlaybackQueueState 有 6 个字段（两个 List、两个 int、一个 Mode、一个 boolean）。
-        // 逐个试：找到「List 且元素数量与队列长度一致」的那个，再配对 int 索引。
         // 字段表按状态类缓存（R21）；字段值每轮实时读取。
         val fields = queueStateFields(state)
         var currentList: List<*>? = null
-        var currentIndex = -1
-
         for (f in fields) {
             f.isAccessible = true
             val v = runCatching { f.get(state) }.getOrNull()
@@ -716,19 +779,19 @@ object TrackWatcher {
                 }
             }
         }
-        for (f in fields) {
-            f.isAccessible = true
-            val v = runCatching { f.get(state) }.getOrNull()
-            if (v is Int) {
-                // 索引必须落在列表范围内
-                if (currentList != null && v >= 0 && v < currentList.size) {
-                    currentIndex = v
-                    break
-                }
-            }
-        }
+        return QueueStateRead(currentList, state, fields)
+    }
 
-        val list = currentList ?: return null
+    /**
+     * 路径 1 的完整形态：一次取回当前曲目的 (id, path)。
+     *
+     * [readFromQueueState] 只是它的 id 投影；AMLL 桥需要 path 时用本函数。
+     * path 可能是空串（非当前曲目是空占位），照实返回。
+     */
+    internal fun readIdentityFromQueueState(): Pair<String, String>? = try {
+        val read = readQueueState() ?: return null
+        val list = read.list ?: return null
+        val currentIndex = read.currentIndex()
         if (currentIndex < 0) return null
 
         val entry = list.getOrNull(currentIndex) ?: return null
@@ -749,6 +812,28 @@ object TrackWatcher {
             reportedQueueFailure = true
             Diag.warn(TAG, "读队列状态失败：${cause.javaClass.simpleName}: ${cause.message}")
         }
+        null
+    }
+
+    /**
+     * 宿主当前播放队列里每一项的**本地**路径（绝对路径、小写、反斜杠，与
+     * CacheMigration 比较保护名单的口径一致）。
+     *
+     * 旧缓存后台改名靠它知道哪些文件正被队列引用、不能动：宿主重启后恢复的
+     * 上次队列里记着旧的哈希文件名，改了名那些队列项就指向不存在的文件。
+     *
+     * 没有队列返回空集；**读不到**（反射失败）返回 null —— 调用方按「不知道」
+     * 处理，那一轮不改名。
+     */
+    internal fun hostQueueLocalPaths(): Set<String>? = try {
+        val list = readQueueState()?.list ?: return emptySet()
+        list.asSequence()
+            .filterNotNull()
+            .mapNotNull { entry -> extractItemIdentity(entry)?.second }
+            .filter { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }
+            .map { normalizeCachePath(File(it)) }
+            .toSet()
+    } catch (_: Throwable) {
         null
     }
 
@@ -883,6 +968,7 @@ object TrackWatcher {
         // 回填 Snapshot（B-1：宿主真实时长优先于接口元数据）。
         val pisces = readPiscesProgress()
         if (pisces != null) {
+            sampledPositionMs = pisces.positionMs
             AmllExternalPlayback.reportProgress(pisces.positionMs, speed)
             // duration 回填：记下引擎真实时长，markCurrent 的 putMeta（每轮幂等）
             // 会用它覆盖 LyricsRegistry metaById 的 durationMs → 下次 publishExternal
@@ -892,26 +978,39 @@ object TrackWatcher {
         } else {
             // 降级：歌词行时间轴（现状，S5 迟滞兜底）
             val positionMs = readLyricsTime() ?: return
+            sampledPositionMs = positionMs
             AmllExternalPlayback.reportProgress(positionMs, speed)
             feedListenReporter(positionMs)
         }
     }
+
+    /** 本轮采样到的播放位置（毫秒）；给缓冲条判定用（BufferIndicator），采不到为 null。 */
+    @Volatile
+    private var sampledPositionMs: Long? = null
 
     /** 上次采样到的播放位置（毫秒），用于推导「本周期真实播放增量」。 */
     @Volatile
     private var lastSeenPositionMs: Long = -1L
 
     /**
-     * G15 播放历史上报心跳：每个采样周期把「当前位置」交给 ListenReporter。
+     * G15 播放历史上报心跳：每个采样周期把「当前位置」交给两条独立通道。
+     *
      * 播放判定不依赖宿主 isPlaying（agent-23 确认 PiscesMediaMonitor 有
      * StateFlow&lt;Boolean&gt;，但歌词轴降级路径没有等价物）——统一用位置推进：
      * 暂停时位置不动 → 增量 0 → 不累计，天然满足「播放时长按采样、暂停不累计」；
      * 拖动进度条向后跳为负增量截 0，向前跳按 2 个采样周期封顶（防拖动灌时长）。
-     * 阈值达标走 rust /user/listen/report end 事件（R17：网络与签名全在 sidecar，
-     * Kotlin 只拼 query 经边车 HTTP）。同步发在轮询线程可接受：默认 60s 才一次。
+     *
+     * 两条通道（2026-12-06 根因更正后明确，见 PlayHistoryUploader 头注释）：
+     * - CSCC end（/user/listen/report，ListenReporter）：真实播放时长记账，不进历史页；
+     * - 历史列表上传（/playhistory/upload，PlayHistoryUploader）：**播放历史页的写入口**。
+     *
+     * 网络（R17：签名与请求全在 sidecar，Kotlin 只拼 query）连同判定一起放进
+     * [reportDispatch] 的专用单线程——真机 12:35 实锤轮询线程被上报超时卡 10~20s
+     * （G15 遗留①），轮询线程现在只做纯内存的增量计算。
      */
     private fun feedListenReporter(positionMs: Long) {
         val rep = listenReporter ?: return
+        val uploader = playHistoryUploader ?: return
         val id = readCurrentTrackId() ?: return
         val last = lastSeenPositionMs
         lastSeenPositionMs = positionMs
@@ -919,36 +1018,60 @@ object TrackWatcher {
         if (last < 0) return
         val delta = (positionMs - last).coerceIn(0L, POLL_MS * 2)
         if (delta <= 0L) return // 暂停/原地，不喂（也省掉循环里的空转）
-        runCatching {
-            // 必须②（二轮审查）：mixsongid 必须取 Song 层真字段——trackId 在
-            // hash 缺失时回退 album_audio_id（buildTrackId 语义），后者纯数字但
-            // 不是 mixsongid，直接上报必错账。分路：queueMap 查到 Song 且
-            // mixSongId 非空 → 正常上报；查不到 / mixSongId 空 / trackId 本身
-            // 是十六进制 hash（含非数字字符）→ 永久跳过（skip 锁一次性，只
-            // INFO 一条），与瞬态网络失败（保留重试）严格区分。
-            val song = queueMap[id]
-            val mix = song?.mixSongId.orEmpty()
-            if (mix.isBlank() || !mix.all { it.isDigit() }) {
-                if (rep.skip(id)) {
+        val song = queueMap[id]
+        // 必须②（二轮审查）：id 必须取 Song 层真字段——trackId 在 hash 缺失时回退
+        // album_audio_id（buildTrackId 语义），后者纯数字但不是 mixsongid。
+        // 两条通道的 id 偏好不同（2026-12-06 根因更正后明确）：
+        // - CSCC：mixSongId 优先、缺失退 albumAudioId（装机现状，现有阈值逻辑不动）；
+        // - 历史列表：albumAudioId 优先（MD3 实证——它传 albumAudioId 上传的歌就
+        //   出现在我们历史页里），缺失退 mixSongId。
+        val mix = song?.mixSongId.orEmpty().ifBlank { song?.albumAudioId.orEmpty() }
+        val mx = song?.albumAudioId.orEmpty().ifBlank { song?.mixSongId.orEmpty() }
+        reportDispatch {
+            // ---- CSCC（真实播放时长记账）----
+            runCatching {
+                if (mix.isNotBlank() && mix.all { it.isDigit() }) {
+                    if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
+                        listenLogGate.onConfirmed()
+                        Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
+                    } else if (rep.inBackoff() && listenLogGate.onUnconfirmed()) {
+                        // 2026-12-06 误导日志修复：只有「真实尝试且失败」（inBackoff）才打。
+                        // 旧条件 !reportedOnce(id) 在时长还没攒够时也为真 → 每曲必打一条。
+                        Diag.info(TAG, "播放历史上报未确认成功（保留累计值，指数退避 2s/4s/8s/15s 后重试）：$id")
+                    }
+                } else if (rep.skip(id)) {
+                    // 查不到 Song / 两个 id 都无效 → 永久跳过（skip 锁一次性，只 INFO 一条），
+                    // 与瞬态网络失败（保留重试）严格区分。
                     listenLogGate.onConfirmed() // 永久跳过 = 终态，退出重试日志态
                     Diag.info(TAG, "播放历史上报跳过（无有效 mixsongid，本会话不再尝试）：$id")
                 }
-                return
+            }.onFailure {
+                Diag.warn(TAG, "播放历史上报失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
             }
-            // 二轮真机排查：旧包（9a88ba2 时代）把 HTTP 失败也当 onSample=true →
-            // 日志「完成」跟在 timeout/502 后面误导排查。当前语义：reportListenEnd
-            // 只有 rust 归一化的成功才返回 true；onSample 返回 false（含网络失败
-            // 保留累计值重试）时打一条 INFO 说明「未确认成功，将在下轮凑够后重试」。
-            if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
-                listenLogGate.onConfirmed()
-                Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
-            } else if (!rep.reportedOnce(id) && listenLogGate.onUnconfirmed()) {
-                // G7-④：只在「进入重试态」打一条（成功归零后再次失败才允许下一条）。
-                // 旧实现每个采样周期（~700ms）都打，真机 16 秒 25 发刷屏（G15 遗留）。
-                Diag.info(TAG, "播放历史上报未确认成功（保留累计值，指数退避 2s/4s/8s/15s 后重试）：$id")
+            // ---- 历史列表（真正写播放历史页的通道）----
+            runCatching {
+                if (mx.isNotBlank() && mx.all { it.isDigit() }) {
+                    // 注：本工程 Song.albumAudioId 的解析候选含 mixsongid（KugouApi.parseSong），
+                    // 接口没有 album_audio_id 时它等于 mixsongid。真机 14:19 实测该值上传后
+                    // 服务端返回 songs[].code=1 且历史页出现该歌 —— 用哪个 id 都可以，不必区分。
+                    when (uploader.onSample(id, mx, playing = true, deltaMs = delta)) {
+                        PlayHistoryUploader.Result.UPLOADED -> {
+                            uploadLogGate.onConfirmed()
+                            Diag.info(TAG, "播放历史上传完成：$id（阈值 15s）")
+                        }
+                        PlayHistoryUploader.Result.DROPPED ->
+                            Diag.warn(TAG, "播放历史上传积压溢出，最旧一段已放弃：$id")
+                        PlayHistoryUploader.Result.IDLE ->
+                            if (uploader.inBackoff() && uploadLogGate.onUnconfirmed()) {
+                                // 与 CSCC 同纪律：只在真实失败后放行一条，不刷屏
+                                Diag.info(TAG, "播放历史上传未确认成功（保留累计值，退避重试）：$id")
+                            }
+                    }
+                }
+                // mx 无效：历史通道静默跳过——同一原因 CSCC 路径已打过一条 skip 日志
+            }.onFailure {
+                Diag.warn(TAG, "播放历史上传失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
             }
-        }.onFailure {
-            Diag.warn(TAG, "播放历史上报失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
         }
     }
 
@@ -961,20 +1084,51 @@ object TrackWatcher {
             reportFn = { mixsongid, playedMs ->
                 cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(mixsongid, playedMs)
             },
+            startFn = { mixsongid ->
+                cn.spw.kugou.lite.sidecar.KugouApi.reportListenStart(mixsongid).also { ok ->
+                    // 每曲一条：真机上据此区分「发了并成功」与「没发」
+                    Diag.info(TAG, "播放历史上报 start：$mixsongid → ${if (ok) "成功" else "未确认"}")
+                }
+            },
         )
 
+    /**
+     * 历史列表上传判定器（2026-12-06 新增，/playhistory/upload——播放历史页的写入口）。
+     * 与 CSCC 判定器共用同一个开关（[cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled]，
+     * 设置页的「播放历史上报」），阈值固定 15s（MD3 同款，不跟 listenReportThresholdSec）。
+     */
+    @Volatile
+    var playHistoryUploaderForTest: PlayHistoryUploader? = buildPlayHistoryUploader()
+
     private val listenReporter: ListenReporter? get() = listenReporterForTest
+    private val playHistoryUploader: PlayHistoryUploader? get() = playHistoryUploaderForTest
+
+    private fun buildPlayHistoryUploader(): PlayHistoryUploader =
+        PlayHistoryUploader(
+            uploadFn = { mxid, otSec, _ ->
+                // playedMs 不上传：rust extras.rs 的契约只有 mxid/time（pc 缺省 1，
+                // 上游保持 max(服务器, pc) 不会回退），时长记账是 CSCC end 的事
+                cn.spw.kugou.lite.sidecar.KugouApi.uploadPlayHistory(mxid, otSec)
+            },
+        )
 
     /** G15 设置变更后重建判定器（读最新 Settings；开关关 → null = 完全不采样上报）。 */
     fun resetListenReporterForTest() {
+        val enabled = cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled
         listenReporterForTest =
-            if (!cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled) null
+            if (!enabled) null
             else ListenReporter(
                 thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
                 reportFn = { mixsongid, playedMs ->
                     cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(mixsongid, playedMs)
                 },
+                startFn = { mixsongid ->
+                    cn.spw.kugou.lite.sidecar.KugouApi.reportListenStart(mixsongid).also { ok ->
+                        Diag.info(TAG, "播放历史上报 start：$mixsongid → ${if (ok) "成功" else "未确认"}")
+                    }
+                },
             )
+        playHistoryUploaderForTest = if (!enabled) null else buildPlayHistoryUploader()
     }
 
     /** PiscesMediaMonitor 缓存（R21）；Progress 的 value 取法复用 stateFlowValueMethod。 */

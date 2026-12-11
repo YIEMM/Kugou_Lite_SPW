@@ -11,6 +11,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.ApiExec
+import cn.spw.kugou.lite.sidecar.CacheIndex
+import cn.spw.kugou.lite.sidecar.displayBase
+import cn.spw.kugou.lite.sidecar.imageExt
+import cn.spw.kugou.lite.sidecar.takenOnDisk
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -29,8 +33,17 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * 1. **内存**：[memoryCache] 按 URL 缓存已解码的 `ImageBitmap`，
  *    列表滚动时不会重复解码。
- * 2. **磁盘**：复用 [cn.spw.kugou.lite.sidecar.AudioCache] 目录下的
- *    `cover-*.img`，与播放条用的是同一份封面文件。
+ * 2. **磁盘**：缓存根下的 `cover-cache/`，一个 URL 一份图片字节。
+ *
+ * ## 磁盘文件名（2026-12-05 起）
+ *
+ * 用户要求缓存里的图片也按歌名命名。缩略图是按**封面网址**缓存的：同一张专辑图
+ * 被一张专辑里所有的歌共用，所以文件名用的是**第一次请求它的那一行**给出的
+ * 标签（歌是「曲名 - 歌手」，歌单 / 专辑是标题），对应关系记在 `cover-cache/index.tsv`
+ * （[CacheIndex]）。之后别的歌再用同一个网址，直接按索引命中，不会另存一份。
+ *
+ * 旧命名 `<网址哈希>.img` 的文件：下次用到那个网址时顺手改名（那时才知道标签）。
+ * 标签为空时仍按网址哈希命名。
  *
  * ## 线程
  *
@@ -57,8 +70,14 @@ object CoverLoader {
     @Volatile
     private var cacheDir: File? = null
 
+    /** 「网址哈希 → 文件名」的索引（[CacheIndex]）；未 configure 时 null。 */
+    @Volatile
+    private var index: CacheIndex? = null
+
     fun configure(dir: File) {
-        cacheDir = File(dir, "cover-cache").apply { mkdirs() }
+        val coverDir = File(dir, "cover-cache").apply { mkdirs() }
+        cacheDir = coverDir
+        index = CacheIndex.open(coverDir)
     }
 
     fun cached(url: String): ImageBitmap? = memoryCache[url]
@@ -67,9 +86,11 @@ object CoverLoader {
      * 异步加载封面。
      *
      * @param url 封面地址（含 `{size}` 的模板已由调用方替换）
+     * @param label 这张图给谁用的（「曲名 - 歌手」或歌单 / 专辑标题），用作磁盘文件名；
+     *   为空时按网址哈希命名
      * @param onLoaded 解码完成后回调（在主线程之外，写入 MutableState 是安全的）
      */
-    fun load(url: String, onLoaded: (ImageBitmap?) -> Unit) {
+    fun load(url: String, label: String? = null, onLoaded: (ImageBitmap?) -> Unit) {
         memoryCache[url]?.let { onLoaded(it); return }
 
         // 并发去重（修用户报告：无缓存时偶发不加载封面）。
@@ -93,7 +114,7 @@ object CoverLoader {
                 waitersByUrl.remove(url)?.forEach { runCatching { it(bmp) } }
                 onLoaded(bmp)
             }) {
-                loadBlocking(url)
+                loadBlocking(url, label)
             }
         } else if (coverJoinInFlight(alreadyInFlight = true).attach) {
             // 绝不静默丢弃：挂上在途请求，跟着一起收结果。
@@ -101,7 +122,7 @@ object CoverLoader {
         }
     }
 
-    private fun loadBlocking(url: String): ImageBitmap? {
+    private fun loadBlocking(url: String, label: String?): ImageBitmap? {
         try {
             // 先查磁盘缓存
             val dir = cacheDir
@@ -110,12 +131,22 @@ object CoverLoader {
                 // String.hashCode() 只有 32 位，不同封面 URL 完全可能碰撞，
                 // 命中别人的图（表现为封面串台）。
                 val key = sha1Hex(url).take(16)
-                val f = File(dir, "$key.img")
-                if (f.isFile && f.length() > 0) {
-                    decode(f.readBytes())?.let { return it }
+                val idx = index
+                // 1) 索引里登记的文件
+                idx?.find(key, "")?.let { e ->
+                    val f = File(dir, e.fileName)
+                    if (f.isFile && f.length() > 0) {
+                        decode(f.readBytes())?.let { return it }
+                    }
                 }
-                val bytes = download(url) ?: return null
-                runCatching { f.writeBytes(bytes) }
+                // 2) 旧命名 <网址哈希>.img：这次知道标签了，顺手改成歌名
+                val legacy = File(dir, "$key.img")
+                val known = if (legacy.isFile && legacy.length() > 0) legacy.readBytes() else null
+                if (known != null && idx != null && label != null) {
+                    runCatching { adoptLegacyThumb(dir, idx, legacy, key, known, label) }
+                }
+                val bytes = known ?: download(url) ?: return null
+                if (known == null) store(dir, idx, key, bytes, label)
                 return decode(bytes)
             }
             val bytes = download(url) ?: return null
@@ -124,6 +155,39 @@ object CoverLoader {
             Diag.warn(TAG, "加载失败：${e.javaClass.simpleName}")
             return null
         }
+    }
+
+    /** 把刚下载的封面写到磁盘：有索引就按标签起名并登记，没有就退回旧命名。 */
+    private fun store(dir: File, idx: CacheIndex?, key: String, bytes: ByteArray, label: String?) {
+        if (idx == null) {
+            runCatching { File(dir, "$key.img").writeBytes(bytes) }
+            return
+        }
+        runCatching {
+            val entry = idx.allocate(
+                key, "", imageExt(bytes), label?.let { displayBase(it, "", key) } ?: key, takenOnDisk(dir, idx),
+            )
+            File(dir, entry.fileName).writeBytes(bytes)
+        }
+    }
+
+    /**
+     * 旧命名的缩略图 `<网址哈希>.img` 改到标签名下并登记。
+     *
+     * 已登记在别的名字下、或改名失败（被占用）就什么都不动：缩略图只是省一次下载，
+     * 为它冒险不值得。
+     */
+    internal fun adoptLegacyThumb(
+        dir: File,
+        idx: CacheIndex,
+        legacy: File,
+        key: String,
+        bytes: ByteArray,
+        label: String,
+    ) {
+        if (idx.find(key, "") != null) return
+        val entry = idx.allocate(key, "", imageExt(bytes), displayBase(label, "", key), takenOnDisk(dir, idx))
+        if (!legacy.renameTo(File(dir, entry.fileName))) idx.remove(key, "")
     }
 
     private fun download(url: String): ByteArray? {
@@ -220,9 +284,10 @@ internal fun coverJoinInFlight(alreadyInFlight: Boolean): CoverJoinDecision =
  *
  * @param url 封面地址；为空时直接返回 null
  * @param visible 该行当前是否在视图范围内（列表项按可见性传入）
+ * @param label 这张图给谁用的，用作磁盘缓存文件名（见 [CoverLoader]）
  */
 @Composable
-fun rememberCover(url: String?, visible: Boolean = true): ImageBitmap? {
+fun rememberCover(url: String?, visible: Boolean = true, label: String? = null): ImageBitmap? {
     if (url.isNullOrBlank()) return null
     var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
     // 失败计数驱动重试（修用户报告：无缓存时偶发不加载封面）。
@@ -240,7 +305,7 @@ fun rememberCover(url: String?, visible: Boolean = true): ImageBitmap? {
             while (!CoverRateLimiter.DEFAULT.tryAcquire(visible)) {
                 delay(CoverRateLimiter.DEFAULT.retryDelayMs(visible).coerceAtLeast(50L))
             }
-            CoverLoader.load(url) { bmp ->
+            CoverLoader.load(url, label) { bmp ->
                 if (bmp != null) bitmap = bmp
                 // 失败：failures 自增会改 key 触发下一轮 LaunchedEffect（带退避）。
                 // 达到 COVER_MAX_RETRIES 后 coverRetryPlan 返回 shouldRetry=false，自然停手。

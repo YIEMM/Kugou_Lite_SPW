@@ -39,6 +39,29 @@ class PreloadSchedulerTest {
     }
 
     @Test
+    fun `每下好一首就回填一次队列地址`() {
+        // 预载只把文件放进缓存、不回填队列地址，是「切歌必提示未载入歌曲」的根因。
+        // 每首下完立刻回填：一批十几首，限速时要几分钟，用户一切歌这批就作废，
+        // 等到批末才回填等于大多数字时候不回填。
+        val backfills = AtomicInteger(0)
+        cn.spw.kugou.lite.sidecar.Settings.setPreload(true, 7)
+        val downloads = stubEnv()
+        PreloadScheduler.backfillForTest = { backfills.incrementAndGet() }
+        PreloadScheduler.trigger("kugou-H2")
+        assertTrue(downloads.get() > 0, "前置条件：这批确实下了东西")
+        assertEquals(downloads.get(), backfills.get(), "下了几首就回填几次")
+    }
+
+    @Test
+    fun `回填抛异常不影响预载本身`() {
+        cn.spw.kugou.lite.sidecar.Settings.setPreload(true, 7)
+        val downloads = stubEnv()
+        PreloadScheduler.backfillForTest = { error("回填炸了") }
+        PreloadScheduler.trigger("kugou-H2")
+        assertTrue(downloads.get() > 0, "下载照常完成")
+    }
+
+    @Test
     fun `开关关闭时零下载调用`() {
         cn.spw.kugou.lite.sidecar.Settings.setPreload(false, 7)
         val downloads = stubEnv()
