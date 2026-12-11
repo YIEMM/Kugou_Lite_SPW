@@ -480,7 +480,8 @@ object KugouApi {
      * 实测在多个账号上 `listid=2` 恒为「我喜欢」，所以按 id 定位最可靠
      * （按名字匹配会被改名的歌单干扰）。找不到时再回退到名字匹配。
      */
-    private const val MY_FAVORITES_LIST_ID = "2"
+    // 可见性放宽到 internal（原本 private）：UserPlaylistPaging 的纯函数要用同一个「我喜欢」listid，复制一份会出现两套口径。
+    internal const val MY_FAVORITES_LIST_ID = "2"
 
     /** 「我喜欢」状态缓存（N11）：整张歌单只在 TTL 过期后拉一次。 */
     private val favoriteCache = FavoriteCache()
@@ -988,58 +989,104 @@ object KugouApi {
      * 早期实现读 `songcount` / `specialid` / `specialname` / `img`，
      * 这些都是**另一个接口**（`/user/playlist` 的旧版或移动端变体）的字段名，
      * 在这个接口里全都不存在 —— 结果歌单能列出来但曲目数恒为 0。
-     * 现在每个字段都用 [firstString] / [firstInt] 按优先级探测，两种命名都兼容。
+     * 现在每个字段都按优先级探测，两种命名都兼容。
+     *
+     * ## 翻页
+     *
+     * 接口一页只给 30 条，这里循环拉全。解析与排序在 [parseUserPlaylists]（纯函数，
+     * 字段探测也在那边），续拉判定在 [userPlaylistsShouldFetchNext]，跨页去重在
+     * [mergeUserPlaylists]；单页请求见 [userPlaylistPage]。
      */
     fun userPlaylists(): List<Playlist> {
-        val json = get("/user/playlist", emptyMap()) ?: return emptyList()
-        val info = JsonLite.dig(json, "data", "info")
-        val list = JsonLite.asArray(info).orEmpty().mapNotNull { item ->
-            val obj = JsonLite.asObject(item) ?: return@mapNotNull null
-            // ⚠️ 收藏歌单有两个 gid，别无条件取 global_collection_id（用户反馈 #1）。
-            //
-            // - `global_collection_id`：自己收藏副本的 gid，下架曲目不会进副本
-            //   （实测「好听的沉浸式日文歌」副本只有 16 首，列表声明 18 首）
-            // - `list_create_gid`：原作者歌单的 gid，曲目完整（同例 18 首）
-            //
-            // MoeKoe / 官方酷狗 Lite 能拿全，就是因为收藏歌单优先用后者。
-            // 自建歌单两者相同，用 global_collection_id 即可。
-            val globalGid = firstString(obj, "global_collection_id", "specialid", "listid", "listId")
-                ?: return@mapNotNull null
-            val listCreateGid = firstString(obj, "list_create_gid").orEmpty()
-            val listId = firstString(obj, "listid", "listId").orEmpty()
-            val type = firstInt(obj, "type")
-            val id = pickPlaylistGid(type, globalGid, listCreateGid)
-            // 封面：`pic` 是主字段（含 {size} 占位）。
-            // 「我喜欢」这类系统歌单没有 pic，退回创建者头像。
-            val cover = firstString(obj, "pic", "img", "cover")
-                ?: firstString(obj, "create_user_pic")
-            Playlist(
-                id = id,
-                name = firstString(obj, "specialname", "name", "listname") ?: "未命名歌单",
-                coverUrl = cover,
-                // 曲目数：count / m_count 是本接口的字段；songcount 是旧版字段，留着兜底
-                songCount = firstInt(obj, "count", "m_count", "songcount", "song_count"),
-                playCount = firstLong(obj, "playcount", "play_count"),
-                description = firstString(obj, "intro", "description"),
-                listId = listId,
-                type = type,
-                listCreateGid = listCreateGid,
-                // 「我喜欢」= 固定 listid=2 的自建歌单（按 id 判断，不按名字：
-                // 用户可能给歌单改名，但 listid 不会变）
-                isFavorites = listId == MY_FAVORITES_LIST_ID && type == 0,
-            )
+        // 首页一个参数都不传：URL 必须与旧实现完全一致，边车 apicache 按 URL 回放 2 分钟，
+        // 多带任何参数都会让第一屏丢掉缓存命中。后续页只多传 page，见 [userPlaylistPage]。
+        var page = userPlaylistPage(1)
+        // 首页失败：维持现状返回空列表。lastNeedsLogin / lastError 已由 get 写好，这里不碰。
+        // （调用方以非空 List 消费本返回值，不能改成 null。）
+        if (page.failed) {
+            Diag.warn(TAG, "我的歌单第 1 页加载失败，按空列表返回：${lastError.orEmpty()}")
+            return emptyList()
         }
-        // 排序：我喜欢置顶，然后自建，最后收藏的；同组内保持原顺序
-        val sorted = list.sortedWith(
-            compareByDescending<Playlist> { it.isFavorites }
-                .thenBy { if (it.isOwn) 0 else 1 },
-        )
+        // 续拉判定只认原始条数（含解析失败的条目），与 FavoritePaging 的口径一致：
+        // 用解析后的条数会把「一页里有坏条目」误判成不满一页而提前停。
+        var merged = mergeUserPlaylists(emptyList(), page.items)
+        var loaded = page.rawCount
+        val declaredTotal = page.declaredTotal
+        var pages = 1
+        Diag.info(TAG, "用户歌单第 $pages 页 → ${page.rawCount} 条（累计 $loaded / 声明 $declaredTotal）")
+        // 最后一页是否因「没有带来新歌单」而提前停（原因见循环内）
+        var stalled = false
+        while (
+            userPlaylistsShouldFetchNext(
+                loadedCount = loaded,
+                pageSize = USER_PLAYLIST_PAGE_SIZE,
+                declaredTotal = declaredTotal,
+                lastBatchCount = page.rawCount,
+                pagesFetched = pages,
+            )
+        ) {
+            pages += 1
+            val next = userPlaylistPage(pages)
+            if (next.failed) {
+                // 失败不是空页：不能当「到底了」的正常结束。已拉到的歌单原样返回（R22 不丢
+                // 数据），失败原因由 get 写在 lastError。上一批 isFavorite 就栽在把失败当空批。
+                Diag.warn(TAG, "我的歌单第 $pages 页加载失败，保留已加载的 ${merged.size} 个：${lastError.orEmpty()}")
+                // 失败的页不算「已拉到的页」：否则第 20 页失败时，触顶判定会把它误当成拉满上限
+                pages -= 1
+                break
+            }
+            val before = merged.size
+            merged = mergeUserPlaylists(merged, next.items)
+            loaded += next.rawCount
+            page = next
+            Diag.info(TAG, "用户歌单第 $pages 页 → ${next.rawCount} 条（累计 $loaded / 声明 $declaredTotal）")
+            if (next.rawCount > 0 && merged.size == before) {
+                // 有原始条目却没带来任何新歌单：上游大概率不认 page 参数，每页都回同一批。
+                // 不停就会一路打满 20 页上限 —— 连发 20+ 次实测会触发酷狗频控、全部返回
+                // status=3（ui/ArtistPaging.kt:51-52），而首屏与长按弹层都在同步等这里返回。
+                // 上游 MD3 的 loadFavoritePages 对同一接口也有这条守卫。正常的空批结束
+                // （rawCount 为 0）不走这里，由既有规则安静收尾。
+                Diag.warn(TAG, "我的歌单第 $pages 页没有带来新歌单，停止续拉（已加载 ${merged.size} 个）")
+                stalled = true
+                break
+            }
+        }
+        // 各页各自排过序，但直接拼接会让「第 1 页的收藏」排在「第 2 页的自建」前面，
+        // 所以合并后再全局排一次。
+        val sorted = sortUserPlaylists(merged)
+        // 触顶可诊断：只有「上限确实是停下的原因」才告警（判定见 userPlaylistStoppedByCap），
+        // 正好 20 页拉完、最后一页失败、无新增即停都不报，避免和别的告警重复。
+        if (userPlaylistStoppedByCap(pages, page.rawCount, loaded, declaredTotal, stalled)) {
+            Diag.warn(TAG, "我的歌单已达翻页上限 ${FavoritePaging.MAX_PAGES} 页，可能仍有未加载的歌单（已加载 ${sorted.size} 个 / 声明 $declaredTotal）")
+        }
         Diag.info(
             TAG,
             "我的歌单 → ${sorted.size} 个（自建 ${sorted.count { it.isOwn }}，" +
                 "收藏 ${sorted.count { !it.isOwn }}）",
         )
         return sorted
+    }
+
+    /**
+     * 拉「我的歌单」的第 [page] 页（[userPlaylists] 的单页步骤）。
+     *
+     * URL 口径：首页不传任何参数（与旧实现一致，保住边车 apicache 的 2 分钟回放）；
+     * 第 2 页起只多传 `page`，不传 `pagesize` / `type` —— 让服务端继续用默认页大小，
+     * 与首页同口径。[USER_PLAYLIST_PAGE_SIZE] 就是这个默认值。
+     *
+     * [get] 返回 null（网络 / 登录态 / 非 2xx）时 [UserPlaylistPage.failed] 置真：
+     * 失败不是空页，调用方必须区别对待。
+     */
+    internal fun userPlaylistPage(page: Int): UserPlaylistPage {
+        val params = if (page <= 1) emptyMap() else mapOf("page" to page.toString())
+        val json = get("/user/playlist", params)
+            ?: return UserPlaylistPage(emptyList(), 0, 0, failed = true)
+        return UserPlaylistPage(
+            items = parseUserPlaylists(json),
+            rawCount = JsonLite.asArray(JsonLite.dig(json, "data", "info"))?.size ?: 0,
+            declaredTotal = userPlaylistTotal(json),
+            failed = false,
+        )
     }
 
     /**
@@ -1944,11 +1991,12 @@ object KugouApi {
         return if (raw > 100_000) raw / 1000 else raw
     }
 
+    // 可见性放宽到 internal（原本 private，firstInt / firstLong 同理）：UserPlaylistPaging 的纯函数要用同一份字段探测，复制一份会出现两套口径。
     /** 按顺序取第一个非空字符串字段。 */
-    private fun firstString(obj: Map<String, Any?>, vararg keys: String): String? =
+    internal fun firstString(obj: Map<String, Any?>, vararg keys: String): String? =
         keys.firstNotNullOfOrNull { JsonLite.asString(obj[it])?.takeIf { s -> s.isNotBlank() } }
 
-    private fun firstInt(obj: Map<String, Any?>, vararg keys: String): Int =
+    internal fun firstInt(obj: Map<String, Any?>, vararg keys: String): Int =
         keys.firstNotNullOfOrNull { k -> obj[k]?.let { JsonLite.asInt(it) } } ?: 0
 
     /**
@@ -1963,7 +2011,7 @@ object KugouApi {
             obj[k]?.let { JsonLite.asInt(it) }?.takeIf { it > 0 }
         } ?: 0
 
-    private fun firstLong(obj: Map<String, Any?>, vararg keys: String): Long =
+    internal fun firstLong(obj: Map<String, Any?>, vararg keys: String): Long =
         keys.firstNotNullOfOrNull { k -> obj[k]?.let { JsonLite.asLong(it) } } ?: 0L
 
     /**
@@ -2396,7 +2444,11 @@ object KugouApi {
      * R17：网络与 CSCC 三段式签名全在 rust 侧，这里只拼 query 经边车 HTTP。
      * 失败返回 false（ListenReporter 保留累计值下轮重试），不抛异常。
      */
-    fun reportListenEnd(mixsongid: String, playedMs: Long): Boolean {
+    /** 配套的 start 事件：开一次播放会话（参数同 end，不带 duration/state）。失败只返回 false。 */
+    fun reportListenStart(mixsongid: String): Boolean =
+        reportListenEnd(mixsongid, 0L, event = "start")
+
+    fun reportListenEnd(mixsongid: String, playedMs: Long, event: String = "end"): Boolean {
         // 调用方（TrackWatcher.feedListenReporter）已按 Song.mixSongId 分路；此守卫兜底
         if (mixsongid.isBlank() || !mixsongid.all { it.isDigit() }) {
             lastError = "上报跳过：mixsongid 无效（" + mixsongid + "）"
@@ -2405,12 +2457,14 @@ object KugouApi {
         }
         val resp = get(
             "/user/listen/report",
-            mapOf(
-                "mixsongid" to mixsongid,
-                "event" to "end",
-                "duration" to playedMs.toString(),
-                "state" to "完整播放",
-            ),
+            buildMap {
+                put("mixsongid", mixsongid)
+                put("event", event)
+                if (event == "end") {
+                    put("duration", playedMs.toString())
+                    put("state", "完整播放")
+                }
+            },
             noCache = true,
         )
         @Suppress("UNCHECKED_CAST")
@@ -2420,4 +2474,54 @@ object KugouApi {
         lastError = "上报被拒：status=" + status + " msg=" + m["msg"]
         Diag.warn(TAG, lastError!!)
         return false
-    }}
+    }
+
+    /**
+     * 提交云端播放历史（/playhistory/upload → rust `/playhistory/v1/upload_songs`）。
+     *
+     * 2026-12-06 根因更正：这才是**播放历史列表的写入口**——历史页读的
+     * `/playhistory/v1/get_songs`（user.rs handle_history）与它是同一份存储；
+     * 此前只做的 /user/listen/report（CSCC start/end）只记真实播放时长，
+     * 对历史列表没有作用（MD3 `play_history_sync_service.dart` 头注释写明三条链路分工）。
+     *
+     * @param mxid 歌曲云端 id。MD3 实证传 `Song.albumAudioId`（它上传的歌就出现在
+     *   历史页里）；调用方负责保证是纯数字（rust extras.rs 会转 i64，无效则上游拒收）。
+     * @param otSec 本段播放**开始**时刻，秒级。服务端要求秒（传毫秒会报错，MD3 注释）；
+     *   rust extras.rs 读本地 query 参数名 `time`（不是 `ot`——那是上游 body 字段名，
+     *   本地层不识别，见 extras.rs:132 与 MD3 kugou_api_client.dart:4606 注释）。
+     *   重试必须保留原始 ot（历史记「什么时候播的」，不是重试时间）。
+     *
+     * 成败判定对齐 MD3 `isBizOk`：error_code 非 0 即败；status 有值且非 1/200 即败。
+     */
+    fun uploadPlayHistory(mxid: String, otSec: Long): Boolean {
+        if (mxid.isBlank() || !mxid.all { it.isDigit() }) {
+            lastError = "历史上传跳过：mxid 无效（" + mxid + "）"
+            Diag.warn(TAG, lastError!!)
+            return false
+        }
+        val resp = get(
+            "/playhistory/upload",
+            buildMap {
+                put("mxid", mxid)
+                put("time", otSec.toString())
+            },
+            noCache = true,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val m = resp as? Map<String, Any?> ?: return false
+        // 服务端应答形态（2026-12-06 真机实测）：
+        //   {"status":1,"error_code":0,"data":{"userid":…,"songs":[{"mxid":…,"code":1.0}]}}
+        // code=1 表示该曲已记账。只在失败时记日志，成功不刷屏。
+        val errorCode = (m["error_code"] as? Number)?.toInt()
+        if (errorCode != null && errorCode != 0) {
+            lastError = "历史上传被拒：error_code=" + errorCode + " msg=" + m["msg"]
+            Diag.warn(TAG, lastError!!)
+            return false
+        }
+        val status = (m["status"] as? Number)?.toInt()
+        if (status == null || status == 1 || status == 200) return true
+        lastError = "历史上传被拒：status=" + status + " msg=" + m["msg"]
+        Diag.warn(TAG, lastError!!)
+        return false
+    }
+}
