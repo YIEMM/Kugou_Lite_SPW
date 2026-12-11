@@ -14,6 +14,8 @@ import java.time.ZoneId
  *   `data.has_more`。**返回顺序不是时间序**，这里按 `ot` 降序重排后再按
  *   本地日期分组——用户看到的是「今天 / 昨天 / …」而不是乱序。
  *   `info.timelen` 是**毫秒**，转成秒。
+ *   **翻页靠 `bp` 游标**（下一页游标见 [historyNextBp]）：边车 `handle_history`
+ *   只转发 userid/token/bp，`page`/`pagesize` 会被丢弃。
  * - `/artist/detail`：`data`（author_name/author_id/sizable_avatar/album_count/
  *   song_count/fansnums/intro/user_status）。
  * - `/artist/albums`：`data[]` + **顶层** `total`。
@@ -31,6 +33,21 @@ object ExploreApi {
 
     /** 播放历史的一天（按本地时区分组）。 */
     data class HistoryDay(val dateKey: String, val label: String, val songs: List<Song>)
+
+    /** 播放历史的一条记录：`ot` = 播放时刻（unix 秒）。 */
+    data class HistoryEntry(val ot: Long, val song: Song)
+
+    /**
+     * 播放历史的一页（游标翻页）。
+     *
+     * [failed] = 这次请求根本没成功（网络 / 边车 / 登录态），**不是空页**：
+     * 空页要判到底，失败页要保留旧数据、游标不前进等重试——两者不能混。
+     */
+    data class HistoryPage(
+        val entries: List<HistoryEntry>,
+        val nextBp: String?,
+        val failed: Boolean,
+    )
 
     /** 歌手详情（数字概览 + 关注状态）。 */
     data class ArtistDetail(
@@ -52,9 +69,32 @@ object ExploreApi {
 
     // ------------------------------------------------------------ 网络
 
-    /** 播放历史（按 `ot` 降序 + 本地日期分组）。 */
-    fun history(page: Int = 1, pageSize: Int = 50): List<HistoryDay> =
-        parseHistory(KugouApi.getRaw("/user/history", mapOf("page" to page.toString(), "pagesize" to pageSize.toString())))
+    /**
+     * 播放历史的一页（游标翻页）。
+     *
+     * ## 为什么是 bp 不是 page
+     *
+     * 边车 `handle_history` 只转发 `userid/token/bp`——旧实现传的 `page`/`pagesize`
+     * 在边车就被丢弃，所以永远只拿到第一页。下一页游标取自上一页响应
+     * （[historyNextBp]）。首页不带 `bp`：与旧实现的请求在上游层面等价，只是去掉了
+     * 边车本来就会丢弃的 `page`/`pagesize`。边车 apicache 按 URL 缓存，所以升级后
+     * 首屏会 miss 一次，无害。
+     *
+     * @param bp 下一页游标；null / 空 = 第一页
+     * @return 无响应时 [HistoryPage.failed]（**不是空页**），调用方据此保留旧数据、提示重试
+     */
+    fun historyPage(bp: String? = null): HistoryPage {
+        val params = bp?.takeIf { it.isNotBlank() }?.let { mapOf("bp" to it) } ?: emptyMap()
+        val root = KugouApi.getRaw("/user/history", params)
+        if (root == null) {
+            // R22：失败必须可诊断。在请求现场记（此刻 lastError 最准），不当空页
+            Diag.warn(TAG, "播放历史 bp=${bp ?: "首页"} 请求无响应：${KugouApi.lastError}")
+            return HistoryPage(emptyList(), nextBp = null, failed = true)
+        }
+        val page = parseHistoryPage(root)
+        Diag.info(TAG, "播放历史 bp=${bp ?: "首页"} → ${page.entries.size} 条（nextBp=${page.nextBp ?: "无"}）")
+        return page
+    }
 
     /** 歌手详情。 */
     fun artistDetail(id: String): ArtistDetail? =
@@ -103,20 +143,71 @@ object ExploreApi {
 
     // ------------------------------------------------------------ 纯解析
 
+    /** 播放历史整表（单页口径）：条目按 `ot` 降序 + 本地日期分组。委托 [parseHistoryPage] + [groupHistoryDays]。 */
     internal fun parseHistory(root: Any?): List<HistoryDay> {
-        val data = JsonLite.asObject(JsonLite.dig(root, "data")) ?: return emptyList()
-        val raw = JsonLite.asArray(data["songs"]).orEmpty()
+        val days = groupHistoryDays(parseHistoryPage(root).entries)
+        Diag.info(TAG, "播放历史 → ${days.size} 天 / ${days.sumOf { it.songs.size }} 首")
+        return days
+    }
 
-        // 逐条抽出 (ot 秒, Song)，过滤脏条目
+    /** 下一页游标可能落在的键，按优先级排列（上游 MD3 kugou_models.dart 同序）。 */
+    private val HISTORY_BP_KEYS = listOf("bp", "next_bp", "nextBp", "cursor")
+
+    /**
+     * 提取下一页游标：先看 `data` 内、再看响应顶层；每层按 bp / next_bp / nextBp / cursor
+     * 的顺序取第一个「非空且不为 "0"」的值，都没有 = 没有下一页。
+     *
+     * 为什么不信 `has_more`：它只说明「服务端还有」，但边车只认 `bp`——没有游标就无从翻页。
+     * 取值走 [JsonLite.asString]：游标可能是数字，直接 toString 会把整数变成科学计数法。
+     */
+    internal fun historyNextBp(root: Any?): String? {
+        val top = JsonLite.asObject(root) ?: return null
+        val containers = listOfNotNull(JsonLite.asObject(top["data"]), top)
+        for (container in containers) {
+            for (key in HISTORY_BP_KEYS) {
+                val value = JsonLite.asString(container[key])?.trim() ?: continue
+                if (value.isNotEmpty() && value != "0") return value
+            }
+        }
+        return null
+    }
+
+    /**
+     * 解析播放历史的一页：条目按 `ot` 降序（服务端不保证时间序）+ 下一页游标。
+     *
+     * `root == null`（[KugouApi.getRaw] 无响应）→ [HistoryPage.failed]。
+     * 不能当成空页：空页意味着「到底了」，而失败页要保留旧数据、游标不前进等重试
+     * （收藏分页在同类问题上栽过——失败被当空页，后面的页永远拉不到）。
+     *
+     * **空页即到底**：解析后没有条目就不带游标，哪怕响应里给了非零的 `bp`。
+     * 空页是「到底」的唯一无条件信号——服务端若回「空列表 + 新游标」，照搬游标会让
+     * 触底自动翻页无人值守地连打到页数上限（上游 MD3 listen_stats_provider.dart
+     * 有同款守卫；与 ArtistPaging / FavoritePaging 的「空批即停」同口径）。
+     */
+    internal fun parseHistoryPage(root: Any?): HistoryPage {
+        if (root == null) return HistoryPage(emptyList(), nextBp = null, failed = true)
+        val data = JsonLite.asObject(JsonLite.dig(root, "data"))
+        val raw = JsonLite.asArray(data?.get("songs")).orEmpty()
+
         val entries = raw.mapNotNull { item ->
             val obj = JsonLite.asObject(item) ?: return@mapNotNull null
             val ot = JsonLite.asLong(obj["ot"])
             val info = JsonLite.asObject(obj["info"]) ?: return@mapNotNull null
             val song = parseSongEntry(info) ?: return@mapNotNull null
             if (ot <= 0) return@mapNotNull null
-            ot to song
-        }.sortedByDescending { it.first } // 组内与整体都按时间降序
+            HistoryEntry(ot, song)
+        }.sortedByDescending { it.ot } // 页内按时间降序；跨页的整体重排在 groupHistoryDays
 
+        // 空页即到底（见上方 KDoc）：「空」按解析后的条目算，整页都是脏条目同样算到底
+        return HistoryPage(entries, if (entries.isEmpty()) null else historyNextBp(root), failed = false)
+    }
+
+    /**
+     * 按本地日期分组。**先整体按 `ot` 降序重排**再分组：翻页后的条目来自多页合并，
+     * 第 2 页可能含与第 1 页末尾同一天的记录——直接拼接各页自己的分组会让同一天
+     * 出现两次、顺序错乱，所以分组只认「重排后的扁平条目」。
+     */
+    internal fun groupHistoryDays(entries: List<HistoryEntry>): List<HistoryDay> {
         if (entries.isEmpty()) return emptyList()
 
         val zone = ZoneId.systemDefault()
@@ -132,8 +223,8 @@ object ExploreApi {
             }
         }
 
-        for ((ot, song) in entries) {
-            val date = Instant.ofEpochSecond(ot).atZone(zone).toLocalDate()
+        for (e in entries.sortedByDescending { it.ot }) { // 稳定排序：同 ot 的相对顺序不变
+            val date = Instant.ofEpochSecond(e.ot).atZone(zone).toLocalDate()
             val key = date.toString()
             if (key != currentKey) {
                 flush()
@@ -141,10 +232,9 @@ object ExploreApi {
                 bucket = ArrayList()
                 bucketDate = date
             }
-            bucket.add(song)
+            bucket.add(e.song)
         }
         flush()
-        Diag.info(TAG, "播放历史 → ${out.size} 天 / ${entries.size} 首")
         return out
     }
 

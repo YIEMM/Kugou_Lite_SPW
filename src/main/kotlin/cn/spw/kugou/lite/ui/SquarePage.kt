@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.FlowRow
@@ -20,7 +21,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
+import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.Async
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.ExploreApi
@@ -160,25 +165,170 @@ fun SquarePage() {
         }
     }
 
-/** 播放历史：按日期分组的密集列表（`/user/history`，实测返回非时间序，API 层已重排）。 */
+/**
+ * 播放历史：按日期分组的密集列表。
+ *
+ * ## 翻页（bp 游标）
+ *
+ * `/user/history` 实测返回**非时间序**，且靠 **bp 游标**翻页——边车只转发
+ * userid/token/bp，`page`/`pagesize` 会被丢弃（所以旧实现永远只有第一页）。
+ * 这里持「扁平条目 + 游标 + loading + error + pagesLoaded」：每页回来后与已有条目
+ * 合并去重、整体重排，再按日期分组（`remember(entries)` 派生，不每帧重算）。
+ * **不能直接拼接各页的 `List<HistoryDay>`**：第 2 页可能含与第 1 页末尾同一天的
+ * 记录，拼接会让同一天出现两次、顺序错乱。
+ *
+ * 滚到底自动拉下一页；失败保留已加载数据、游标不前进，等用户点「点击重试」再发。
+ * 空页（解析层已不带游标）或整页重复即停止自动翻页，用户重进页面会重新加载。
+ */
 @Composable
 fun HistoryPage() {
-    val state = rememberAsyncState<List<ExploreApi.HistoryDay>>()
-    LaunchedEffect(Unit) { state.load { ExploreApi.history() } }
+    val state = rememberAsyncState<ExploreApi.HistoryPage>()
+    // 扁平条目 = 首页 + 各翻页去重合并后的结果
+    var entries by remember { mutableStateOf<List<ExploreApi.HistoryEntry>>(emptyList()) }
+    var nextBp by remember { mutableStateOf<String?>(null) }      // 下一页游标；null = 到底
+    // 产出当前 nextBp 的那次请求所用的游标（首页不带 bp → null）。只在成功时更新：
+    // 失败时它不动，重试前 nextBp 仍 != requestedBp，historyShouldLoadMore 才放行
+    var requestedBp by remember { mutableStateOf<String?>(null) }
+    var pagesLoaded by remember { mutableStateOf(0) }             // 已成功加载的页数
+    // 最近一次成功的翻页是否 0 新增（整页重复）。true 时停止自动翻页；首页回填时清掉
+    var lastPageAddedNothing by remember { mutableStateOf(false) }
+    var moreLoading by remember { mutableStateOf(false) }
+    var moreError by remember { mutableStateOf<String?>(null) }
+    var footerY by remember { mutableStateOf(Float.POSITIVE_INFINITY) }
+    var retryTick by remember { mutableStateOf(0) }
+    var mergedTick by remember { mutableStateOf(0) }              // 每次成功追加自增，驱动触发器重跑
+
+    val windowHeightPx = LocalWindowInfo.current.containerSize.height
+    // 分组结果由扁平条目派生：只在条目变化时重算
+    val days = remember(entries) { ExploreApi.groupHistoryDays(entries) }
+
+    /** 进页面 / 首页失败后重试：重拉首页并清空翻页状态。 */
+    fun loadFirstPage() {
+        entries = emptyList()
+        nextBp = null
+        requestedBp = null
+        pagesLoaded = 0
+        lastPageAddedNothing = false
+        moreError = null
+        footerY = Float.POSITIVE_INFINITY
+        state.load { ExploreApi.historyPage() }
+    }
+
+    /**
+     * 拉下一页并追加（footer 触发 / 点击重试共用）。
+     *
+     * 只在请求成功后记账（nextBp / requestedBp / pagesLoaded / lastPageAddedNothing）：失败
+     * 留在原页等重试，已加载的数据不动。该不该发由 historyShouldLoadMore 统一判定。
+     */
+    fun loadMore() {
+        if (!historyShouldLoadMore(nextBp, moreLoading, moreError != null, requestedBp, pagesLoaded, lastPageAddedNothing)) return
+        val bp = nextBp ?: return
+        moreLoading = true
+        moreError = null
+        ApiExec.run({ result ->
+            moreLoading = false
+            result.fold(
+                onSuccess = { page ->
+                    if (page.failed) {
+                        // 请求没成功 ≠ 空页（空页才判到底）：保留已加载数据，游标不前进。
+                        // 原因日志由 ExploreApi.historyPage 在请求现场记（那里 lastError 最准）
+                        moreError = "播放历史接口无响应"
+                        return@fold
+                    }
+                    val before = entries.size
+                    val merged = mergeHistoryEntries(entries, page.entries)
+                    // 整页重复 = 合并前后条数相同。entries 从首页回填起就是归一去重过的列表，
+                    // 所以条数没涨就等于这一页全是已有记录
+                    val addedNothing = merged.size == before
+                    if (!addedNothing) entries = merged
+                    nextBp = page.nextBp
+                    requestedBp = bp
+                    pagesLoaded += 1
+                    lastPageAddedNothing = addedNothing
+                    mergedTick++
+                    if (addedNothing) {
+                        // 游标震荡 / 回显游标：再翻也是原地打转，停止自动翻页（重进页面可刷新）
+                        Diag.info("history", "播放历史第 $pagesLoaded 页没有新增，停止自动翻页（bp=$bp → ${page.nextBp ?: "无"}）")
+                    } else {
+                        Diag.info(
+                            "history",
+                            "播放历史第 $pagesLoaded 页 → ${page.entries.size} 条" +
+                                "（nextBp=${page.nextBp ?: "无"}），新增 ${entries.size - before} 条（累计 ${entries.size} 条）",
+                        )
+                    }
+                    if (page.nextBp == bp) {
+                        Diag.info("history", "播放历史游标未前进（仍为 $bp），停止翻页")
+                    } else if (page.nextBp != null && pagesLoaded >= HISTORY_MAX_PAGES) {
+                        Diag.info("history", "播放历史已达页数上限 $HISTORY_MAX_PAGES，停止自动翻页（已 ${entries.size} 条）")
+                    }
+                },
+                onFailure = { e ->
+                    // R22：失败必须可诊断 —— 用户可见「点击重试」，不静默吞掉
+                    moreError = e.message ?: "请求失败"
+                    Diag.warn("history", "播放历史第 ${pagesLoaded + 1} 页失败：${e.message}")
+                },
+            )
+        }) { ExploreApi.historyPage(bp) }
+    }
+
+    /** 状态行：「正在加载更多…」（灰字不可点）/「…点击重试」（可点）。 */
+    @Composable
+    fun StatusLine(text: String, onClick: (() -> Unit)? = null) {
+        val base = Modifier.fillMaxWidth()
+        Row(
+            // clickable 放在 padding 之前（SearchPage 同款）：纵向 10dp 的留白算在点击区里
+            if (onClick != null) base.clickable { onClick() }.padding(vertical = 10.dp) else base.padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Text3(text, color = if (onClick != null) KugouTheme.colors.text else KugouTheme.colors.muted)
+        }
+    }
+
+    // 进页面拉第一页
+    LaunchedEffect(Unit) { loadFirstPage() }
+
+    // 首页结果回填（含「首页失败 → 点击重试」后的再次成功）。
+    // 用 state.value 作 key：Idle → Loading → Success 每次变化都会重跑
+    LaunchedEffect(state.value) {
+        val first = (state.value as? Async.Success)?.value ?: return@LaunchedEffect
+        // 首页先归一去重，翻页的「无新增」判定才准：loadMore 用「合并前后条数是否相等」判整页重复，
+        // 首页若自带页内重复，下一次合并会先把这些重复去掉 → 新增数少算、误判为无新增而停翻并丢掉新记录
+        entries = mergeHistoryEntries(emptyList(), first.entries)
+        nextBp = first.nextBp
+        requestedBp = null
+        lastPageAddedNothing = false
+        if (first.failed) {
+            Diag.warn("history", "播放历史第 1 页失败：接口无响应")
+        } else {
+            pagesLoaded = 1
+            Diag.info("history", "播放历史第 1 页 → ${first.entries.size} 条（nextBp=${first.nextBp ?: "无"}）")
+        }
+    }
 
     // 外层由 SubPage 提供页框（同 SquarePage 的说明）。
     Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-            when (val s = state.value) {
-                is Async.Idle, is Async.Loading -> StatusCardSimple("正在加载…")
-                is Async.Failure -> StatusCardSimple("加载失败：${s.message}")
-                is Async.Success -> {
-                    val days = s.value
-                    when {
-                        days.isEmpty() -> StatusCardSimple(
-                            if (KugouApi.lastNeedsLogin) "需要登录酷狗账号"
-                            else "还没有播放记录",
-                        )
-                        else -> days.forEach { day ->
+        when (val s = state.value) {
+            is Async.Idle, is Async.Loading -> StatusCardSimple("正在加载…")
+            is Async.Failure -> SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                StatusLine("加载失败：${s.message}，点击重试") { loadFirstPage() }
+            }
+            is Async.Success -> {
+                val first = s.value
+                when {
+                    // 首页请求没成功（网络 / 边车 / 登录态）：不能当成「没有记录」。
+                    // 未登录是其中一种，沿用「需要登录酷狗账号」文案
+                    first.failed && KugouApi.lastNeedsLogin -> StatusCardSimple("需要登录酷狗账号")
+                    first.failed -> SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        StatusLine("加载失败，点击重试") { loadFirstPage() }
+                    }
+                    // 首页刚回来、回填前的过渡帧：按加载中处理，避免闪一帧「还没有播放记录」
+                    pagesLoaded == 0 -> StatusCardSimple("正在加载…")
+                    entries.isEmpty() -> StatusCardSimple(
+                        if (KugouApi.lastNeedsLogin) "需要登录酷狗账号"
+                        else "还没有播放记录",
+                    )
+                    else -> {
+                        days.forEach { day ->
                             SaltGroupTitle(day.label)
                             SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
@@ -198,11 +348,42 @@ fun HistoryPage() {
                                 }
                             }
                         }
+
+                        // 触底加载 footer（SearchPage 单曲 tab 同款）：1px 占位的 positionInRoot
+                        // 进入视口（含提前量）即拉下一页。失败后等用户点「点击重试」再试
+                        // （不自动重试，否则滚动事件会连环打失败请求）；mergedTick 让
+                        // 「追加后 footer 仍在视口」的页继续自动翻。
+                        if (nextBp != null) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(1.dp)
+                                    .onGloballyPositioned { coord ->
+                                        footerY = coord.positionInRoot().y
+                                    },
+                            )
+                            when {
+                                moreLoading -> StatusLine("正在加载更多…")
+                                moreError != null -> StatusLine("加载失败，点击重试") {
+                                    // 清错误再自增：触发器在 error 非空时会直接返回
+                                    moreError = null
+                                    retryTick++
+                                }
+                            }
+                            // 窗口高度也作 key（DiscoverAutoloadTrigger 同款）：高度由 0 变为合法时
+                            // 不必等滚动就重新判定
+                            LaunchedEffect(footerY, retryTick, mergedTick, windowHeightPx) {
+                                if (moreError != null) return@LaunchedEffect
+                                if (!historyFooterReached(footerY, windowHeightPx)) return@LaunchedEffect
+                                loadMore()
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
 
 /** 广场封面网格列数（内容区宽度稳定，固定三列）。 */
 private const val SQUARE_GRID_COLUMNS = 3
