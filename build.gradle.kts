@@ -72,6 +72,11 @@ dependencies {
     testImplementation(libs.compose.runtime)
     // 元数测试要用 BoxScope / ColumnScope / PaddingValues 声明 composable lambda 类型
     testImplementation(libs.compose.foundation)
+    // 离屏绘制测试（BufferCapsuleEdgeTest）要在测试进程里真的用 Skia 画一遍。
+    // 只带 foundation 时 Compose 的桌面图形实现没注册（它在 ui-skiko-desktop 里），
+    // 连 ImageBitmap / 画笔都建不出来。仅测试用，不进插件包（宿主自带）。
+    testImplementation(libs.compose.ui.skiko)
+    testImplementation(libs.skiko.runtime.all)
 }
 
 tasks.test {

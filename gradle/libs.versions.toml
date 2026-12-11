@@ -2,6 +2,8 @@
 kotlin = "2.4.20"
 spw-workshop-api = "0.1.0-dev25"
 compose-multiplatform = "1.13.0"
+# Compose 1.13.0 配套的 Skiko 版本（仅测试用，见 build.gradle.kts 的离屏绘制说明）
+skiko = "0.156.1"
 salt-ui = "3.1.0"
 
 [libraries]
@@ -9,6 +11,8 @@ spw-workshop-api = { group = "com.github.Moriafly", name = "spw-workshop-api", v
 compose-ui = { group = "org.jetbrains.compose.ui", name = "ui", version.ref = "compose-multiplatform" }
 compose-foundation = { group = "org.jetbrains.compose.foundation", name = "foundation", version.ref = "compose-multiplatform" }
 compose-runtime = { group = "org.jetbrains.compose.runtime", name = "runtime", version.ref = "compose-multiplatform" }
+compose-ui-skiko = { group = "org.jetbrains.compose.ui", name = "ui-skiko-desktop", version.ref = "compose-multiplatform" }
+skiko-runtime-all = { group = "org.jetbrains.skiko", name = "skiko-awt-runtime-all", version.ref = "skiko" }
 salt-ui = { group = "io.github.moriafly", name = "salt-ui", version.ref = "salt-ui" }
 
 [plugins]

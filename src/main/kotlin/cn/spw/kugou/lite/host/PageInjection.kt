@@ -211,6 +211,10 @@ object PageInjection {
             // 用户要的是「像音乐库一样常驻在左侧栏」；标题栏按钮保留作为备用入口。
             runCatching { SidebarInjection.install() }
                 .onFailure { Diag.warn("[$TAG] 侧栏入口注入失败，已降级为仅标题栏入口：" + (it.message ?: it.javaClass.simpleName)) }
+
+            // ---- 5. 播放栏进度线上的缓冲条（可选增强，失败只降级） ----
+            runCatching { BufferBarInjection.install() }
+                .onFailure { Diag.warn("[$TAG] 缓冲条注入失败：" + (it.message ?: it.javaClass.simpleName)) }
             true
         }.onFailure {
             Diag.error("[$TAG] 安装异常", it)
@@ -257,6 +261,7 @@ object PageInjection {
     /** 前置：调用方必须已持有守卫锁（[InstallGuard] 保证）。 */
     private fun uninstallLocked() {
         runCatching { SidebarInjection.uninstall() }.onFailure { Diag.error("[$TAG] 侧栏卸载异常", it) }
+        runCatching { BufferBarInjection.uninstall() }.onFailure { Diag.error("[$TAG] 缓冲条卸载异常", it) }
         runCatching { NavigatorBridge.uninstall() }.onFailure { Diag.error("[$TAG] 导航桥卸载异常", it) }
         runCatching { pageHandle?.unhook() }.onFailure { Diag.error("[$TAG] 页面卸载异常", it) }
         runCatching { defaultsCompat?.close() }.onFailure { Diag.error("[$TAG] 默认参数兼容还原异常", it) }

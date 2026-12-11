@@ -613,77 +613,91 @@ internal fun playSongsFromQueue(
         return
     }
     Diag.info("[page] 点歌「${song.title}」- ${song.singer}（${index + 1}/${queue.size}）")
+    // 缓冲条从点击这一刻开始管这首歌：下面整段（取流 → 下载 → 建队）都发生在切歌监听
+    // 启动**之前**，不能靠轮询；各出口统一在 finally 里交回（end）。见 BufferIndicator.begin。
+    val pickedTrackId = cn.spw.kugou.lite.sidecar.trackIdOf(song)
+    cn.spw.kugou.lite.host.BufferIndicator.begin(pickedTrackId)
     ApiExec.run({ result ->
-        result.onFailure { Diag.warn("[page] 播放流程异常：${it.message}") }
+        result.onFailure {
+            Diag.warn("[page] 播放流程异常：${it.message}")
+            cn.spw.kugou.lite.host.BufferIndicator.clear()
+        }
     }) {
-        val stream = KugouApi.streamUrl(song)
-        if (stream == null) {
-            val reason = KugouApi.lastError ?: "未知原因"
-            Diag.warn("[page] 取流失败：$reason")
+        try {
+            val stream = KugouApi.streamUrl(song)
+            if (stream == null) {
+                val reason = KugouApi.lastError ?: "未知原因"
+                Diag.warn("[page] 取流失败：$reason")
 
-            // 先看本地缓存（N09）：离线 / 风控 / 未登录时，已缓存的歌完全能播。
-            // 早期这里直接 return，导致「点了没反应」，用户以为插件坏了。
-            val cached = AudioCache.localFileOrNull(song)
-            if (cached != null) {
-                Diag.info("[page] 取流失败但命中本地缓存，直接播放「${song.title}」")
-                val okLocal = PlaybackBridge.playQueue(
-                    queue, index, { s -> KugouApi.streamUrl(s) }, cached,
-                )
-                if (!okLocal) {
-                    // 本地文件已就绪，不需要真实流地址
-                    PlaybackBridge.play(
-                        song,
-                        cn.spw.kugou.lite.sidecar.StreamInfo(
-                            url = "",
-                            backupUrls = emptyList(),
-                            bitRate = 0,
-                            fileSize = 0,
-                            extName = "mp3",
-                            durationSec = 0,
-                        ),
-                        cached,
+                // 先看本地缓存（N09）：离线 / 风控 / 未登录时，已缓存的歌完全能播。
+                // 早期这里直接 return，导致「点了没反应」，用户以为插件坏了。
+                val cached = AudioCache.localFileOrNull(song)
+                if (cached != null) {
+                    Diag.info("[page] 取流失败但命中本地缓存，直接播放「${song.title}」")
+                    val okLocal = PlaybackBridge.playQueue(
+                        queue, index, { s -> KugouApi.streamUrl(s) }, cached,
                     )
+                    if (!okLocal) {
+                        // 本地文件已就绪，不需要真实流地址
+                        PlaybackBridge.play(
+                            song,
+                            cn.spw.kugou.lite.sidecar.StreamInfo(
+                                url = "",
+                                backupUrls = emptyList(),
+                                bitRate = 0,
+                                fileSize = 0,
+                                extName = "mp3",
+                                durationSec = 0,
+                            ),
+                            cached,
+                        )
+                    }
+                    TrackWatcher.updateQueue(queue, index, needMore)
+                    TrackWatcher.start()
+                    return@run
                 }
-                TrackWatcher.updateQueue(queue, index, needMore)
-                TrackWatcher.start()
+
+                // 无缓存可用：必须让用户知道为什么没反应（N09）。
+                // 版权/会员类原因沿用原有的「标无版权」回调，其余原因也提示。
+                onUnplayable?.invoke(song, reason)
                 return@run
             }
-
-            // 无缓存可用：必须让用户知道为什么没反应（N09）。
-            // 版权/会员类原因沿用原有的「标无版权」回调，其余原因也提示。
-            onUnplayable?.invoke(song, reason)
-            return@run
-        }
-        // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
-        val lrc = runCatching {
-            KugouApi.lyricByHash(KugouApi.lyricKeyFor(song.hash, song.albumAudioId), song.title, song.singer)
-        }.getOrNull()
-        // **立刻**登记给宿主扩展点：宿主在 setPlaybackQueue 之后马上就会问歌词，
-        // 不能等到 ensureLocal 里的下载路径（那要等这首真正开始下载）。
-        cn.spw.kugou.lite.host.LyricsRegistry.put(
-            cn.spw.kugou.lite.sidecar.trackIdOf(song),
-            lrc,
-        )
-        val local = AudioCache.ensureLocal(song, stream, lrc)
-        if (local == null) {
-            // D4（真机缺陷 2026-11-28）：HTTP 直链（酷狗 CDN）有时效/防盗链，
-            // 宿主播失败会静默跳下一首，用户只看到「没播出来」。这里把
-            // 回退事实与风险显式落日志（R22），真机排查不再断链。
-            Diag.warn(
-                "[page] 本地缓存失败，回退 HTTP 直链「${song.title}」：" +
-                    "CDN 直链有时效/防盗链，宿主播放失败会静默跳歌；" +
-                    "若复现请对照 [cache] 全部地址下载失败 / 等待并发下载超时",
+            // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
+            val lrc = runCatching {
+                KugouApi.lyricByHash(KugouApi.lyricKeyFor(song.hash, song.albumAudioId), song.title, song.singer)
+            }.getOrNull()
+            // **立刻**登记给宿主扩展点：宿主在 setPlaybackQueue 之后马上就会问歌词，
+            // 不能等到 ensureLocal 里的下载路径（那要等这首真正开始下载）。
+            cn.spw.kugou.lite.host.LyricsRegistry.put(
+                cn.spw.kugou.lite.sidecar.trackIdOf(song),
+                lrc,
             )
-        }
+            val local = AudioCache.ensureLocal(song, stream, lrc) { fraction ->
+                cn.spw.kugou.lite.host.BufferIndicator.download(pickedTrackId, fraction)
+            }
+            if (local == null) {
+                // D4（真机缺陷 2026-11-28）：HTTP 直链（酷狗 CDN）有时效/防盗链，
+                // 宿主播失败会静默跳下一首，用户只看到「没播出来」。这里把
+                // 回退事实与风险显式落日志（R22），真机排查不再断链。
+                Diag.warn(
+                    "[page] 本地缓存失败，回退 HTTP 直链「${song.title}」：" +
+                        "CDN 直链有时效/防盗链，宿主播放失败会静默跳歌；" +
+                        "若复现请对照 [cache] 全部地址下载失败 / 等待并发下载超时",
+                )
+            }
 
-        val ok = PlaybackBridge.playQueue(queue, index, { s -> KugouApi.streamUrl(s) }, local)
-        if (!ok) {
-            Diag.warn("[page] 建立队列失败，回退单曲播放")
-            PlaybackBridge.play(song, stream, local)
+            val ok = PlaybackBridge.playQueue(queue, index, { s -> KugouApi.streamUrl(s) }, local)
+            if (!ok) {
+                Diag.warn("[page] 建立队列失败，回退单曲播放")
+                PlaybackBridge.play(song, stream, local)
+            }
+            // 登记队列并启动切歌监听（带续拉回调：队列快播完时自动拉下一批）
+            TrackWatcher.updateQueue(queue, index, needMore)
+            TrackWatcher.start()
+        } finally {
+            // 不论成败、从哪个出口离开，都把这首歌交回给轮询
+            cn.spw.kugou.lite.host.BufferIndicator.end(pickedTrackId)
         }
-        // 登记队列并启动切歌监听（带续拉回调：队列快播完时自动拉下一批）
-        TrackWatcher.updateQueue(queue, index, needMore)
-        TrackWatcher.start()
     }
 }
 
