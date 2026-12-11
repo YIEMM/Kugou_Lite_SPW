@@ -127,6 +127,7 @@ internal object BufferIndicator {
         // 旧曲迟到的 end 不得把 1f 终帧顶到新歌画面上。
         val showing = show.value
         if (showing is BufferShow.Downloading && downloadShownTrackId == trackId) {
+            Diag.info("[$TAG] 下载完成，补推 100% 终帧「$trackId」（${COMPLETION_FRAME_MS}ms 后撤下）")
             publish(BufferShow.Downloading(1f))
             completionFrameTrackId = trackId
             runCatching {
