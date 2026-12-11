@@ -2,6 +2,7 @@ package cn.spw.kugou.lite.sidecar
 
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -38,7 +39,8 @@ class G7CacheAliveProbeTest {
         f.writeBytes(byteArrayOf(0x49, 0x44, 0x33) + ByteArray(9_000))
         val hit = AudioCache.localFileOrNull(s)
         assertNotNull(hit, "文件在时应命中")
-        f.delete()
+        // 命中时旧命名的文件被收编改名为曲名，所以要删的是命中返回的那个文件
+        assertTrue(hit!!.delete(), "删除测试文件失败：${hit.name}")
         assertNull(AudioCache.localFileOrNull(s), "文件被删后必须失效走现场重取流，而不是把死路径喂给宿主")
     }
 }

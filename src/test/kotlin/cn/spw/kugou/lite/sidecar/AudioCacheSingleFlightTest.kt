@@ -43,9 +43,13 @@ class AudioCacheSingleFlightTest {
         return File(base, "audio-cache")
     }
 
-    /** 造一个「看起来是完整音频」的 FLAC 文件（fLaC 魔数 + >8KB）。 */
+    /** 造一个「看起来是完整音频」的 FLAC 文件（fLaC 魔数 + 越过无损体积下限）。 */
     private fun writePlausibleFlac(f: File, seed: Byte) {
-        val data = ByteArray(16 * 1024) { if (it < 4) "fLaC"[it].code.toByte() else seed }
+        // 2026-12-11 起无损容器有 1MB 命中下限（MIN_LOSSLESS_BYTES），
+        // 夹具必须填到下限以上，否则会被「截断无损」判据正确拒绝
+        val data = ByteArray((AudioCache.MIN_LOSSLESS_BYTES + 16L * 1024L).toInt()) { i ->
+            if (i < 4) "fLaC"[i].code.toByte() else seed
+        }
         f.writeBytes(data)
     }
 

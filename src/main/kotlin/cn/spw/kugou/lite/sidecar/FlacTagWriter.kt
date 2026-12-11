@@ -126,6 +126,20 @@ internal object FlacTagReader {
 }
 
 /**
+ * 用改名的方式把 [from] 覆盖到 [to]；成功返回 true，失败不动任何文件、不抛。
+ *
+ * 不用 `File.renameTo`：本机 JDK 25 上它覆盖已存在的目标一律返回 false（与文件名、句柄
+ * 无关，2026-12-05 实测），调用方于是落进「改名失败 → 删目标 → 再改名」的回退 ——
+ * 平白多一次删除，还有一个目标不存在的空窗；目标被宿主开着时更会删掉正在用的文件。
+ */
+internal fun replaceByMove(from: File, to: File): Boolean = try {
+    java.nio.file.Files.move(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    true
+} catch (e: java.io.IOException) {
+    false
+}
+
+/**
  * FLAC 元数据写入：封面（PICTURE 块）与歌词（Vorbis Comment `LYRICS` 字段）。
  *
  * ## 为什么手写而不是用宿主的 JAudioTagger
@@ -140,8 +154,21 @@ internal object FlacTagReader {
  * **流式重建**：解析现有块链 → 替换/插入目标块 → 新块链 + 原样复制音频
  * 到临时文件 → rename。幂等：目标块已存在（封面）或字段值相同（歌词）时
  * 不重写文件。
+ *
+ * ## 并发安全（2026-12-05「夏空不能播放」）
+ *
+ * 同一文件的写入由 [MetadataFileLock] 串行化；临时文件名每次唯一；改名失败
+ * **绝不删除目标文件**，也不留下 `.flactmp`。
+ *
+ * 旧实现三样都没有：几个线程同时进来共用 `<名>.flactmp`，互相截断对方的临时文件；
+ * 后来的改名时临时文件已被先来的拿走，改名失败，回退 `file.delete()` ——
+ * 删掉的是刚下好的完好缓存，宿主加载失败，12 秒后才被下一轮补齐重新下载。
  */
 object FlacTagWriter {
+
+    /** 仅供测试：临时文件写完、改名之前停一下，用来复现并发写同一文件。 */
+    @Volatile
+    internal var beforeRenameHookForTest: (() -> Unit)? = null
 
     private const val TYPE_VORBIS_COMMENT = 4
     private const val TYPE_PICTURE = 6
@@ -155,18 +182,20 @@ object FlacTagWriter {
      * @param lyrics 歌词文本（null = 不动歌词）
      * @return 是否就绪（无需改动也算成功）；非 FLAC 文件返回 false
      */
-    fun writeTags(file: File, picture: ByteArray?, mime: String?, lyrics: String?): Boolean {
+    fun writeTags(file: File, picture: ByteArray?, mime: String?, lyrics: String?): Boolean =
+        MetadataFileLock.withLock(file) { writeTagsLocked(file, picture, mime, lyrics) }
+
+    /** 已持有 [file] 的锁（见 [writeTags]）。 */
+    private fun writeTagsLocked(file: File, picture: ByteArray?, mime: String?, lyrics: String?): Boolean {
         return try {
             val blocks = FlacTagReader.readBlocks(file)
             if (blocks.isEmpty()) return false
 
-            // ---- 幂等判定
-            val hasPicture = blocks.any { it.type == TYPE_PICTURE }
+            // ---- 幂等判定（在锁里读：等先到的线程写完之后，文件已是最新状态）
+            val (needPicture, needLyrics) = whatIsMissing(blocks, picture, lyrics)
             val existingVc = blocks.firstOrNull { it.type == TYPE_VORBIS_COMMENT }
                 ?.let { FlacTagReader.parseVorbisComment(it) }
                 ?: emptyMap()
-            val needPicture = picture != null && !hasPicture
-            val needLyrics = lyrics != null && existingVc["LYRICS"] != lyrics
             if (!needPicture && !needLyrics) return true
 
             // ---- 重建块链：替换已有的 VC/PICTURE，缺失的补到末尾
@@ -195,7 +224,10 @@ object FlacTagWriter {
 
             // ---- 流式写临时文件：magic + 块链 + 原样音频
             val audioStart = FlacTagReader.audioDataStart(file)
-            val tmp = File(file.parentFile, file.name + ".flactmp")
+            // 临时文件名每次唯一：旧实现固定用 <名>.flactmp，并发时几个线程写的是同一个文件。
+            // 后缀仍以 .flactmp 结尾 —— AudioCache 启动清扫按它匹配残留。
+            val tmp = File(file.parentFile, file.name + "." + Thread.currentThread().id + "-" + System.nanoTime() + ".flactmp")
+            try {
             BufferedOutputStream(FileOutputStream(tmp)).use { out ->
                 out.write("fLaC".toByteArray(Charsets.US_ASCII))
                 newBlocks.forEachIndexed { i, nb ->
@@ -214,12 +246,28 @@ object FlacTagWriter {
                     }
                 }
             }
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                if (!tmp.renameTo(file)) {
-                    Diag.warn("flac", "元数据写回失败（rename）：${file.name}")
-                    return false
+            beforeRenameHookForTest?.invoke()
+            // 旧实现在这里用 renameTo，于是**每次**都掉进「改名失败 → file.delete() → 再改名」
+            // （见 [replaceByMove]）。平时只是多删一次；撞上宿主正开着这个文件时，改名被拒而
+            // 删除成功（NIO 通道允许共享删除，2026-12-05 探针实测），删掉的就是宿主正在加载的
+            // 完好的缓存。
+            val moved = replaceByMove(tmp, file)
+            if (!moved) {
+                // 改名失败的缘故是宿主正开着这个文件（Windows 上覆盖改名要求对方允许共享删除）。
+                // 这里**不删目标**，理由见上。
+                // 目标已经是要的内容就算成功（别的写入抢先完成了）；否则如实报失败，
+                // 临时文件清掉，文件原封不动 —— 下次缓存命中时 ensureMetadata 会再补。
+                val (stillPicture, stillLyrics) = whatIsMissing(FlacTagReader.readBlocks(file), picture, lyrics)
+                if (!stillPicture && !stillLyrics) {
+                    Diag.info("flac", "元数据已由另一次写入补齐，本次无需改写 ${file.name}")
+                    return true
                 }
+                Diag.warn("flac", "元数据写回失败（改名被拒，目标文件保持原样；宿主可能正开着它）：${file.name}")
+                return false
+            }
+            } finally {
+                // 成功时临时文件已经改名成了目标；失败 / 异常时把它清掉，任何路径都不留 .flactmp
+                if (tmp.exists()) runCatching { tmp.delete() }
             }
             val what = listOfNotNull(
                 if (needPicture) "封面" else null,
@@ -231,6 +279,14 @@ object FlacTagWriter {
             Diag.warn("flac", "FLAC 元数据写入失败（不影响播放）：${e.message}")
             false
         }
+    }
+
+    /** 文件里还缺什么：(要不要写封面, 要不要写歌词)。`picture` / `lyrics` 为 null 表示这次不动它。 */
+    private fun whatIsMissing(blocks: List<FlacBlock>, picture: ByteArray?, lyrics: String?): Pair<Boolean, Boolean> {
+        val hasPicture = blocks.any { it.type == TYPE_PICTURE }
+        val existingLyrics = blocks.firstOrNull { it.type == TYPE_VORBIS_COMMENT }
+            ?.let { FlacTagReader.parseVorbisComment(it)["LYRICS"] }
+        return (picture != null && !hasPicture) to (lyrics != null && existingLyrics != lyrics)
     }
 
     /** 块头 4 字节：1bit last-flag + 7bit type + 24bit length。 */

@@ -71,4 +71,71 @@ class CacheQuotaSidecarEvictionTest {
         assertFalse(File(dir, "OLD-128.lrc").exists(), "sidecar 随旧音频整组同删")
         assertTrue(File(dir, "NEW-128.mp3").exists())
     }
+
+    // ------------------------------------------------------------ 「曲名 - 歌手」命名带来的一主干多音频
+
+    @Test
+    fun `同一首歌的 mp3 与 flac 共用主干：删一个不删歌词，最后一个删了才删`(@TempDir dir: File) {
+        file(dir, "夏空 - 高桥优.flac", 100, 9_000L)
+        file(dir, "夏空 - 高桥优.mp3", 100, 1_000L)
+        file(dir, "夏空 - 高桥优.lrc", 30, 1_000L)
+        file(dir, "夏空 - 高桥优.jpg", 20, 1_000L)
+
+        assertTrue(CacheQuota.evictAudioWithSidecars(dir, 250L).isEmpty(), "总量 250，限额内")
+
+        val removed = CacheQuota.evictAudioWithSidecars(dir, 200L)
+        assertEquals(listOf("夏空 - 高桥优.mp3"), removed.map { it.name }, "最旧的 mp3 先走")
+        assertTrue(File(dir, "夏空 - 高桥优.lrc").exists(), "flac 还在用这份歌词")
+        assertTrue(File(dir, "夏空 - 高桥优.jpg").exists(), "封面同理")
+
+        val rest = CacheQuota.evictAudioWithSidecars(dir, 120L)
+        assertEquals(listOf("夏空 - 高桥优.flac"), rest.map { it.name })
+        assertFalse(File(dir, "夏空 - 高桥优.lrc").exists(), "最后一个音频走了，歌词跟着走")
+        assertFalse(File(dir, "夏空 - 高桥优.jpg").exists())
+    }
+
+    @Test
+    fun `同主干的一个音频被豁免时歌词也不删`(@TempDir dir: File) {
+        file(dir, "夏空 - 高桥优.flac", 100, 9_000L)
+        file(dir, "夏空 - 高桥优.mp3", 100, 1_000L)
+        file(dir, "夏空 - 高桥优.lrc", 30, 1_000L)
+
+        val removed = CacheQuota.evictAudioWithSidecars(dir, 50L, keepNames = setOf("夏空 - 高桥优.flac"))
+
+        assertEquals(listOf("夏空 - 高桥优.mp3"), removed.map { it.name })
+        assertTrue(File(dir, "夏空 - 高桥优.lrc").exists(), "歌词属于被豁免的那一个也有的主干")
+    }
+
+    @Test
+    fun `封面随音频删除`(@TempDir dir: File) {
+        file(dir, "夏空 - 高桥优.mp3", 100, 1_000L)
+        file(dir, "夏空 - 高桥优.jpg", 20, 1_000L)
+
+        val removed = CacheQuota.evictAudioWithSidecars(dir, 50L)
+
+        assertEquals(listOf("夏空 - 高桥优.mp3"), removed.map { it.name })
+        assertFalse(File(dir, "夏空 - 高桥优.jpg").exists())
+    }
+
+    @Test
+    fun `索引文件永不被淘汰`(@TempDir dir: File) {
+        file(dir, CacheIndex.FILE_NAME, 40, 1_000L) // 最旧
+        file(dir, "夏空 - 高桥优.mp3", 100, 9_000L)
+
+        val removed = CacheQuota.evictAudioWithSidecars(dir, 60L)
+
+        assertEquals(listOf("夏空 - 高桥优.mp3"), removed.map { it.name })
+        assertTrue(File(dir, CacheIndex.FILE_NAME).exists(), "索引是全部缓存的归属表，删了等于丢歌")
+    }
+
+    @Test
+    fun `通用 enforce 靠 keepNames 保住索引文件`(@TempDir dir: File) {
+        file(dir, CacheIndex.FILE_NAME, 40, 1_000L)
+        file(dir, "封面.jpg", 100, 9_000L)
+
+        val removed = CacheQuota.enforce(dir, 60L, keepNames = setOf(CacheIndex.FILE_NAME))
+
+        assertEquals(listOf("封面.jpg"), removed.map { it.name })
+        assertTrue(File(dir, CacheIndex.FILE_NAME).exists())
+    }
 }

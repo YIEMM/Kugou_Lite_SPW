@@ -75,21 +75,23 @@ class CacheHitLruRenewalTest {
         val old = put(dir, "OLD-128.mp3", now - 10 * day)
         val fresh = put(dir, "NEW-128.mp3", now - day)
 
-        // 命中 old（走 ensureLocal 的缓存命中路径，不触发下载）
+        // 命中 old（走 ensureLocal 的缓存命中路径，不触发下载）。
+        // 命中时旧命名的文件被收编改名为曲名（这首歌曲名是 x）—— 续命的是改名后的那个文件
         val t0 = System.currentTimeMillis()
         val hit = AudioCache.ensureLocal(song("OLD"), stream, lyrics = null)
         assertNotNull(hit, "同一文件应当命中缓存")
-        assertEquals("OLD-128.mp3", hit.name)
+        assertEquals("x.mp3", hit.name)
+        assertFalse(old.exists(), "旧命名的文件已被改名")
 
         // 命中即续命：mtime 更新到不早于命中前的记录值
         assertTrue(
-            old.lastModified() >= t0,
-            "命中后 mtime 应续命（>= $t0），实际 ${old.lastModified()}",
+            hit.lastModified() >= t0,
+            "命中后 mtime 应续命（>= $t0），实际 ${hit.lastModified()}",
         )
 
         // 续命后 old 比 fresh「新」：超限淘汰应删真正久未使用的 fresh，留下 old
         val removed = CacheQuota.enforce(dir, limitBytes = 32L * 1024)
-        assertTrue(removed.none { it.name == "OLD-128.mp3" }, "刚被命中的文件不应被淘汰")
+        assertTrue(removed.none { it.name == hit.name }, "刚被命中的文件不应被淘汰")
         assertTrue(removed.any { it.name == "NEW-128.mp3" }, "应淘汰久未使用的 NEW-128.mp3")
     }
 
@@ -106,12 +108,12 @@ class CacheHitLruRenewalTest {
         val hit = AudioCache.localFileOrNull(song("OLD"))
         assertNotNull(hit, "同一文件应当命中缓存")
         assertTrue(
-            old.lastModified() >= t0,
-            "队列预填命中也应续命（>= $t0），实际 ${old.lastModified()}",
+            hit.lastModified() >= t0,
+            "队列预填命中也应续命（>= $t0），实际 ${hit.lastModified()}",
         )
 
         val removed = CacheQuota.enforce(dir, limitBytes = 32L * 1024)
-        assertFalse(removed.any { it.name == "OLD-128.mp3" }, "刚被命中的文件不应被淘汰")
+        assertFalse(removed.any { it.name == hit.name }, "刚被命中的文件不应被淘汰")
         assertTrue(removed.any { it.name == "NEW-128.mp3" }, "应淘汰久未使用的 NEW-128.mp3")
     }
 }

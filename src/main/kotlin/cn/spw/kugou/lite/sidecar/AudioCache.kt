@@ -24,9 +24,21 @@ import java.net.URI
  *
  * ## 缓存策略
  *
- * 文件名用取流键（hash / album_audio_id）+ 扩展名，因此：
+ * 缓存的**身份**是取流键（hash / album_audio_id）+ 请求音质，因此：
  * - 同一首歌重复播放**不重复下载**
  * - 不同音质档位是不同的键，互不覆盖
+ *
+ * 文件的**名字**则是「曲名 - 歌手」（用户需求 2026-12-05，有歌词显示软件要按歌名
+ * 找文件），由 [CacheIndex] 维护「键 + 音质 → 文件名」的对照：
+ *
+ * ```text
+ * 夏空 - 高桥优.flac   音频        夏空 - 高桥优.lrc / .krc   歌词（与音频同主干）
+ * 夏空 - 高桥优.jpg    封面        夏空 - 高桥优 [128].mp3    同一首歌的另一个同为 mp3 的音质
+ * ```
+ *
+ * 查找永远按键走索引，不按曲名算：同一首歌在不同接口里的曲名写法可能不同，
+ * 按曲名拼路径会时准时不准。旧命名 `<hash>-<音质>.<ext>` 的缓存在下次访问时
+ * 被收编改名（见 CacheMigration）。
  *
  * 下载用 `.part` 临时文件 + 原子改名：下载中断不会留下半截文件被误当成完整音频。
  */
@@ -95,9 +107,11 @@ internal fun sanitizeCacheKey(raw: String): String {
 }
 
 /**
- * 缓存键（文件名主干）：`hash` 优先，其次 `albumAudioId`；两者都空返回 null。
+ * 缓存键：`hash` 优先，其次 `albumAudioId`；两者都空返回 null。
  *
- * 净化后的结果不含路径字符，可直接作为文件名。
+ * 这是缓存的**身份**（进索引、进歌词登记），不再是文件名主干 —— 文件名是
+ * 「曲名 - 歌手」，由 [CacheIndex] 对照（2026-12-05 起）。净化后的结果不含路径
+ * 字符；它只在兜底时（曲名歌手都没有）才会成为文件名的一部分。
  */
 internal fun cacheStemOf(hash: String, albumAudioId: String): String? {
     val raw = hash.ifBlank { albumAudioId }.trim()
@@ -106,16 +120,19 @@ internal fun cacheStemOf(hash: String, albumAudioId: String): String? {
 }
 
 /**
- * 缓存文件名：`<stem>-<quality>.<ext>`。
+ * **旧命名**的文件名：`<键>-<音质>.<ext>`（2026-12-05 之前的写法）。
  *
- * ## 为什么音质要进文件名
+ * 现在只用于两件事：按旧命名找到还没收编的旧缓存（见 CacheMigration），
+ * 以及给还没收编的旧缓存算淘汰豁免。新文件一律叫「曲名 - 歌手」，不经过这里。
+ *
+ * ## 为什么音质是身份的一部分（BUG-08）
  *
  * 音质档位曾经不是缓存键的一部分：设置从「标准」切到「无损」后，仍然命中
- * 之前那份 128k 文件 —— 用户切了音质却听不出任何变化，还以为设置没生效（BUG-08）。
+ * 之前那份 128k 文件 —— 用户切了音质却听不出任何变化，还以为设置没生效。
  *
  * 音质参数用的是**用户请求的档位**（`Settings.requestQuality()`），不是服务端
  * 实际给的：`resolveQualityChain()` 会回退（请求 flac 拿到 320 是常态），
- * 若按实际档位命名，下次请求 flac 就查不到 `-320.mp3`，又退化成重复下载。
+ * 若按实际档位登记，下次请求 flac 就查不到，又退化成重复下载。
  *
  * 音质为空时按标准档（128）兜底，避免出现 `ABC-.mp3` 这种无法复现的名字。
  */
@@ -141,7 +158,7 @@ internal fun trackIdOf(song: Song): String =
 
 object AudioCache {
 
-    private const val TAG = "cache"
+    internal const val TAG = "cache"
 
     /** 单文件大小上限，防御异常响应把磁盘塞满。 */
     private const val MAX_BYTES = 200L * 1024 * 1024
@@ -149,12 +166,20 @@ object AudioCache {
     @Volatile
     private var dir: File? = null
 
+    /** 「键 + 音质 → 文件名」的索引（[CacheIndex]）；未 configure 时 null。 */
+    @Volatile
+    private var index: CacheIndex? = null
+
+    /** 收编旧缓存、给新下载起名共用的锁：两件事都是「查索引 → 改名 → 登记」，不能交错。 */
+    private val migrateLock = Any()
+
     /** 仅供测试/配额维护：当前音频缓存目录（未 configure 时 null）。 */
     fun audioDirForTest(): File? = dir
 
     fun configure(baseDir: File) {
         val cacheDir = File(baseDir, "audio-cache").apply { mkdirs() }
         dir = cacheDir
+        index = CacheIndex.open(cacheDir)
         sweepDownloadResidue(cacheDir)
     }
 
@@ -168,7 +193,8 @@ object AudioCache {
      */
     private fun sweepDownloadResidue(cacheDir: File) {
         val swept = cacheDir.listFiles { f ->
-            f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".flactmp"))
+            f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".flactmp") ||
+                f.name == CacheIndex.FILE_NAME + ".tmp")
         }?.onEach { runCatching { it.delete() } }?.count { !it.exists() } ?: 0
         if (swept > 0) Diag.info(TAG, "启动清扫下载残留：$swept 个文件")
     }
@@ -179,27 +205,75 @@ object AudioCache {
      * 用于「队列预填」：建队列时如果某首歌之前播过，直接拿它的路径，
      * 宿主立刻就能读到封面与歌词，不必再走一次网络。
      *
-     * 按当前请求音质逐个容器扩展名探测；旧命名（`<key>.mp3`，无音质后缀）
-     * **有意不再命中** —— 无法判断它是什么音质，继续命中就等于让 BUG-08 复活。
-     * 旧文件由用户的「清除缓存」回收。
+     * 先按索引找「曲名 - 歌手」的文件；索引里没有再按旧命名
+     * （`<key>-<音质>.<ext>`，逐个容器扩展名）探一次，找到就顺手收编改名。
+     * 更早的旧命名（`<key>.mp3`，无音质后缀）**有意不再命中** —— 无法判断它是
+     * 什么音质，继续命中就等于让 BUG-08 复活。旧文件由用户的「清除缓存」回收。
      */
     fun localFileOrNull(song: Song): File? {
         val cacheDir = dir ?: return null
-        val stem = cacheStemOf(song.hash, song.albumAudioId) ?: return null
-        val quality = Settings.requestQuality()
-        for (ext in CACHE_AUDIO_EXTS) {
-            val f = File(cacheDir, cacheName(stem, quality, ext))
-            // 不能只判 length() > 0（N05）：异常退出/下载中断会留下 3 字节垃圾，
-            // 一旦被当成有效缓存，宿主播放无声，且 ensureLocal 认为命中 → 永不重下。
-            if (isPlausibleAudio(f)) {
-                // 命中即算「使用」（F36-R4）：队列预填也是一次真实播放意图，
-                // 不续命的话预填过的歌仍按下载时间参与 LRU 淘汰。
-                touchLastUsed(f)
-                return f
+        val key = cacheStemOf(song.hash, song.albumAudioId) ?: return null
+        val hit = existingFile(cacheDir, key, Settings.requestQuality(), song) ?: return null
+        // 命中即算「使用」（F36-R4）：队列预填也是一次真实播放意图，
+        // 不续命的话预填过的歌仍按下载时间参与 LRU 淘汰。
+        touchLastUsed(hit)
+        return hit
+    }
+
+    /**
+     * 「键 + 音质」当前可用的缓存文件；没有返回 null。
+     *
+     * - 索引里有登记、文件完好 → 就是它；
+     * - 索引里有登记、文件没了或坏了 → 登记作废（坏文件清掉），交给调用方重新下载；
+     *   但**正有人在下载**这个目标时不算作废（文件要等下载完才出现）；
+     * - 索引里没有 → 按旧命名找，找到就收编改名（[adoptLegacyCache]）。
+     *   改名失败（宿主正开着这个文件）时照常把旧文件交出去。
+     */
+    private fun existingFile(cacheDir: File, key: String, quality: String, song: Song): File? {
+        val idx = index
+        idx?.find(key, quality)?.let { e ->
+            val f = File(cacheDir, e.fileName)
+            if (isPlausibleAudio(f)) return f
+            if (!f.exists() && e.fileName in inFlightKeys) return null
+            if (f.isFile) {
+                Diag.warn(TAG, "缓存损坏，重新下载：${f.name}（${f.length()} 字节）")
+                runCatching { f.delete() }
             }
+            idx.remove(key, quality)
+        }
+        if (idx == null) return null
+        for (ext in CACHE_AUDIO_EXTS) {
+            val legacy = File(cacheDir, cacheName(key, quality, ext))
+            if (!isPlausibleAudio(legacy)) continue
+            val moved = runCatching {
+                adoptLegacyCache(cacheDir, idx, migrateLock, key, quality, ext, song.title, song.singer)
+            }.onFailure {
+                Diag.warn(TAG, "收编旧缓存失败（照常用旧文件）：${it.javaClass.simpleName}: ${it.message}")
+            }.getOrNull()
+            return moved ?: legacy
         }
         return null
     }
+
+    /**
+     * 这次的下载该写到哪：按曲名起一个不撞名的文件名，并登记进索引。
+     *
+     * 并发下载同一首时，后来者经 [existingFile] 看到的是「已登记但文件还没出现」，
+     * 走到这里 [CacheIndex.allocate] 返回同一个条目 —— 双方拿到同一个目标文件，
+     * 单飞（[acquireInFlightForTest]）才对得上。
+     */
+    private fun resolveTarget(cacheDir: File, key: String, quality: String, ext: String, song: Song): File =
+        synchronized(migrateLock) {
+            val idx = index ?: return@synchronized File(cacheDir, cacheName(key, quality, ext))
+            // 同一「键 + 音质」正有人在下（哪怕容器不同）：跟着它，别另起一个名字
+            idx.find(key, quality)?.let { cur ->
+                if (cur.fileName in inFlightKeys) return@synchronized File(cacheDir, cur.fileName)
+            }
+            val entry = idx.allocate(
+                key, quality, ext, displayBase(song.title, song.singer, key), takenOnDisk(cacheDir, idx),
+            )
+            File(cacheDir, entry.fileName)
+        }
 
     /**
      * 命中缓存时把 mtime 续命到当前时间（F36-R4）。
@@ -249,6 +323,11 @@ object AudioCache {
 
     internal fun isPlausibleAudio(f: File): Boolean {
         if (!f.isFile || f.length() < MIN_AUDIO_BYTES) return false
+        // 无损容器（flac/wav）体积下限（真机缺陷 2026-12-11）：30KB 截断 FLAC
+        // 头部魔数完好，能骗过「≥8KB + 魔数」判据成为永久坏缓存。一整轨无损
+        // 红书音频（44.1kHz/16bit/双声道 ≈ 176KB/s）30 秒就有约 5MB，
+        // 1MB 以下不可能是完整曲目 —— 缓存目录里的这类文件只有「截断」一种解释。
+        if (f.extension.lowercase() in LOSSLESS_EXTS && f.length() < MIN_LOSSLESS_BYTES) return false
         return runCatching {
             val head = ByteArray(12)
             val read = f.inputStream().use { it.read(head) }
@@ -259,6 +338,12 @@ object AudioCache {
 
     /** 一首歌的最小合理体积（字节）。8KB 以下不可能是有效音频。 */
     private const val MIN_AUDIO_BYTES = 8L * 1024L
+
+    /** 无损容器（flac/wav）命中校验的最小体积：1MB 以下的「无损曲目」必是截断文件。 */
+    internal const val MIN_LOSSLESS_BYTES = 1024L * 1024L
+
+    /** 视为无损、适用 [MIN_LOSSLESS_BYTES] 下限的容器扩展名。 */
+    private val LOSSLESS_EXTS = setOf("flac", "wav")
 
     /**
      * 下载是否完整（纯函数，可单测）。
@@ -275,18 +360,32 @@ object AudioCache {
      *
      * - 收到 0 字节：无论如何都失败
      * - 服务端给了正的 Content-Length：必须**严格相等**（多出也判坏，链路异常）
-     * - 服务端未给长度（chunked / -1 / 0）：无法校验，退回「至少有内容」
+     * - 服务端未给长度：退回取流接口声明的文件尺寸对照（真机缺陷 2026-12-11：
+     *   《我撕裂我的身体 (0.8降速版)》走 sidecar 流式响应无 Content-Length，
+     *   30KB 截断 FLAC 被旧实现判「完整」落盘 → 永久坏缓存、播放死循环）
+     * - 两个长度都没有（chunked / -1 / 0）：无法校验，退回「至少有内容」
      *
      * @param received 实际收到并写盘的字节数
      * @param contentLength 服务端声明的 Content-Length（`conn.contentLengthLong`）
+     * @param declaredStreamSize 取流接口声明的文件大小（`StreamInfo.fileSize`），
+     *   0 或负数表示未声明
      */
-    internal fun downloadLooksComplete(received: Long, contentLength: Long): Boolean {
+    internal fun downloadLooksComplete(received: Long, contentLength: Long, declaredStreamSize: Long = 0L): Boolean {
         if (received <= 0L) return false
-        // <= 0 表示服务端没给长度（chunked 传输常见 -1，部分 CDN 回 0）。
-        // 此时没有对照基准，不能因「长度未知」就把所有下载判死。
-        if (contentLength <= 0L) return true
-        return received == contentLength
+        // 响应头长度优先：最直接的对照基准。
+        if (contentLength > 0L) return received == contentLength
+        // 响应头没给（chunked 传输常见 -1，部分 CDN 回 0）：用取流接口声明的
+        // 文件尺寸做第二基准。响应头 == -1 且取流声明 > 0 时不能直接放行，
+        // 否则流式链路上的截断响应（真机 30KB 坏缓存）会被判完整。
+        if (declaredStreamSize > 0L) return received == declaredStreamSize
+        // 两个基准都没有：没有对照就不能因「长度未知」把所有下载判死，
+        // 退回「至少有内容」。
+        return true
     }
+
+    /** 测试可见别名：单测直接驱动三参判据。 */
+    internal fun downloadLooksCompleteForTest(received: Long, contentLength: Long, declaredStreamSize: Long): Boolean =
+        downloadLooksComplete(received, contentLength, declaredStreamSize)
 
     /** 按容器类型校验文件头。 */
     private fun hasAudioMagic(head: ByteArray, read: Int, ext: String): Boolean {
@@ -329,15 +428,21 @@ object AudioCache {
      * @param lyrics 歌词文本（可选；为空时只补封面）
      * @return 可播放的本地文件；失败返回 null（调用方回退到 HTTP 直链）。
      */
-    fun ensureLocal(song: Song, stream: StreamInfo, lyrics: String? = null): File? {
+    fun ensureLocal(
+        song: Song,
+        stream: StreamInfo,
+        lyrics: String? = null,
+        onProgress: ((Float) -> Unit)? = null,
+    ): File? {
         val cacheDir = dir ?: run {
             Diag.warn(TAG, "未配置缓存目录，跳过下载")
             return null
         }
 
-        val stem = cacheStemOf(song.hash, song.albumAudioId) ?: return null
-        val ext = stream.extName.ifBlank { "mp3" }.lowercase()
-        val target = File(cacheDir, cacheName(stem, Settings.requestQuality(), ext))
+        val key = cacheStemOf(song.hash, song.albumAudioId) ?: return null
+        val quality = Settings.requestQuality()
+        // 扩展名只认已知音频容器（N04）：它是安全边界，不是排版
+        val ext = stream.extName.ifBlank { "mp3" }.lowercase().let { if (it in CACHE_AUDIO_EXTS) it else "mp3" }
 
         // 把歌词投喂给宿主扩展点（见 LyricsRegistry）—— 无论是否命中缓存都要登记。
         // 宿主只在 onLoaded 时读一次歌词，而我们的取歌词在切歌之后才发生；
@@ -349,19 +454,16 @@ object AudioCache {
         // 已有缓存 → 补齐元数据后直接返回。
         // 必须校验「看起来是完整音频」（N05）：否则下载中断留下的垃圾文件
         // 会被当成命中，导致永久无声且永不重下。
-        if (isPlausibleAudio(target)) {
+        existingFile(cacheDir, key, quality, song)?.let { hit ->
             // 命中即续命（F36-R4）：CacheQuota 按 mtime 当「最近使用时间」做 LRU
             // 淘汰，命中不改 mtime 的话「天天听的歌」反而最先被淘汰。
             // 详见 [touchLastUsed]。
-            touchLastUsed(target)
-            ensureMetadata(song, target, lyrics)
-            return target
+            touchLastUsed(hit)
+            ensureMetadata(song, hit, lyrics)
+            return hit
         }
-        // 损坏的缓存直接删掉，走重新下载
-        if (target.isFile) {
-            Diag.warn(TAG, "缓存损坏，重新下载：${target.name}（${target.length()} 字节）")
-            runCatching { target.delete() }
-        }
+
+        val target = resolveTarget(cacheDir, key, quality, ext, song)
 
         // 下载（并发单飞，2026-11-28 真机缺陷）：
         //
@@ -375,7 +477,7 @@ object AudioCache {
         // 未持锁，无条件 release 会误删先到者的锁，让第三者插进并发下载。
         val owner = acquireInFlightForTest(target.name)
         if (!owner) {
-            awaitPeerDownload(target, timeoutMs = INFLIGHT_WAIT_MS)?.let { local ->
+            awaitPeerDownload(target, timeoutMs = INFLIGHT_WAIT_MS, onProgress = onProgress)?.let { local ->
                 ensureMetadata(song, local, lyrics)
                 return local
             }
@@ -391,7 +493,7 @@ object AudioCache {
         // 不可达，锁泄漏会让后来者空等满 [INFLIGHT_WAIT_MS]。
         try {
             for (url in stream.allUrls) {
-                if (download(url, part)) {
+                if (download(url, part, onProgress, stream.fileSize, stream.fileSize)) {
                     val result = finalizeDownload(part, target)
                     if (result != null) {
                         Diag.info(TAG, "已缓存 ${target.name}（" + (result.length() / 1024) + " KB）")
@@ -415,6 +517,26 @@ object AudioCache {
      * 先到者正常 24MB 下载在秒级完成；超时说明对端已死，接手自己下载。
      */
     private const val INFLIGHT_WAIT_MS = 60_000L
+
+    /** 进度回报的节流间隔（毫秒）。界面不需要每 64KB 重组一回。 */
+    private const val PROGRESS_REPORT_INTERVAL_MS = 120L
+
+    /**
+     * 正在进行的下载的「已下字节数 / 总字节数」，键是目标文件名。
+     *
+     * 谁在下载谁登记（[download]），等的一方在 [awaitPeerDownload] 里读。下载结束（不论成败）
+     * 由登记方清掉；进程里最多只有几个并发下载，表不会长大。
+     */
+    private val downloadProgress = java.util.concurrent.ConcurrentHashMap<String, LongArray>()
+
+    /** 仅供测试：直接登记 / 清除一个下载的进度。 */
+    internal fun setProgressForTest(key: String, received: Long, declared: Long) {
+        downloadProgress[key] = longArrayOf(received, declared)
+    }
+
+    internal fun clearProgressForTest(key: String) {
+        downloadProgress.remove(key)
+    }
 
     // ----------------------------------------------------------------
     // 并发单飞（真机缺陷 2026-11-28：同一首歌并发下载互相删文件）
@@ -446,10 +568,25 @@ object AudioCache {
      *
      * 文件出现且完好即复用；超时返回 null（调用方接手自己下载）。
      */
-    internal fun awaitPeerDownload(target: File, timeoutMs: Long): File? {
+    internal fun awaitPeerDownload(
+        target: File,
+        timeoutMs: Long,
+        onProgress: ((Float) -> Unit)? = null,
+    ): File? {
         val deadline = System.currentTimeMillis() + timeoutMs
+        var lastReportAt = 0L
         while (System.currentTimeMillis() < deadline) {
             if (isPlausibleAudio(target)) return target
+            // 对方（队列补齐 / 预载线程）登记的进度：切歌这边只是在等，进度要自己去读，
+            // 否则缓冲条在这段时间只能来回滑动、没有百分比
+            val progress = downloadProgress[target.name]
+            if (onProgress != null && progress != null && progress[1] > 0L) {
+                val now = System.currentTimeMillis()
+                if (now - lastReportAt >= PROGRESS_REPORT_INTERVAL_MS) {
+                    lastReportAt = now
+                    runCatching { onProgress((progress[0].toFloat() / progress[1]).coerceIn(0f, 1f)) }
+                }
+            }
             Thread.sleep(50)
         }
         Diag.warn(TAG, "等待并发下载超时（" + timeoutMs + "ms），接手重新下载：" + target.name)
@@ -515,6 +652,14 @@ object AudioCache {
     }
 
     fun ensureMetadata(song: Song, audioFile: File, lyrics: String?) {
+        // 每文件一把锁，把 FLAC 标签、MP3 封面、.lrc 三样写入整体罩住（锁在外，.lrc 自己的锁
+        // 在内）：下载持有者、等待方、预载线程会在同一个瞬间到这里给同一个文件补元数据，
+        // 不串行的话它们会互相改坏这个文件（2026-12-05「夏空不能播放」，见 MetadataFileLock）。
+        MetadataFileLock.withLock(audioFile) { ensureMetadataLocked(song, audioFile, lyrics) }
+    }
+
+    /** 已持有 [audioFile] 的锁（见 [ensureMetadata]）。 */
+    private fun ensureMetadataLocked(song: Song, audioFile: File, lyrics: String?) {
         // G6（A-5）：缓存命中/对端复用/下载完成三个出口都汇聚到这里——顺手把
         // 元信息登记刷新一遍（幂等覆盖）。没有这步，缓存命中歌在 AMLL 端的
         // coverUrl 停留在点歌时刻的旧值（G12 的 hash 补搜命中后不会回流）。
@@ -565,7 +710,7 @@ object AudioCache {
      */
     private fun ensureFlacMetadata(song: Song, audioFile: File, lyrics: String?): Boolean {
         return try {
-            val cover = coverBytesOf(song)
+            val cover = coverBytesOf(song, audioFile)
             val mime = cover?.let { Id3CoverWriter.detectMime(it) }
             // **必须与 sidecar .lrc 同源**：raw 可能是 KRC，直接内嵌会把
             // `[kana:...]` / `[language:...]` 等私有标签写进 Vorbis Comment，
@@ -606,7 +751,7 @@ object AudioCache {
             // 已有封面就跳过（读写整个文件很贵）
             if (Id3CoverWriter.hasApicFrame(audioFile)) return false
 
-            val bytes = coverBytesOf(song) ?: return false
+            val bytes = coverBytesOf(song, audioFile) ?: return false
 
             Id3CoverWriter.writeCover(audioFile, bytes, Id3CoverWriter.detectMime(bytes))
         } catch (e: Exception) {
@@ -615,12 +760,6 @@ object AudioCache {
         }
     }
 
-    /**
-     * 封面字节：`cover-<hash>.img` 缓存优先，未命中现下载并缓存。
-     *
-     * MP3（ID3 APIC）与 FLAC（PICTURE 块）共用同一份字节，避免各自实现
-     * 一遍「先查缓存再下载」的逻辑。
-     */
     /**
      * 解析歌曲封面 URL（含缺图 hash 补搜）。
      *
@@ -644,16 +783,42 @@ object AudioCache {
         return url.replace("{size}", "500").takeIf { it.startsWith("http") }
     }
 
-    private fun coverBytesOf(song: Song): ByteArray? {
-        val coverUrl = coverUrlOf(song) ?: return null
-        val cacheDir = dir ?: return null
-        val coverFile = File(cacheDir, "cover-${song.hash.ifBlank { song.albumAudioId }}.img")
-        return if (coverFile.isFile && coverFile.length() > 0) {
-            coverFile.readBytes()
-        } else {
-            downloadBytes(coverUrl)?.also { b ->
-                runCatching { coverFile.writeBytes(b) }
+    /**
+     * 封面字节：这首歌的封面文件（`<音频主干>.jpg` / `.png`，与音频同主干同生共死）
+     * 缓存优先，未命中现下载并缓存。
+     *
+     * MP3（ID3 APIC）与 FLAC（PICTURE 块）共用同一份字节，避免各自实现
+     * 一遍「先查缓存再下载」的逻辑。
+     *
+     * [audioFile] 的主干就是歌名，所以封面跟着音频走：`夏空 - 高桥优.flac` 的封面是
+     * `夏空 - 高桥优.jpg`。旧命名的 `cover-<hash>.img` 还在时也认，并顺手归位
+     * （这首歌的音频还没被收编、或上次改名时被占用，都会留下它）。
+     */
+    private fun coverBytesOf(song: Song, audioFile: File): ByteArray? {
+        val cacheDir = dir
+        if (cacheDir != null) {
+            val stem = audioFile.nameWithoutExtension
+            for (ext in CACHE_COVER_EXTS) {
+                val f = File(cacheDir, "$stem.$ext")
+                if (f.isFile && f.length() > 0L) return f.readBytes()
             }
+        }
+        val legacyCover = cacheDir?.let {
+            File(it, "cover-${song.hash.ifBlank { song.albumAudioId }}.img")
+        }
+        if (legacyCover != null && legacyCover.isFile && legacyCover.length() > 0L) {
+            val bytes = legacyCover.readBytes()
+            // 归位到歌名下；已有同名的就算了
+            if (cacheDir != null) {
+                val moved = File(cacheDir, "${audioFile.nameWithoutExtension}.${imageExt(bytes)}")
+                if (!moved.exists()) runCatching { legacyCover.renameTo(moved) }
+            }
+            return bytes
+        }
+        val coverUrl = coverUrlOf(song) ?: return null
+        if (cacheDir == null) return downloadBytes(coverUrl)
+        return downloadBytes(coverUrl)?.also { b ->
+            runCatching { File(cacheDir, "${audioFile.nameWithoutExtension}.${imageExt(b)}").writeBytes(b) }
         }
     }
 
@@ -759,7 +924,10 @@ object AudioCache {
         val part = File(target.parentFile, target.name + ".part")
         try {
             part.writeText(text, Charsets.UTF_8)
-            if (!part.renameTo(target)) {
+            // 优先 Files.move（见 replaceByMove）：renameTo 覆盖不了已存在的目标，旧写法等于每次
+            // 都先删旧 .lrc 再改名，中间有一小段「没有歌词文件」的空窗。失败才走下面的回退 ——
+            // 歌词文件可再生，删掉重来的代价只是这一次可能被读到空。
+            if (!replaceByMove(part, target) && !part.renameTo(target)) {
                 // 某些环境 rename 不能覆盖已存在文件：先删再改名
                 target.delete()
                 if (!part.renameTo(target)) {
@@ -795,7 +963,16 @@ object AudioCache {
         }
     }
 
-    private fun download(url: String, target: File): Boolean {
+    /** [download] 的 part 名 `<目标名>.<线程 id>.part` 对应的目标名。 */
+    private fun progressKeyOf(part: File): String = part.name.replace(Regex("""\.\d+\.part$"""), "")
+
+    private fun download(
+        url: String,
+        target: File,
+        onProgress: ((Float) -> Unit)? = null,
+        expectedTotal: Long = 0L,
+        declaredStreamSize: Long = 0L,
+    ): Boolean {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
@@ -808,6 +985,36 @@ object AudioCache {
                 Diag.warn(TAG, "下载 HTTP ${conn.responseCode}：${url.take(60)}…")
                 return false
             }
+            // 进度回调：总长度取响应头声明的；服务端没声明（chunked / 部分 CDN）时退回取流接口
+            // 给的文件大小，两边都没有就算不出百分比、不报。每 120ms 报一次，别让界面每 64KB
+            // 重组一回。
+            val headerLength = conn.contentLengthLong
+            val declaredLength = if (headerLength > 0L) headerLength else expectedTotal
+            // 进度登记表的键是最终的目标文件名；本线程的 part 名是 <目标名>.<线程 id>.part
+            val progressKey = progressKeyOf(target)
+            downloadProgress[progressKey] = longArrayOf(0L, declaredLength)
+            var lastReportAt = 0L
+            var reportedOnce = false
+            fun report(total: Long) {
+                // 不论本次有没有人要进度，都登记：等这份文件的其他线程要靠它显示百分比
+                downloadProgress[progressKey] = longArrayOf(total, declaredLength)
+                if (onProgress == null) return
+                if (declaredLength <= 0L) {
+                    if (!reportedOnce) {
+                        reportedOnce = true
+                        Diag.info(TAG, "下载长度未知（响应头=$headerLength 取流=$expectedTotal），缓冲条无法显示百分比：${target.name}")
+                    }
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (reportedOnce && now - lastReportAt < PROGRESS_REPORT_INTERVAL_MS) return
+                if (!reportedOnce) {
+                    reportedOnce = true
+                    Diag.info(TAG, "下载进度可显示：总长 $declaredLength 字节（响应头=${headerLength > 0L}）：${target.name}")
+                }
+                lastReportAt = now
+                runCatching { onProgress(total.toFloat() / declaredLength.toFloat()) }
+            }
             var total = 0L
             conn.inputStream.use { input ->
                 target.outputStream().use { output ->
@@ -816,6 +1023,7 @@ object AudioCache {
                         val n = input.read(buf)
                         if (n <= 0) break
                         total += n
+                        report(total)
                         if (total > MAX_BYTES) {
                             Diag.warn(TAG, "超过大小上限，中止")
                             return false
@@ -828,7 +1036,7 @@ object AudioCache {
             // 旧实现只判 total > 0，网络中断的截断下载会被当成成功写进缓存
             // （isPlausibleAudio 也能通过：8KB + 魔数足够），于是永久坏缓存。
             val declared = conn.contentLengthLong
-            val complete = downloadLooksComplete(total, declared)
+            val complete = downloadLooksComplete(total, declared, declaredStreamSize)
             if (!complete) {
                 Diag.warn(TAG, "下载不完整，丢弃：" + target.name + "（收到 " + total + " / 声明 " + declared + " 字节）")
                 runCatching { target.delete() }
@@ -839,13 +1047,16 @@ object AudioCache {
             runCatching { target.delete() }
             false
         } finally {
+            // 不论成败都撤掉登记，免得等的一方拿着一份不再变化的进度一直报
+            runCatching { downloadProgress.remove(progressKeyOf(target)) }
             runCatching { conn?.disconnect() }
         }
     }
 
-    /** 清空缓存（配置页「清除缓存」用）。 */
+    /** 清空缓存（配置页「清除缓存」用）。索引一起清。 */
     fun clear() {
         runCatching { dir?.listFiles()?.forEach { it.delete() } }
+        runCatching { index?.clear() }
         Diag.info(TAG, "音频缓存已清空")
     }
 
@@ -857,33 +1068,172 @@ object AudioCache {
      *
      * @return 按「越新越靠前」排序的条目；目录未配置返回空。
      */
-    fun entries(): List<CacheEntry> = dir?.let { cacheEntries(it) } ?: emptyList()
+    fun entries(): List<CacheEntry> {
+        val cacheDir = dir ?: return emptyList()
+        return cacheEntries(cacheDir, index)
+    }
 
     /**
-     * 删除一条缓存（音频 + 随附歌词）。
+     * 删除一条缓存（音频 + 随附的歌词与封面）。
      *
      * @return 音频文件是否删除成功（不存在视为失败）
      */
     fun deleteEntry(audio: File): Boolean {
         val cacheDir = dir ?: return false
         if (!cacheDir.equals(audio.parentFile)) return false
-        return deleteCacheEntry(cacheDir, audio)
+        return deleteCacheEntry(cacheDir, audio, index)
+    }
+
+    // ----------------------------------------------------------------
+    // 索引的对外查询（淘汰豁免、登记清除用）
+    // ----------------------------------------------------------------
+
+    /**
+     * 「键 + 音质」可能对应的缓存文件名：索引里登记的那个，加上旧命名的全部容器扩展名
+     * （还没被收编的旧缓存）。CacheEvictionGuard.keepNamesFor 的邻位豁免按它算。
+     */
+    fun fileNamesFor(key: String, quality: String): Set<String> {
+        val names = HashSet<String>()
+        for (ext in CACHE_AUDIO_EXTS) names.add(cacheName(key, quality, ext))
+        index?.find(key, quality)?.let { names.add(it.fileName) }
+        return names
+    }
+
+    /** 缓存文件属于哪首歌：索引反查，再退回旧命名解析；都不是返回 null。 */
+    fun keyOfCacheFile(file: File): String? =
+        index?.findByFile(file.name)?.key ?: parseLegacyAudioName(file.name)?.key
+
+    /** 一个缓存文件没了（淘汰 / 单曲删除），索引里的登记一并撤掉。 */
+    fun forgetFile(file: File) {
+        val idx = index ?: return
+        idx.findByFile(file.name)?.let { idx.remove(it.key, it.tag) }
+    }
+
+    // ----------------------------------------------------------------
+    // 旧缓存的后台扫描（见 CacheMigration）
+    // ----------------------------------------------------------------
+
+    /** 宿主当前队列里各项的本地路径；返回 null 表示读不到（这轮扫描不改名）。 */
+    @Volatile
+    var hostQueuePaths: (() -> Set<String>?)? = null
+
+    /** 已经排着一轮扫描（同一个时刻一轮足够）。 */
+    private val sweepPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 扫描线程：首个任务排进来时才会真正起线程；停掉之后再排会重新建。 */
+    @Volatile
+    private var sweeper: java.util.concurrent.ScheduledExecutorService? = null
+
+    private fun sweeper(): java.util.concurrent.ScheduledExecutorService =
+        sweeper ?: synchronized(migrateLock) {
+            sweeper ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+                Thread(r, "kugou-cache-migrate").apply {
+                    isDaemon = true
+                    priority = Thread.MIN_PRIORITY
+                }
+            }.also { sweeper = it }
+        }
+
+    /**
+     * 排一轮旧缓存扫描。已经有排着的就不再排。
+     *
+     * 没有宿主队列来源（[hostQueuePaths] 未装配）时不排：扫描的前提是知道宿主
+     * 队列正在用哪些文件。插件启动时先装配再排，所以生产环境总能排上；
+     * 单元测试直接调 [runLegacySweep]。
+     *
+     * @param delayMs 延后多久：启动后要等宿主把上次的队列恢复出来，才知道哪些文件不能动
+     */
+    fun scheduleLegacySweep(delayMs: Long = 0L) {
+        if (dir == null || hostQueuePaths == null) return
+        if (!sweepPending.compareAndSet(false, true)) return
+        runCatching {
+            sweeper().schedule(
+                {
+                    sweepPending.set(false)
+                    runCatching { runLegacySweep() }.onFailure {
+                        Diag.warn(TAG, "旧缓存扫描异常（下次再试）：${it.javaClass.simpleName}: ${it.message}")
+                    }
+                },
+                delayMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        }.onFailure { sweepPending.set(false) }
+    }
+
+    /** 插件停止时关掉扫描线程。 */
+    fun shutdownSweeper() {
+        val s = sweeper
+        sweeper = null
+        runCatching { s?.shutdownNow() }
+        sweepPending.set(false)
+    }
+
+    /**
+     * 立刻跑一轮扫描；读不到宿主队列时返回 null（不知道哪些文件正被引用，这轮不动）。
+     * 仅供测试与 [scheduleLegacySweep] 调用。
+     */
+    internal fun runLegacySweep(): LegacySweepResult? {
+        val cacheDir = dir ?: return null
+        val idx = index ?: return null
+        val provider = hostQueuePaths
+        val protectedPaths: Set<String> = if (provider == null) {
+            emptySet()
+        } else {
+            runCatching { provider() }.getOrElse { null } ?: run {
+                Diag.info(TAG, "读不到宿主播放队列，旧缓存改名推迟到下次")
+                return null
+            }
+        }
+        val result = sweepLegacyCache(cacheDir, idx, migrateLock, protectedPaths, AudioTags::readTitleArtist)
+        if (result.touched) {
+            Diag.info(
+                TAG,
+                "旧缓存扫描：改名 ${result.renamed}，宿主队列在用暂不动 ${result.protectedCount}，" +
+                    "无标签待播放时改 ${result.noTags}，改名失败 ${result.failed}",
+            )
+        }
+        return result
     }
 }
 
-/** 一条音频缓存条目：音频文件 + 随附歌词 sidecar。 */
+/** 一条音频缓存条目：音频文件 + 随附的歌词与封面。 */
 data class CacheEntry(
-    /** 音频文件（`<hash>-<音质>.<ext>`）。 */
+    /** 音频文件（`曲名 - 歌手.<ext>`，或还没收编的旧命名 `<hash>-<音质>.<ext>`）。 */
     val audio: File,
-    /** 同名歌词 sidecar（`.lrc` / `.krc`），可能为空。 */
+    /** 同主干的歌词 / 封面（`.lrc` `.krc` `.jpg` …），可能为空。 */
     val sidecars: List<File>,
-    /** 从文件名解析的音质（如 `128` / `320` / `flac`）。 */
+    /** 音质档位（如 `128` / `320` / `flac`）；认不出时为空串。 */
     val quality: String,
     /** 音频扩展名（小写）。 */
     val ext: String,
     /** 音频 + 全部 sidecar 的总字节数。 */
     val totalBytes: Long,
+    /** 给人看的名字：索引里的主干；旧命名是哈希；都没有就是文件名主干。 */
+    val title: String = "",
 )
+
+/** 缓存目录里的音频文件：扩展名是已知容器，排除 `cover-*` 与下载半成品。 */
+internal fun isAudioCacheFile(f: File): Boolean =
+    f.isFile && f.extension.lowercase() in CACHE_AUDIO_EXTS && !f.name.startsWith("cover-") && !f.name.endsWith(".part")
+
+/**
+ * 一条缓存的音质：索引登记的标签 → 旧命名的 `-音质` 段 → 文件名里的 `[音质]`；都没有是空串。
+ * （没有标签的光杆主干 `曲名 - 歌手` 索引里登记的标签就是空的。）
+ */
+internal fun qualityOfCacheFile(audio: File, index: CacheIndex?): String {
+    index?.findByFile(audio.name)?.let { return it.tag }
+    parseLegacyAudioName(audio.name)?.let { return it.quality }
+    val stem = audio.nameWithoutExtension
+    val bracket = stem.lastIndexOf(" [")
+    if (bracket > 0 && stem.endsWith("]")) return stem.substring(bracket + 2, stem.length - 1)
+    return ""
+}
+
+/** 给人看的名字：索引里的主干；旧命名是哈希；都没有就是文件名主干。 */
+internal fun displayTitleOf(audio: File, index: CacheIndex?): String =
+    index?.findByFile(audio.name)?.base
+        ?: parseLegacyAudioName(audio.name)?.key
+        ?: audio.nameWithoutExtension
 
 /**
  * 扫描缓存目录，列出可播放的音频条目（[CacheEntry]）。
@@ -891,55 +1241,51 @@ data class CacheEntry(
  * 判定规则：
  * - 扩展名 ∈ [CACHE_AUDIO_EXTS] 的才是音频（排除 `cover-*`、`*.part`、
  *   孤立的 `.lrc`/`.krc`、杂项文件）；
- * - 同名 `.lrc`/`.krc` 归入同一条目，大小一起计入 totalBytes。
+ * - 同主干的 `.lrc`/`.krc`/封面归入同一条目，大小一起计入 totalBytes。
  *
- * 纯函数（目录由调用方给定），单测直接对临时目录断言。
+ * 纯函数（目录由调用方给定），单测直接对临时目录断言。[index] 给了才能读出
+ * 「曲名 - 歌手」文件对应的音质与歌名；不给则只认旧命名与 `[音质]` 后缀。
  */
-internal fun cacheEntries(dir: File): List<CacheEntry> {
+internal fun cacheEntries(dir: File, index: CacheIndex? = null): List<CacheEntry> {
     val files = dir.listFiles() ?: return emptyList()
-    val sidecarExts = setOf("lrc", "krc")
-    val audioFiles = files.filter { f ->
-        val ext = f.extension.lowercase()
-        ext in CACHE_AUDIO_EXTS && !f.name.startsWith("cover-") && !f.name.endsWith(".part")
-    }
+    val audioFiles = files.filter { isAudioCacheFile(it) }
     return audioFiles
         .map { audio ->
+            val stem = audio.nameWithoutExtension
             val sidecars = files.filter { s ->
                 s.isFile &&
-                    s.extension.lowercase() in sidecarExts &&
-                    s.nameWithoutExtension == audio.nameWithoutExtension
+                    s.extension.lowercase() in CACHE_SIDECAR_EXTS &&
+                    s.nameWithoutExtension == stem
             }
-            // 文件名形如 `<stem>-<音质>.<ext>`；stem 是净化后的 hash（不含 `-`），
-            // 取最后一个 `-` 之后为音质；解析不出时如实留空。
-            val base = audio.nameWithoutExtension
-            val quality = base.substringAfterLast('-', "")
             val bytes = audio.length() + sidecars.sumOf { it.length() }
             CacheEntry(
                 audio = audio,
                 sidecars = sidecars,
-                quality = quality,
+                quality = qualityOfCacheFile(audio, index),
                 ext = audio.extension.lowercase(),
                 totalBytes = bytes,
+                title = displayTitleOf(audio, index),
             )
         }
         .sortedByDescending { it.audio.lastModified() }
 }
 
 /**
- * 删除一条缓存条目：音频 + 同名歌词 sidecar。
+ * 删除一条缓存条目：音频 + 同主干的歌词与封面。
  *
  * @return 音频文件是否删除成功
  */
-internal fun deleteCacheEntry(dir: File, audio: File): Boolean {
+internal fun deleteCacheEntry(dir: File, audio: File, index: CacheIndex? = null): Boolean {
     if (audio.parentFile != dir) return false
     val base = audio.nameWithoutExtension
     val sidecars = dir.listFiles()?.filter {
-        it.extension.lowercase() in setOf("lrc", "krc") && it.nameWithoutExtension == base
+        it.extension.lowercase() in CACHE_SIDECAR_EXTS && it.nameWithoutExtension == base
     } ?: emptyList()
     val audioOk = audio.delete()
     sidecars.forEach { runCatching { it.delete() } }
     if (audioOk) {
-        Diag.info("cache", "已删除缓存 ${audio.name}（含歌词 ${sidecars.size} 个）")
+        index?.findByFile(audio.name)?.let { index.remove(it.key, it.tag) }
+        Diag.info(AudioCache.TAG, "已删除缓存 ${audio.name}（含歌词与封面 ${sidecars.size} 个）")
     }
     return audioOk
 }

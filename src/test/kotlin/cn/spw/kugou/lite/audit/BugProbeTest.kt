@@ -57,8 +57,10 @@ class BugProbeTest {
         // 新命名规则：<净化后的 key>-<请求音质>.<容器扩展名>
         val cached = File(File(base, "audio-cache"), "H-128.flac")
         cached.parentFile.mkdirs()
-        // N05 修复后 AudioCache 会校验文件头，占位文件必须带合法 FLAC 魔数
-        cached.writeBytes("fLaC".toByteArray(Charsets.ISO_8859_1) + ByteArray(16 * 1024))
+        // N05 修复后 AudioCache 会校验文件头，占位文件必须带合法 FLAC 魔数；
+        // 2026-12-11 起无损容器另有 1MB 命中下限（MIN_LOSSLESS_BYTES），
+        // 夹具体积必须越过它，否则会被「截断无损」判据正确拒绝
+        cached.writeBytes("fLaC".toByteArray(Charsets.ISO_8859_1) + ByteArray((AudioCache.MIN_LOSSLESS_BYTES + 16L * 1024L).toInt()))
         assertTrue(cached.isFile)
 
         val hit = AudioCache.localFileOrNull(song("H"))
@@ -250,7 +252,13 @@ class BugProbeTest {
             // 两次 load 都已提交，放行首个响应：第二次 load 必然发生在首次完成之前
             bothLoadsSubmitted.countDown()
 
-            assertTrue(first.await(3, TimeUnit.SECONDS), "首个加载应完成")
+            // 等待上限 15 秒（原 3 秒）。这一句只是「等它完成」：回调不来照样失败，只是从 3 秒后
+            // 失败变成 15 秒后失败，放宽不会放过任何缺陷。原 3 秒在全量里不够用 ——
+            // 2026-12-05 机器满载（CPU 100%）时同一份代码连续三次全量都在这里超时（用例耗时 3.29s），
+            // 单独跑（约 1.3s）、负载降下来再跑全量都通过。本用例是全量里第一个加载封面的用例，
+            // 冷启动开销大，又跑在 ApiExec 的低优先级线程上，机器一忙就被挤过线。
+            // 产品自己的超时是连接 6 秒、读 12 秒，15 秒仍在同一量级。
+            assertTrue(first.await(15, TimeUnit.SECONDS), "首个加载应完成")
             // 2026-12-04 修复：用户报告「无缓存时偶发不加载封面」。根因是 inFlight
             // 去重时后来者 `return` 且**不回调**——先到者失败则后来者永久空白。
             // 现在后来者挂到在途 waiters 上，在途结束一并回调。

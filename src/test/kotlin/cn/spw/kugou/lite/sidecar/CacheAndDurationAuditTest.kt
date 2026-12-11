@@ -70,7 +70,9 @@ class CacheAndDurationAuditTest {
     fun `N05 合法 flac 魔数算有效音频`() {
         val f = File(dir, "ok-128.flac")
         val head = "fLaC".toByteArray(Charsets.ISO_8859_1)
-        f.writeBytes(head + ByteArray(16 * 1024))
+        // 2026-12-11 起无损容器有 1MB 命中下限（MIN_LOSSLESS_BYTES），
+        // 「有效音频」的样本体积必须越过它
+        f.writeBytes(head + ByteArray((AudioCache.MIN_LOSSLESS_BYTES + 16L * 1024L).toInt()))
         assertTrue(AudioCache.isPlausibleAudio(f))
     }
 }

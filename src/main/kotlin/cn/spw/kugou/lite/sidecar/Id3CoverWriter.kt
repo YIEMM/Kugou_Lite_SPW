@@ -84,6 +84,9 @@ object Id3CoverWriter {
         }
 
         return try {
+            // 每文件一把锁：就地重写是「读出全部音频 → 截断 → 写回」，两个线程同时做
+            // 会互相截断（见 MetadataFileLock）。
+            MetadataFileLock.withLock(audioFile) {
             RandomAccessFile(audioFile, "rw").use { raf ->
                 val header = readHeader(raf) ?: return writeFresh(raf, coverBytes, mimeType)
 
@@ -92,6 +95,7 @@ object Id3CoverWriter {
 
                 appendApic(raf, header, coverBytes, mimeType)
                 true
+            }
             }
         } catch (e: Exception) {
             Diag.warn(TAG, "写入封面失败：${e.javaClass.simpleName}: ${e.message}")

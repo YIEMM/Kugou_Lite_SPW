@@ -24,15 +24,15 @@ import kotlin.test.assertTrue
  * ## 契约（本轮固化）
  *
  * ```text
- * 缓存文件名 = <净化后的 key>-<请求音质>.<容器扩展名>
- *             例：ABCDEF-128.mp3、ABCDEF-flac.flac
- * 查找顺序   = 已知容器扩展名逐个探测（mp3 / flac / m4a / ogg / aac / wav）
- * 音质键     = Settings.requestQuality()（用户**请求**的档位，不是服务端实际给的）
+ * 缓存身份 = <净化后的 key> + <请求音质>      （BUG-08：音质是身份的一部分）
+ * 文件名   = 曲名 - 歌手.<容器扩展名>          （经 CacheIndex 对照，2026-12-05 起）
+ * 查找顺序 = 索引里登记的 → 旧命名 <key>-<音质>.<ext> 逐个容器扩展名（找到就收编改名）
+ * 音质键   = Settings.requestQuality()（用户**请求**的档位，不是服务端实际给的）
  * ```
  *
  * 为什么用「请求的音质」而不是「实际返回的音质」：`resolveQualityChain()` 会回退
- * （请求 flac 拿到 320 是常态）。若按实际档位命名，下次请求 flac 就查不到
- * `-320.mp3`，又变成重复下载。按请求档位命名，一次请求 → 一个稳定键。
+ * （请求 flac 拿到 320 是常态）。若按实际档位登记，下次请求 flac 就查不到，
+ * 又变成重复下载。按请求档位登记，一次请求 → 一个稳定键。
  */
 class AudioCacheQualityTest {
 
@@ -54,6 +54,66 @@ class AudioCacheQualityTest {
         val base = Files.createTempDirectory("kugou-cache-q").toFile()
         AudioCache.configure(base)
         return File(base, "audio-cache").apply { mkdirs() }
+    }
+
+    /**
+     * 真机缺陷 2026-12-11：《我撕裂我的身体 (0.8降速版)》缓存只有 30KB。
+     *
+     * ## 为什么会落盘
+     *
+     * 走 sidecar 流式响应的下载没有 HTTP Content-Length（conn.contentLengthLong=-1），
+     * 旧 [downloadLooksComplete] 在这种情况下退回「至少有内容」→ 30KB 截断 FLAC 判完整；
+     * 而 fLaC 魔数 + ≥8KB 又能让 isPlausibleAudio 通过 → **永久坏缓存**。
+     *
+     * ## 修复后契约
+     *
+     * 1. 下载完整性以「响应头长度优先，否则取流接口声明的 fileSize」为基准，
+     *    两边都没有时退回「至少有内容」（不把 chunked 正常下载判死）。
+     * 2. 无损容器（flac/wav）命中校验加体积下限 [AudioCache.MIN_LOSSLESS_BYTES]：
+     *    30 秒以上的无损不可能小于 1MB；低于下限视为截断缓存，作废重下。
+     */
+    @Test
+    fun `无长度声明时下载完整性以取流声明为准（截断 FLAC 不得判完整）`() {
+        // 30KB 的 part，取流接口声明了 30MB：必须判不完整（先红：旧实现 contentLength<=0 直接 true）
+        assertFalse(AudioCache.downloadLooksCompleteForTest(30_166L, -1L, 31_457_280L))
+        // 两边都没有长度：保持旧行为，不能把 chunked 正常下载判死
+        assertTrue(AudioCache.downloadLooksCompleteForTest(30_166L, -1L, 0L))
+        assertTrue(AudioCache.downloadLooksCompleteForTest(30_166L, -1L, -1L))
+        // 响应头仍在时行为不变：严格相等
+        assertTrue(AudioCache.downloadLooksCompleteForTest(1_000L, 1_000L, 999_999L))
+        assertFalse(AudioCache.downloadLooksCompleteForTest(999L, 1_000L, 1_000L))
+        // 声明为 0 的取流值等同「没有声明」
+        assertFalse(AudioCache.downloadLooksCompleteForTest(30_166L, -1L, 31_457_280L))
+    }
+
+    @Test
+    fun `截断的 FLAC 缓存不得命中（无损容器体积下限）`() {
+        val dir = newCacheDir()
+        // 真机坏缓存的同款形态：fLaC 魔数开头、总共 30KB
+        val truncated = File(dir, "截断 - 测试.flac").apply {
+            outputStream().use { out ->
+                out.write(byteArrayOf(0x66, 0x4C, 0x61, 0x43)) // fLaC
+                out.write(ByteArray(30_000))
+            }
+        }
+        // 旧判据（≥8KB + 魔数）会放行 → 先红
+        assertFalse(AudioCache.isPlausibleAudioForTest(truncated), "30KB 截断 FLAC 不应命中缓存")
+        // 正常体积的无损不受影响
+        val healthy = File(dir, "健康 - 测试.flac").apply {
+            outputStream().use { out ->
+                out.write(byteArrayOf(0x66, 0x4C, 0x61, 0x43))
+                out.write(ByteArray((AudioCache.MIN_LOSSLESS_BYTES + 1024L).toInt()))
+            }
+        }
+        assertTrue(AudioCache.isPlausibleAudioForTest(healthy))
+        // 有损容器（mp3）不受新下限影响：8KB + ID3 仍然合法（短铃声/试听片段）
+        val smallMp3 = File(dir, "短 - 测试.mp3").apply {
+            outputStream().use { out ->
+                out.write("ID3".toByteArray())
+                out.write(ByteArray(10_000))
+            }
+        }
+        assertTrue(AudioCache.isPlausibleAudioForTest(smallMp3))
     }
 
     /**
@@ -94,8 +154,15 @@ class AudioCacheQualityTest {
                 name.endsWith(".wav") -> "RIFF".toByteArray(Charsets.ISO_8859_1)
                 else -> ByteArray(0)
             }
-            // 16KB 填充，越过 MIN_AUDIO_BYTES
-            writeBytes(magic + ByteArray(16 * 1024))
+            // 填充体积越过体积下限：有损容器 16KB（越过 MIN_AUDIO_BYTES），
+            // 无损容器按 2026-12-11 新增的 MIN_LOSSLESS_BYTES 填 1MB+16KB ——
+            // 否则夹具本身会被「截断无损」判据拒绝，测试语义（测命中/不命中）就变了
+            val pad = if (name.endsWith(".flac") || name.endsWith(".wav")) {
+                (AudioCache.MIN_LOSSLESS_BYTES + 16L * 1024L).toInt()
+            } else {
+                16 * 1024
+            }
+            writeBytes(magic + ByteArray(pad))
         }
 
     // ------------------------------------------------------------------
@@ -137,27 +204,31 @@ class AudioCacheQualityTest {
         put(dir, "H-128.mp3")
         put(dir, "H-flac.flac")
 
+        // 命中时旧命名被收编成「曲名 - 歌手」（这首歌的曲名是 x、没有歌手）；
+        // 扩展名不同不撞文件，两档各用光杆主干
         withQuality(Settings.Quality.STANDARD) {
             val hit = AudioCache.localFileOrNull(song("H"))
             assertNotNull(hit)
-            assertEquals("H-128.mp3", hit.name)
+            assertEquals("x.mp3", hit.name)
         }
         withQuality(Settings.Quality.LOSSLESS) {
             val hit = AudioCache.localFileOrNull(song("H"))
             assertNotNull(hit)
-            assertEquals("H-flac.flac", hit.name)
+            assertEquals("x.flac", hit.name)
         }
+        assertTrue(File(dir, "x.mp3").isFile && File(dir, "x.flac").isFile, "两档都在")
     }
 
     @Test
     fun `无音质后缀的旧缓存不再命中`() {
-        // 旧命名 `<key>.mp3` 无法判断音质，继续命中就等于让 BUG-08 复活。
+        // 更早的旧命名 `<key>.mp3` 无法判断音质，继续命中就等于让 BUG-08 复活。
         // 这条行为是**有意的**：旧文件由用户「清除缓存」回收。
         val dir = newCacheDir()
         put(dir, "H.mp3")
 
         withQuality(Settings.Quality.STANDARD) {
             assertNull(AudioCache.localFileOrNull(song("H")), "旧命名不得命中")
+            assertTrue(File(dir, "H.mp3").isFile, "不认它，但也不动它")
         }
     }
 
