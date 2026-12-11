@@ -102,9 +102,47 @@ internal object BufferIndicator {
         }.onFailure { Diag.warn("[$TAG] 定时器调度失败：" + (it.message ?: it.javaClass.simpleName)) }
     }
 
+    /**
+     * 终帧显示窗口（毫秒）：[end] 时若该曲正在显示 Downloading，先补推一帧 100%，
+     * 让用户看到「加载完成」，窗口过后再撤下交给轮询。
+     *
+     * 真机缺陷 2026-12-11（用户报「有时候加载完之后，进度条不会自动到100%」）：
+     * 进度节流每 1s 报一次，最后一帧是 86%/91%，end 直接清字段——胶囊从 86%
+     * 直接消失/跳变，从不显示 100%；且 show 滞留旧百分比直到轮询接管。
+     */
+    private const val COMPLETION_FRAME_MS = 400L
+
+    /** 终帧窗到点撤下用的定时任务，按曲目区分，防旧任务撤掉新歌的显示。 */
+    @Volatile
+    private var completionFrameTrackId: String? = null
+
     /** 准备结束（不论成败）。之后交给轮询接管。 */
     fun end(trackId: String) {
         detector.onDownloadEnd(trackId)
+        // 补推 100% 终帧（真机缺陷 2026-12-11）：该曲正在显示 Downloading 时，
+        // 先让界面看到「加载完成」，COMPLETION_FRAME_MS 后自动撤下。
+        // 期间被新歌 download() 覆盖、或 clear() 全清，都是正确行为——
+        // 撤下任务按曲目核对，旧任务撤不掉新歌的显示。
+        // 终帧只属于「自己的下载显示」：换曲后新歌已在显示自己的 0%，
+        // 旧曲迟到的 end 不得把 1f 终帧顶到新歌画面上。
+        val showing = show.value
+        if (showing is BufferShow.Downloading && downloadShownTrackId == trackId) {
+            publish(BufferShow.Downloading(1f))
+            completionFrameTrackId = trackId
+            runCatching {
+                timer.schedule({
+                    if (completionFrameTrackId == trackId) {
+                        completionFrameTrackId = null
+                        // 只有仍显示「本曲终帧」时才撤：期间若新内容已接管（换曲/新下载），
+                        // show 已不是 1f 终帧，不能误撤
+                        val cur = show.value
+                        if (cur is BufferShow.Downloading && cur.fraction == 1f) {
+                            publish(BufferShow.None)
+                        }
+                    }
+                }, COMPLETION_FRAME_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }.onFailure { Diag.warn("[$TAG] 终帧撤下调度失败：" + (it.message ?: it.javaClass.simpleName)) }
+        }
         if (pendingTrackId == trackId) {
             pendingTrackId = null
             // 建队刚完成时宿主还在加载，轮询会因「距切歌不足宽限期」得出不显示；
@@ -138,11 +176,27 @@ internal object BufferIndicator {
     @Volatile
     private var downloadLoggedAt = 0L
 
+    /** 最近一次 download() 的曲目（换曲撤旧判据）。 */
+    @Volatile
+    private var downloadShownTrackId: String? = null
+
     /** 下载线程：当前曲目的下载进度。过了宽限期（或者已经在显示）就直接推给界面。 */
     fun download(trackId: String, fraction: Float) {
         detector.onDownload(trackId, fraction)
+        // 换曲即撤旧（真机缺陷 2026-12-11）：show 里滞留的旧歌 Downloading（如 98%）
+        // 会在新歌 0% 到来前一直占着画面。检测到下载曲目变化时，若当前显示的还是
+        // 旧歌的百分比，立即撤下——新歌自己的进度随后推上来。
+        val cur = show.value
+        // 换曲撤旧后必须直接推新歌进度：显示已经发生过（宽限期是防「下载开始前闪一下」），
+        // 若此处再被宽限期压制，用户会看到胶囊先消失再等 800ms 才重新出现（更差）。
+        var switched = false
+        if (cur is BufferShow.Downloading && downloadShownTrackId != null && downloadShownTrackId != trackId) {
+            publish(BufferShow.None)
+            switched = true
+        }
+        downloadShownTrackId = trackId
         val sinceBegin = if (pendingTrackId == trackId) System.currentTimeMillis() - pendingSinceMs else -1L
-        val visible = sinceBegin >= SHOW_AFTER_MS || show.value != BufferShow.None
+        val visible = switched || sinceBegin >= SHOW_AFTER_MS || show.value != BufferShow.None
         val now = System.currentTimeMillis()
         if (now - downloadLoggedAt >= 1_000L) {
             downloadLoggedAt = now
@@ -158,6 +212,8 @@ internal object BufferIndicator {
     fun clear() {
         pendingTrackId = null
         holdUntilMs = 0L
+        completionFrameTrackId = null
+        downloadShownTrackId = null
         detector.reset()
         publish(BufferShow.None)
     }
