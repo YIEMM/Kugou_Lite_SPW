@@ -191,17 +191,23 @@ class AmllEmptyPathFallbackTest {
     }
 
     @Test
-    fun `情况A：current为null时两次都失败且不无限重试`() {
+    fun `情况A：current为null时有限重试后停止`() {
         install(AmllFaithfulReceiver(AmllCurrent.Null, calls))
         identity = HostIdentity(trackId, audioPath)
         AmllBridge.offer(trackId, krc)
 
         val seen = awaitCalls(2)
         assertTrue(seen.size >= 1, "至少应尝试一次")
-        // 关键：不能在 current 恒 null 时每轮都重投——那会以 500ms 一轮的节奏轰炸。
-        // 允许两种 path 各试一次，但不允许持续增长。
-        Thread.sleep(1500)
+        // 语义修正（真机缺陷 2026-12-12《东京不太热》）：旧裁决「拒绝后不重投」
+        // 把「AMLL 1 秒轮询未跟上的瞬态拒绝」也永久锁死——整首无我方歌词，
+        // AMLL 用自己搜到的歌词顶上 = 全屏歌词错配。新语义：同一 selection
+        // 最多 3 轮重试（每轮至多 2 次 path 变体 = 上限 6 次），之后停止防轰炸；
+        // 换曲 / 新歌词（revision 变）自然重来。AmllRejectRetryTest 锁定重试侧。
+        Thread.sleep(2500)
         val after = calls.size
-        assertTrue(after <= 2, "拒绝后不得反复重投，实际累计 ${after} 次")
+        assertTrue(
+            after in 3..6,
+            "应有限重试（3-6 次后停止），实际 ${after} 次——0 次增幅=仍是一次锁死，超 6 次=防轰炸失效",
+        )
     }
 }

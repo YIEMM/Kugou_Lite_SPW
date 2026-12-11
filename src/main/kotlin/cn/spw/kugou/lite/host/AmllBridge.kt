@@ -164,6 +164,12 @@ object AmllBridge : AutoCloseable {
      */
     private var rejected: Pair<String, Long>? = null
 
+    /** 同一 selection 的重试计数：被拒后允许有限重试（见 MAX_REJECT_RETRIES）。 */
+    private var rejectRetries = 0
+
+    /** 同一 selection 被拒后的最大重试轮数（每轮含真实 path + 空 path 至多 2 次调用）。 */
+    internal const val MAX_REJECT_RETRIES = 3
+
     // ------------------------------------------------------------ 公共 API（Task 3 冻结契约）
 
     /**
@@ -182,6 +188,8 @@ object AmllBridge : AutoCloseable {
                 if (selection?.trackId == trackId && selection?.raw == raw) return
                 revision++
                 selection = Selection(trackId, raw, revision)
+                // 新内容 = 新的拒绝预算（R5 语义不变：提交身份仍精确匹配）
+                if (rejected?.first != trackId) rejectRetries = 0
             }
             ensureStarted()
         }.onFailure { Diag.debug(TAG, "offer 异常（忽略）：${it.message}") }
@@ -234,6 +242,10 @@ object AmllBridge : AutoCloseable {
                 submitted = null
                 selection = null
                 revision++
+                // 重试预算一并清（真机无影响；单元测试跨类隔离依赖它——
+                // close 后的全新 offer 必须拿到完整的 3 轮重试预算）
+                rejected = null
+                rejectRetries = 0
                 identityProvider = null
                 receiverUp = false
                 selectSupported = null
@@ -325,9 +337,12 @@ object AmllBridge : AutoCloseable {
         val already = pushed != null && pushed.revision == selected.revision && pushed.audioPath == identity.audioPath
         if (already) return
 
-        // 这一版已被拒过就不再试：worker 每 500ms 一轮，不拦就是每轮一次上游调用。
-        // 只有 revision 变了（同一首歌拿到新歌词）或换了曲目才重新尝试。
-        if (rejected == selected.trackId to selected.revision) return
+        // 这一版被拒过：允许有限重试（真机缺陷 2026-12-12《东京不太热》——
+        // 提交早于 AMLL 1 秒 Snapshot 轮询被拒一次即锁死整首，AMLL 用它自己
+        // 搜到的歌词顶上 = 全屏歌词错配）。MAX_REJECT_RETRIES 次内继续重试；
+        // 超过后放弃（防轰炸：worker 500ms 一轮，3 轮重试 ≈ 最多 6 次上游调用），
+        // 等换曲 / 新歌词（revision 变）自然重来。
+        if (rejected == selected.trackId to selected.revision && rejectRetries >= MAX_REJECT_RETRIES) return
 
         val ttml = runCatching { TtmlCodec.toTtml(selected.raw) }.getOrNull()
         if (ttml.isNullOrBlank()) {
@@ -397,10 +412,17 @@ object AmllBridge : AutoCloseable {
                         "（两条都拒 = AMLL 侧 currentIdentity 为 null，属上游缺陷）",
                 )
                 // 记下这一版，后续轮次不再重试（见 rejected 字段的说明）。
-                rejected = selected.trackId to selected.revision
+                if (rejected == selected.trackId to selected.revision) {
+                    rejectRetries++
+                } else {
+                    rejected = selected.trackId to selected.revision
+                    rejectRetries = 1
+                }
+                Diag.debug(TAG, "selectLyrics 被拒，重试计数 $rejectRetries/$MAX_REJECT_RETRIES：${selected.trackId}")
                 return
             }
             rejected = null
+            rejectRetries = 0
         }
         Diag.debug(TAG, "已提交 TTML（$operation）：${selected.trackId} 长度=${ttml.length}")
 
