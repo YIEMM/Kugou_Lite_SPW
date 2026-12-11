@@ -36,7 +36,8 @@ import java.io.File
  * - **单曲删除**：音频 + 随附歌词一起删（两步确认，防误触）；
  * - **清空全部**：与设置页的清除等效。
  *
- * 文件名是净化后的 hash（酷狗取流键），对用户不直观但如实展示前 8 位；
+ * 文件名是「曲名 - 歌手」（2026-12-05 起），条目按歌名显示；还没被收编改名的
+ * 旧命名文件主干是哈希（酷狗取流键），对用户不直观，如实展示前 8 位。
  * 音质与大小才是选删依据。
  */
 @Composable
@@ -175,14 +176,15 @@ fun CacheManagePage() {
     }
 }
 
-/** 条目主标题：音质 + hash 前缀（hash 对用户是 opaque 的，如实展示短前缀）。 */
-private fun cacheLabel(entry: CacheEntry): String {
-    val stem = entry.audio.nameWithoutExtension
-    val hash = stem.substringBeforeLast('-', stem)
-    val prefix = hash.take(8) + if (hash.length > 8) "…" else ""
-    return when (entry.quality) {
-        "" -> "缓存 $prefix"
-        else -> "缓存 $prefix（${entry.quality}）"
+/** 条目主标题：歌名 + 音质；旧命名（主干是哈希）只展示哈希前 8 位。 */
+internal fun cacheLabel(entry: CacheEntry): String {
+    val quality = if (entry.quality.isBlank()) "" else "（${entry.quality}）"
+    val base = entry.title.ifBlank { entry.audio.nameWithoutExtension }
+    return if (cn.spw.kugou.lite.sidecar.parseLegacyAudioName(entry.audio.name) == null) {
+        "$base$quality"
+    } else {
+        val prefix = base.take(8) + if (base.length > 8) "…" else ""
+        "缓存 $prefix$quality"
     }
 }
 

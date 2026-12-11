@@ -1,9 +1,9 @@
 package cn.spw.kugou.lite.host
 
+import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.CACHE_AUDIO_EXTS
 import cn.spw.kugou.lite.sidecar.Settings
 import cn.spw.kugou.lite.sidecar.Song
-import cn.spw.kugou.lite.sidecar.cacheName
 import cn.spw.kugou.lite.sidecar.cacheStemOf
 import cn.spw.kugou.lite.sidecar.trackIdOf
 import java.io.File
@@ -27,15 +27,20 @@ object CacheEvictionGuard {
     const val NEIGHBOR_RADIUS = 4
 
     /**
-     * 邻位保护豁免集：邻位曲目按「当前请求音质档」枚举全部容器扩展名的缓存文件名
-     * （AudioCache.localFileOrNull 查找时就是按这个枚举探测的，口径一致）。
+     * 邻位保护豁免集：邻位曲目按「当前请求音质档」枚举全部可能的缓存文件名
+     * （AudioCache.localFileOrNull 查找时就是按这些名字找的，口径一致）。
      * 当前曲不在队列（启动期/歌单外播放）返回空集 —— 零豁免，行为与旧版一致。
+     *
+     * 文件名由 [fileNames] 给出，默认问 AudioCache：索引里登记的「曲名 - 歌手」名，
+     * 加上旧命名的全部容器扩展名（还没收编的旧缓存）。测试里 AudioCache 未配置时
+     * 就只有旧命名那部分。
      */
     fun keepNamesFor(
         queue: List<Song>,
         currentTrackId: String,
         radius: Int = NEIGHBOR_RADIUS,
         quality: String = Settings.requestQuality(),
+        fileNames: (key: String, quality: String) -> Set<String> = AudioCache::fileNamesFor,
     ): Set<String> {
         val idx = queue.indexOfFirst { trackIdOf(it) == currentTrackId }
         if (idx < 0) return emptySet()
@@ -45,7 +50,7 @@ object CacheEvictionGuard {
             val i = c + d
             if (i < 0 || i > queue.lastIndex) continue
             val stem = cacheStemOf(queue[i].hash, queue[i].albumAudioId) ?: continue
-            for (ext in CACHE_AUDIO_EXTS) names.add(cacheName(stem, quality, ext))
+            names.addAll(fileNames(stem, quality))
         }
         return names
     }
@@ -59,13 +64,11 @@ object CacheEvictionGuard {
         val ids = HashSet<String>()
         for (f in evicted) {
             if (f.extension.lowercase() !in CACHE_AUDIO_EXTS) continue
-            // 文件名 = <净化hash>-<音质>.<ext>；音质不含 '-'，最后一个 '-' 之前即 hash 段。
-            // 文件名主干是**净化后**的 hash（cacheStemOf），登记 id 用原始 hash
-            // （trackIdOf）。酷狗 hash 是十六进制，两者一致；若未来出现带特殊字符的键，
-            // 这里会漏清（宁可漏清也不能误清别的曲目）。
-            val base = f.nameWithoutExtension.substringBeforeLast('-')
-            if (base.isBlank()) continue
-            val id = "kugou-" + base
+            // 文件属于哪首歌：问索引（曲名命名），再退回旧命名 `<hash>-<音质>` 的解析。
+            // 都认不出（比如索引丢了）就漏清 —— 宁可漏清也不能误清别的曲目。
+            val key = runCatching { AudioCache.keyOfCacheFile(f) }.getOrNull() ?: continue
+            runCatching { AudioCache.forgetFile(f) }
+            val id = "kugou-$key"
             LyricsRegistry.remove(id)
             ids.add(id)
         }

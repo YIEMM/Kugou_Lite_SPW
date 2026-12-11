@@ -55,7 +55,7 @@ fun CollectionRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CoverBox(coverUrl, 56)
+        CoverBox(coverUrl, 56, label = title)
         Column(
             Modifier
                 .padding(start = 12.dp)
@@ -89,8 +89,8 @@ fun CollectionRow(
  * 图片异步到达时不会让整个列表跳动。
  */
 @Composable
-fun CoverBox(url: String?, sizeDp: Int, cornerDp: Int = 8) {
-    val bitmap = rememberCover(url)
+fun CoverBox(url: String?, sizeDp: Int, cornerDp: Int = 8, label: String? = null) {
+    val bitmap = rememberCover(url, label = label)
     val shape = RoundedCornerShape(cornerDp.dp)
     Box(
         Modifier

@@ -23,11 +23,18 @@ import java.util.Locale
  * - 时间戳：`%02d:%02d:%02d.%03d`（Locale.ROOT，时:分:秒.毫秒，允许 >1 小时）
  * - 转义：& < > " ' 全量（& 必须最先转，否则二次转义）
  *
- * ## 词元结束时刻规则（对齐 Lyrico parseKrc，见账本 R-LYRICO）
+ * ## 行结束时刻 = 末词唱完的时刻（2026-12-06，用户反馈「转换成 TTML 疑似舍去了行尾部时间」）
  *
- * 词元 end 规则（账本 R-LYRICO，第二条优先）：非末词元 = duration>0 ? 词起点+duration
- * : 下一词元起点；**行内最后一个词元恒 = 行起点+行时长**（延伸到行尾，避免逐字
- * 高亮在行尾出现空窗）。空文本词元**参与下一词元起点计算**但输出时跳过。
+ * 词元 end：非末词元 = duration>0 ? 词起点+duration : 下一词元起点；**末词元 = 词起点
+ * +duration**（时长缺失才退回行时长）；`<p>` 的 end 与末词吻合。增强 LRC 路径取行尾
+ * 孤立标签（[KrcLyrics.toEnhancedLrc] 写的就是「末词开始 + 时长」），两条路径口径一致。
+ *
+ * 为什么不再「末词延伸到行尾」（旧裁定 R-LYRICO 第二条，2026-12-06 撤销）：KRC 的
+ * 行时长是「这一行占到哪里」，不少歌里它一直铺到下一行开头（间奏、换气都算在里头），
+ * 末行更是铺到曲末。真机缓存实测（18 首逐字歌、1012 行）90% 的行「末词结束 = 行时长」，
+ * 旧规则只在其余 8% 的行上起作用——把末词的高亮拉长 50ms 到 3 分半（唱完了还亮着），
+ * `<p>` 的 end 也跟着拖到下一行 / 曲末，正是用户说的「舍去了行尾部时间」。
+ * 空文本词元**参与下一词元起点计算**但输出时跳过。
  */
 object TtmlCodec {
 
@@ -149,7 +156,7 @@ object TtmlCodec {
             val body = m.groupValues[3]
 
             // 先收集全部词元（含空文本——它们的起点是下一词元的边界），
-            // 再按 Lyrico 规则补 end，输出时才跳过空文本。
+            // 再补 end（规则见类注释「行结束时刻」），输出时才跳过空文本。
             data class Tok(val startMs: Long, val dur: Long, val text: String)
             val toks = ArrayList<Tok>()
             val matches = KRC_WORD.findAll(body).toList()
@@ -168,20 +175,27 @@ object TtmlCodec {
                 // word.timed=false 的行正是这个形状）。
                 if (body.isNotBlank()) words.add(Word(-1L, -1L, body))
             } else {
+                // 末词 = 最后一个带非空白文本的词元，它唱完的时刻就是行尾时间。
+                // 孤立的空白词元（有的 KRC 把空格单列成一个时长为 0 的词元）不算末词。
+                val tailIdx = toks.indexOfLast { it.text.isNotBlank() }
+                val tailEnd = if (tailIdx < 0) lineEnd else toks[tailIdx].let { if (it.dur > 0) it.startMs + it.dur else lineEnd }
                 for ((idx, tok) in toks.withIndex()) {
-                    // 裁定 3（账本 R-LYRICO 第二条优先）：末词元恒延伸到行尾——
-                    // KRC 末词 duration 常只覆盖音节，其后是拖腔/间奏，按 duration
-                    // 收尾会让逐字高亮在行尾留下空窗；p 的 end 与末词 end 吻合，
-                    // 时间轴连续。非末词元才按 duration>0 ? 起点+duration : 下一词元起点。
+                    // 末词按自己的时长收尾（见类注释「行结束时刻」）；没有时长才退回行时长。
+                    // 非末词元仍是 duration>0 ? 起点+duration : 下一词元起点。
                     val end = when {
-                        idx + 1 == toks.size -> lineEnd
+                        idx == tailIdx -> tailEnd
+                        // 末词之后的空白词元跟着末词结束，不越过 p 的 end
+                        idx > tailIdx -> maxOf(tok.startMs, tailEnd)
                         tok.dur > 0 -> tok.startMs + tok.dur
                         else -> toks[idx + 1].startMs
                     }
                     if (tok.text.isNotEmpty()) words.add(Word(tok.startMs, end, tok.text))
                 }
             }
-            lines.add(Line(lineStart, lineEnd, words, lines.size))
+            // 行结束 = 唱到最后一个词的时刻（末词之后的空白词元与它同时结束）。
+            // 无逐字时间的整行 span（startMs < 0）仍用行时长。
+            val lineDone = if (words.any { it.startMs >= 0 }) words.maxOf { it.endMs } else lineEnd
+            lines.add(Line(lineStart, lineDone, words, lines.size))
         }
         if (lines.isEmpty()) return null
 
@@ -288,10 +302,17 @@ object TtmlCodec {
         // 与 lines 下标对齐（render 按 line.lineIndex 取用）；空串 = 该行无译文。
         val translation = ArrayList<String>(groups.size)
         for ((idx, g) in groups.withIndex()) {
-            // 行 end = 下一个**严格大于**本行起点的时间戳。取「下一条记录」会
-            // 撞上同 ts 的译文行，把正文行压成零时长（见上面的说明）。
-            // 末行 +3000ms（上游 parseLrc 同款兜底）。
-            val end = if (idx + 1 < groups.size) groups[idx + 1].ts else g.ts + 3_000
+            // 行结束时刻，依次看三处（2026-12-06，用户反馈「转换成 TTML 疑似舍去了行尾部时间」）：
+            //   1. 行尾孤立标签：宿主写出的增强 LRC 每行末尾都有，它是末词的开始 + 时长，
+            //      也就是这一行唱完的时刻。以前只拿它给末词补 end，p 的 end 仍取下一行
+            //      起点——唱完的那行要等下一行开口才结束，末行还被截成「起点 + 3000ms」。
+            //      只在它晚于行起点时才可信（乱序文件里照用会产出 end 早于 begin 的 p）。
+            //   2. 下一个**严格大于**本行起点的时间戳。取「下一条记录」会撞上同 ts 的译文行，
+            //      把正文行压成零时长（见上面的说明）。
+            //   3. 末行 +3000ms（上游 parseLrc 同款兜底）。
+            val nextStart = if (idx + 1 < groups.size) groups[idx + 1].ts else g.ts + 3_000
+            val tail = g.cells.lastOrNull()?.takeIf { it.second.isEmpty() }?.first
+            val end = if (tail != null && tail > g.ts) tail else nextStart
 
             // 有词元 → 逐字 span；无词元 → 整行一个无时间 span（原行为不变）。
             val words: List<Word> = if (g.cells.isEmpty()) {

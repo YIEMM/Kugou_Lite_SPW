@@ -10,11 +10,11 @@
 |---|---|
 | 仓库 | `F:/out_git/Slat_Player_Connect_Kugou_Plugin/Kugou_Lite_SPW` |
 | 分支 | `feature/amll-interop` |
-| HEAD | `968d38d` |
-| 工作树 | **clean** |
-| 测试基线 | **146 个测试类 / 943 项 / 0 失败** |
-| 产物 | `build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod`（约 3.77 MB） |
-| 未推送 | 分支共 **94 笔**未推（含历史积压）；**本会话产生 15 笔**（`6550043..HEAD`），**未 push** |
+| HEAD | `main` = `27c2cd5`（与 `origin/main` 相同）。**当前工作不在 main**：在 worktree `Kugou_Lite_SPW-b1`（分支 `feature/p2-paging-b1`，自 `27c2cd5` 拉出），先读 `HANDOFF-B1-paging-2026-12-05.md` |
+| 工作树 | main **clean**；b1 **未提交**（37 个已跟踪文件有改动 + 37 个新文件：分页两项 + 封面修复 4b/4c/4d + 写标签竞态修复 + 队列地址回填 + 播放栏缓冲胶囊 + 缓存文件改叫「曲名 - 歌手」，全部完成，见批次 md 第十六、十七、十八节） |
+| 测试基线 | 最近一次 lead 全量（b1，含全部未提交改动）：**168 个测试类 / 1239 项 / 0 失败 / 0 错误**（`names-full1`，2026-12-06 01:31） |
+| 产物 | 线上装机 = `.dsh-import-tmp/b1-names-build/plugin-cn.spw.kugou.lite-0.3.0.spmod`（sha256 `e3a04a6e…`，2026-12-06 01:37 装机，含分页 + 封面修复 + 写标签竞态修复 + 队列地址回填 + 缓冲胶囊 + 缓存改名；缓存改名在真机上已迁移 397 个文件、逐文件核对通过，**点歌命中缓存的路径还没真机验证**）；**回滚包** `…pre-rename-5fccf3ff.spmod` 同目录（上一版，缓存还是旧命名）；分批单独产物 `.dsh-import-tmp/b1-build/`（sha256 `c5066a63…`） |
+| 未推送 | **0 笔**（main 与 origin/main 同在 `27c2cd5`）；b1 上的改动尚未提交，按 R12 不自动 push |
 | 账本 | `.superpowers/sdd/g3-plan/progress.md`（每任务完成有 `## Task N: complete` 记录） |
 | 计划 | `.superpowers/sdd/g3-plan/plan.md`（Task 1-33 清单） |
 
@@ -80,7 +80,7 @@ call gradlew.bat test plugin
 
 **T2（11 项）**：16 下一首播放+队列面板 / 15 评论只读 / 17 场景音乐完整页 / 18 编辑精选 IP / 19 听歌排行 / 20 用户中心页 / 21 云盘管理页 / 23 识曲 PCM 指纹 / 26 发删评论 / 28 音质实时切换 / 29 榜单页 UI 增强
 
-**T3（3 项）**：30 一起听完整版 / 32 MV 播放（**须先 clone `https://github.com/GaBoron/SPW-Media-Runtime` 调研**，用户指定）/ 44 批量版权校验 `/privilege/lite`
+**T3（3 项）**：30 一起听完整版 / 32 MV 播放（**依赖 `https://github.com/GaBoron/SPW-Media-Runtime` 接入，不 clone 内嵌**：编译期只引 Maven Central 的 `io.github.gaboron.spwmedia:spw-media-sdk`（可选 `-compose`），运行期依赖用户在创意工坊里导入并启用的独立 Runtime 插件，经其版本化公共 API 调 libmpv；Runtime 缺失须可诊断降级（`DEPENDENCY_MISSING`），不得把 Runtime 源码拷进本仓。2026-12-05 用户更正，原「须先 clone 调研」作废）/ 44 批量版权校验 `/privilege/lite`
 
 **已知遗留小补**：
 - `QueueIndexPolicy` 路径校验只接了 `appendToQueue`；`fillQueuePathsAsync`/`removeFromQueue` 的 `cachedLocalPath` 未过校验（既有行为，fill 失败兜底）
@@ -200,7 +200,9 @@ call gradlew.bat test plugin
 1. **14 笔提交是否 push 到 origin**（R12：不自动推）。
 2. **是否继续按序推进剩余 24 项**。
 3. 睡眠定时已删除，若用户想换一种实现方式（如「到点降低音量」而非暂停），需要重新设计。
+4. **后续会话新增的待决项**在 `HANDOFF-B1-paging-2026-12-05.md` 第九节第 9–23 项：封面修复 / 写标签竞态 / 缓冲胶囊 / 队列地址回填 / 缓存改名的提交与并回、胶囊样式确认（23:24 已换成宿主玻璃，背景实测真的模糊）、胶囊玻璃与播放栏共用、酷狗风控提示、测试依赖、缓存改名剩下的 92 个旧文件与 2045 个旧缩略图、歌手分隔符等。缓冲胶囊的现状在同文件第十七节，缓存改名在第十八节。
+   **接手先看**：`host/BufferBarInjection.kt` 里 `BufferIndicator.ALWAYS_ON` 仍是 `true`（用户要求常驻以便看样式），**提交前必须改回 `false`** 并重新全量 + 装机。
 
 ---
 
-*文档生成于 2026-12-05，对应 HEAD `968d38d`，测试基线 146 类 / 943 项 / 0 失败。*
+*文档生成于 2026-12-05，对应 HEAD `968d38d`，测试基线 146 类 / 943 项 / 0 失败；状态表最后更新于 2026-12-06 01:50（b1 未提交改动的基线 168 类 / 1239 项 / 0 失败）。*

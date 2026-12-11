@@ -93,6 +93,7 @@ fun AlbumSectionCard(
                         url = album.coverAt(240),
                         sizeDp = 64,
                         cornerDp = 6,
+                        label = album.name,
                     )
                     Text3(
                         text = album.name,
@@ -154,7 +155,7 @@ private fun SectionSongRow(song: Song, onClick: () -> Unit) {
             .padding(horizontal = 6.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CoverBox(song.coverUrl(120), 40, 5)
+        CoverBox(song.coverUrl(120), 40, 5, label = "${song.title} - ${song.singer}")
         Column(Modifier.padding(start = 9.dp).weight(1f)) {
             Text3(
                 text = song.title,

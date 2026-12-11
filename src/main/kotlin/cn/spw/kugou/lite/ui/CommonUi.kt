@@ -152,7 +152,7 @@ internal fun PageHero(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        CoverBox(coverUrl, 86, 8)
+        CoverBox(coverUrl, 86, 8, label = title)
         Column(Modifier.weight(1f)) {
             Text3(
                 text = title,
@@ -340,7 +340,7 @@ internal fun DataTableRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text3(text = index, color = c.faint, modifier = Modifier.width(24.dp), maxLines = 1)
-        CoverBox(coverUrl, TABLE_COVER_DP, 4)
+        CoverBox(coverUrl, TABLE_COVER_DP, 4, label = "$title - $subtitle")
         Column(Modifier.weight(1f)) {
             Text3(
                 text = title,
@@ -551,7 +551,11 @@ internal fun CoverGridCard(
 ) {
     val c = KugouTheme.colors
     var hovered by remember { mutableStateOf(false) }
-    val bitmap = rememberCover(coverUrl?.replace("{size}", "300"))
+    // 磁盘缓存按标题命名（歌单 / 专辑 / 歌手卡片；副标题一起带上便于区分）
+    val bitmap = rememberCover(
+        coverUrl?.replace("{size}", "300"),
+        label = if (subtitle.isBlank()) title else "$title - $subtitle",
+    )
     Column(
         modifier
             .clip(RoundedCornerShape(8.dp))

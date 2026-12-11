@@ -8,6 +8,7 @@ import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.host.PageInjection
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.AudioCache
+import cn.spw.kugou.lite.sidecar.CacheIndex
 import cn.spw.kugou.lite.ui.CoverLoader
 import cn.spw.kugou.lite.sidecar.AuthStore
 import cn.spw.kugou.lite.sidecar.CacheQuota
@@ -58,6 +59,11 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             cn.spw.kugou.lite.ui.CoverRateLimiter.DEFAULT.invisiblePerSecond = Settings.coverRateInvisible
             // 容量上限 LRU 淘汰移到后台执行（F36-R3），见 startCacheQuotaMaintenance
             startCacheQuotaMaintenance(cacheRoot)
+            // 旧缓存改名（见 CacheMigration）：文件名从「哈希-音质」改成「曲名 - 歌手」。
+            // 扫描要豁免宿主队列正在引用的文件，所以先装配队列路径的来源；延后一点排，
+            // 等宿主把上次的队列恢复出来。之后每次换队列，TrackWatcher 会再排。
+            AudioCache.hostQueuePaths = { cn.spw.kugou.lite.host.TrackWatcher.hostQueueLocalPaths() }
+            AudioCache.scheduleLegacySweep(delayMs = 10_000L)
             // 登录态不需要注入给边车：Rust 版是进程内服务，KugouApi 每次请求
             // 都从 AuthStore 读 token 并通过 Cookie 头传给本地服务（见 KugouApi.get）。
             Diag.info("在线能力已就绪：登录=${AuthStore.isLoggedIn}")
@@ -185,7 +191,10 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             val keep = runCatching { cn.spw.kugou.lite.host.TrackWatcher.keepNamesAroundCurrent() }
                 .getOrDefault(emptySet())
             val droppedAudio = CacheQuota.evictAudioWithSidecars(File(cacheRoot, "audio-cache"), limit, keep)
-            val droppedCover = CacheQuota.enforce(File(cacheRoot, "cover-cache"), limit)
+            // 封面目录的索引记录「封面网址 → 文件名」，被淘汰掉等于丢了全部缩略图的归属
+            val droppedCover = CacheQuota.enforce(
+                File(cacheRoot, "cover-cache"), limit, keepNames = setOf(CacheIndex.FILE_NAME),
+            )
             cn.spw.kugou.lite.host.CacheEvictionGuard.unregisterEvicted(droppedAudio)
             val dropped = droppedAudio + droppedCover
             if (dropped.isNotEmpty()) Diag.info("缓存容量 ${Settings.cacheLimitGb}GB：LRU 淘汰 ${dropped.size} 个文件（音频 ${droppedAudio.size} 个含随附歌词，封面 ${droppedCover.size} 个）")
@@ -212,6 +221,8 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // 必须停掉切歌监听：它是 daemon 线程，插件停止后仍会按 700ms 轮询，
         // 直到宿主进程退出（N18 附带问题 / BUG-31 家族）。
         runCatching { cn.spw.kugou.lite.host.TrackWatcher.stop() }
+        // 旧缓存扫描线程也是 daemon，停插件时一并收掉
+        runCatching { AudioCache.shutdownSweeper() }
         ApiExec.shutdown()
         SidecarManager.stop()
         PageNav.reset()

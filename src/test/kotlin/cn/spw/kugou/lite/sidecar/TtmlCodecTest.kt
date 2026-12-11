@@ -20,6 +20,8 @@ import org.xml.sax.InputSource
  * - 转义 & < > " ' 全量，输出可被标准 XML 解析器无错解析
  * - 译文行与原文行同起点（R6——TTML 里译文是行内 x-translation span，无独立时间轴）
  * - 译文行数不足时按行序对齐、不越界
+ * - 行结束时刻 = 行尾时间（增强 LRC 的行尾孤立标签 / KRC 末词的开始 + 时长），
+ *   `<p>` 的 end 与末词的 end 吻合，两条路径一致（2026-12-06，用户反馈「舍去了行尾部时间」）
  */
 class TtmlCodecTest {
 
@@ -92,10 +94,12 @@ class TtmlCodecTest {
         val ps = pList(doc)
         assertEquals(2, ps.size)
 
-        // 第 1 行：p begin/end = 行起点 / 行起点+行时长（494+2215=2709）
+        // 第 1 行：p begin = 行起点；end = 末词「脂」的结束时刻 494+247+116=857。
+        // 2026-12-06 翻转（用户反馈「转换成 TTML 疑似舍去了行尾部时间」）：旧断言是
+        // 行起点+行时长 2709，那等于把末词唱完之后的间奏也算进这一行，见用例 18。
         val p0 = ps[0]
         assertEquals("00:00:00.494", p0.getAttribute("begin"))
-        assertEquals("00:00:02.709", p0.getAttribute("end"))
+        assertEquals("00:00:00.857", p0.getAttribute("end"))
 
         // 词 span：每个词有 begin/end，文本精确保留
         val words0 = contentSpans(p0)
@@ -127,8 +131,10 @@ class TtmlCodecTest {
         assertEquals("00:00:00.741", words[1].getAttribute("begin"))
         // 词 1 duration=247>0 且非末词元 → end = 起点+duration = 741ms（恰为词 2 起点）
         assertEquals("00:00:00.741", words[0].getAttribute("end"))
-        // 词 2 是行内最后一个词元 → end 固定 = 行起点+行时长 = 494+2215 = 2709ms（裁定 3）
-        assertEquals("00:00:02.709", words[1].getAttribute("end"))
+        // 词 2 是行内最后一个词元 → end = 它自己的时长：741+116 = 857ms。
+        // 2026-12-06 翻转：旧断言是行起点+行时长 2709ms（裁定 3「末词延伸到行尾」），
+        // 行时长里多出来的 1.8 秒并不是这个词在唱，见用例 18。
+        assertEquals("00:00:00.857", words[1].getAttribute("end"))
     }
 
     // ---------------------------------------------------------------- 用例 3
@@ -413,6 +419,185 @@ class TtmlCodecTest {
             last.getAttribute("end"),
             "末可见词 4 的 end 应延伸到孤立标签起点 5.000",
         )
+    }
+
+    // ---------------------------------------------------------------- 用例 15
+
+    /**
+     * 用户反馈「转换成 TTML 歌词，疑似舍去了行尾部时间」——缓存重放（增强 LRC）路径。
+     *
+     * 缓存的增强 LRC（[KrcLyrics.toEnhancedLrc] 的产出）每行末尾都有一个孤立标签，
+     * 它是末词的开始 + 时长，也就是这一行**唱完的时刻**。以前 fromLrc 只拿它给末词
+     * 补 end，`<p>` 的 end 仍取「下一行的起点」——行尾时间等于被丢了：
+     * 唱完的那一行要等到下一行开口才结束，末行更是被截成「起点 + 3000ms」，
+     * 末词的 end 反而超出了它所在的 p。
+     *
+     * 样本取自真机缓存 `Cocopops - Ivoris.lrc` 的前三行歌词（时间、词元原样）。
+     */
+    @Test
+    fun `增强 LRC 的行尾孤立标签就是行结束时刻`() {
+        val lrc = """
+            [00:01.07]<00:01.07>Let's <00:01.28>stay <00:01.49>in <00:01.73>our <00:02.00>dewdrop<00:02.67>
+            [00:03.04]<00:03.04>Catch <00:03.23>it <00:03.42>and <00:03.60>we <00:03.81>cruise <00:04.22>off<00:04.53>
+            [00:04.75]<00:04.75>See <00:04.96>you <00:05.18>in <00:05.39>the <00:05.63>morning <00:06.75>with <00:06.98>my <00:07.23>Cocopops<00:08.78>
+        """.trimIndent()
+
+        val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("增强 LRC 应产出 TTML")))
+        assertEquals(3, ps.size)
+
+        // 第 1 行：行尾标签 2.670，不是下一行起点 3.040
+        assertEquals("00:00:01.070", ps[0].getAttribute("begin"))
+        assertEquals("00:00:02.670", ps[0].getAttribute("end"), "p 的 end 应是行尾孤立标签的时刻，而不是下一行的起点")
+        // 第 2 行：行尾标签 4.530，不是下一行起点 4.750
+        assertEquals("00:00:03.040", ps[1].getAttribute("begin"))
+        assertEquals("00:00:04.530", ps[1].getAttribute("end"))
+        // 末行：行尾标签 8.780，不再是「起点 + 3000ms」的 7.750
+        assertEquals("00:00:04.750", ps[2].getAttribute("begin"))
+        assertEquals("00:00:08.780", ps[2].getAttribute("end"), "末行也应唱到行尾标签为止，而不是被截成起点 + 3000ms")
+
+        // 每行的末词 end 与所在 p 的 end 吻合（末词不会超出 p，p 也不拖到下一行）
+        for (p in ps) {
+            val last = contentSpans(p).last()
+            assertEquals(p.getAttribute("end"), last.getAttribute("end"), "末词的 end 应与 p 的 end 吻合")
+        }
+    }
+
+    // ---------------------------------------------------------------- 用例 16
+
+    /**
+     * 行尾孤立标签只在它晚于行起点时才可信：乱序 / 损坏的文件里它可能不晚于行起点，
+     * 照用会产出 end 早于 begin 的 p（上游 TtmlReader 会把它压成 1ms）。这时退回老规则。
+     */
+    @Test
+    fun `行尾孤立标签不晚于行起点时退回下一行起点`() {
+        val lrc = """
+            [00:05.00]<00:05.00>甲<00:05.50>乙<00:05.00>
+            [00:09.00]下一行
+        """.trimIndent()
+
+        val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")))
+        assertEquals("00:00:05.000", ps[0].getAttribute("begin"))
+        assertEquals("00:00:09.000", ps[0].getAttribute("end"), "行尾标签 5.000 不晚于行起点，不可信，end 取下一行起点")
+        assertEquals("00:00:12.000", ps[1].getAttribute("end"), "没有行尾标签的行仍是起点 + 3000ms")
+    }
+
+    // ---------------------------------------------------------------- 用例 17
+
+    /**
+     * 行与行在时间上可以重叠（对唱、和声）：p 的 end 仍取行尾标签，不夹到下一行起点。
+     * KRC 路径的 p end = 末词结束时刻，同样不看下一行——两条路径口径一致。
+     */
+    @Test
+    fun `行尾孤立标签晚于下一行起点时不夹断`() {
+        val lrc = """
+            [00:01.00]<00:01.00>啊<00:01.40><00:02.50>
+            [00:02.00]<00:02.00>下一行
+        """.trimIndent()
+
+        val ps = pList(parse(TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")))
+        assertEquals("00:00:02.500", ps[0].getAttribute("end"), "行尾标签 2.500 晚于下一行起点 2.000，不夹断")
+    }
+
+    // ---------------------------------------------------------------- 用例 18
+
+    /**
+     * 用户反馈「转换成 TTML 歌词，疑似舍去了行尾部时间」——KRC 路径。
+     *
+     * KRC 的行时长是「这一行占到哪里」：不少歌里它一直铺到下一行开头（间奏、换气
+     * 都算在里头），末行更是铺到整首歌结束。旧规则（裁定 3）让末词一律延伸到行时长，于是：
+     *   - 末词自己的演唱时长（`<偏移,时长,0>` 的时长）被丢掉，高亮被拉长到下一行才收；
+     *   - `<p>` 的 end 也跟着拖到下一行 / 曲末。
+     * 真机缓存实测（18 首逐字歌、1012 行）：90% 的行「末词结束 = 行时长」，旧规则无感；
+     * 其余 8% 行时长更长（多 50ms 到 3 分半），正是「唱完了还亮着」的那些行。
+     *
+     * 新规则：末词按自己的时长收尾，`<p>` 的 end 与它吻合——与 `.lrc` 的行尾孤立标签
+     * （[KrcLyrics.toEnhancedLrc] 写的「末词开始 + 时长」）是同一个时刻。
+     * 样本取自真机缓存：ヨルシカ「花に亡霊」的一行、Summer Dream 的末行（秒数原样）。
+     */
+    @Test
+    fun `KRC 末词按自己的时长收尾，p 的 end 不再拖到行时长`() {
+        val krc = """
+            [9200,2984]<0,300,0>風<300,300,0>を<600,316,0>待<916,118,0>っ<1034,326,0>て<1360,352,0>た
+            [205435,216000]<0,5382,0>all <5382,253,0>of <5635,1675,0>world
+        """.trimIndent()
+
+        val ps = pList(parse(TtmlCodec.toTtml(krc) ?: error("KRC 应产出 TTML")))
+        assertEquals(2, ps.size)
+
+        // 第 1 行：末词「た」从 9200+1360=10560 起、唱 352ms → 10912 结束；
+        // 不是按行时长收尾的 9200+2984=12184
+        assertEquals("00:00:09.200", ps[0].getAttribute("begin"))
+        assertEquals("00:00:10.912", ps[0].getAttribute("end"), "p 的 end 应是末词唱完的时刻，而不是行时长")
+        val last0 = contentSpans(ps[0]).last()
+        assertEquals("た", last0.textContent)
+        assertEquals("00:00:10.560", last0.getAttribute("begin"))
+        assertEquals("00:00:10.912", last0.getAttribute("end"), "末词按自己的时长收尾")
+
+        // 非末词的规则不变：有时长 = 起点 + 时长
+        val first0 = contentSpans(ps[0]).first()
+        assertEquals("00:00:09.200", first0.getAttribute("begin"))
+        assertEquals("00:00:09.500", first0.getAttribute("end"))
+
+        // 末行：KRC 行时长 216 秒（铺到曲末），末词 world 只唱 1675ms
+        assertEquals("00:03:25.435", ps[1].getAttribute("begin"))
+        assertEquals("00:03:32.745", ps[1].getAttribute("end"), "末行唱完就结束，不再挂到曲末")
+        val last1 = contentSpans(ps[1]).last()
+        assertEquals("world", last1.textContent)
+        assertEquals("00:03:31.070", last1.getAttribute("begin"))
+        assertEquals("00:03:32.745", last1.getAttribute("end"))
+    }
+
+    // ---------------------------------------------------------------- 用例 19
+
+    /**
+     * 末词自己没有时长（`<偏移,0,0>`）时无从得知它唱到何时，仍退回行时长——
+     * 这是旧规则唯一还成立的场景。
+     */
+    @Test
+    fun `KRC 末词没有时长时仍退回行时长`() {
+        val krc = "[1000,2000]<0,500,0>甲<500,0,0>乙"
+
+        val ps = pList(parse(TtmlCodec.toTtml(krc) ?: error("应产出 TTML")))
+        assertEquals(1, ps.size)
+        val last = contentSpans(ps[0]).last()
+        assertEquals("乙", last.textContent)
+        assertEquals("00:00:03.000", last.getAttribute("end"), "末词没有时长 → 行尾 1000+2000")
+        assertEquals("00:00:03.000", ps[0].getAttribute("end"))
+    }
+
+    // ---------------------------------------------------------------- 用例 20
+
+    /**
+     * 同一首歌，首次播放走 KRC、缓存后重放走增强 LRC，两条路径必须给出同一条时间轴。
+     * 以前两边各算各的：KRC 路径的 p end = 行时长，LRC 路径 = 下一行起点，同一行歌词
+     * 两次播放的结束时刻不一样。
+     *
+     * 夹具的时间都取 10ms 的整数倍：增强 LRC 只有厘秒精度，这样两条路径没有取整误差。
+     */
+    @Test
+    fun `同一首歌走 KRC 与走缓存增强 LRC 得到同一条时间轴`() {
+        val krc = """
+            [1000,2000]<0,500,0>あ<500,400,0>い<900,300,0>う
+            [3500,1600]<0,600,0>え<600,500,0>お
+        """.trimIndent()
+        val lrc = KrcLyrics.toEnhancedLrc(krc, withTranslation = false)
+        assertTrue(lrc.contains("<00:02.20>"), "前提：增强 LRC 的行尾孤立标签应是末词结束 2.20，实际：\n$lrc")
+
+        val a = pList(parse(TtmlCodec.toTtml(krc) ?: error("KRC 应产出 TTML")))
+        val b = pList(parse(TtmlCodec.toTtml(lrc) ?: error("增强 LRC 应产出 TTML")))
+        assertEquals(2, a.size)
+        assertEquals(a.size, b.size, "两条路径的行数应相同")
+
+        for (i in a.indices) {
+            assertEquals(a[i].getAttribute("begin"), b[i].getAttribute("begin"), "第 $i 行 begin")
+            assertEquals(a[i].getAttribute("end"), b[i].getAttribute("end"), "第 $i 行 end")
+            fun spans(p: Element) = contentSpans(p).map { Triple(it.getAttribute("begin"), it.getAttribute("end"), it.textContent) }
+            assertEquals(spans(a[i]), spans(b[i]), "第 $i 行逐字时间")
+        }
+
+        // 行结束时刻本身也钉死：末词结束 = 行起点 + 偏移 + 时长（1000+900+300 / 3500+600+500）
+        assertEquals("00:00:02.200", a[0].getAttribute("end"))
+        assertEquals("00:00:04.600", a[1].getAttribute("end"))
     }
 }
 

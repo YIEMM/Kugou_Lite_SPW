@@ -1,5 +1,7 @@
 package cn.spw.kugou.lite.host
 
+import cn.spw.kugou.lite.sidecar.AudioCache
+import cn.spw.kugou.lite.sidecar.Settings
 import cn.spw.kugou.lite.sidecar.Song
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -90,5 +92,43 @@ class CacheEvictionGuardTest {
     @Test
     fun `空清单安全`() {
         assertTrue(CacheEvictionGuard.unregisterEvicted(emptyList()).isEmpty())
+    }
+
+    // ---- 缓存改叫「曲名 - 歌手」之后（2026-12-05）----
+
+    @Test
+    fun `已改名为曲名的缓存也在邻位豁免集里`() {
+        // 用真实的 AudioCache：先让旧缓存被收编（这首歌收编后叫 tH3 - s.mp3），再算豁免集
+        Settings.resetForTest()
+        val base = java.nio.file.Files.createTempDirectory("kugou-g7-names").toFile()
+        AudioCache.configure(base)
+        val q = Settings.requestQuality()
+        cn.spw.kugou.lite.sidecar.TestAudio.write(File(base, "audio-cache"), "H3-$q.mp3", cn.spw.kugou.lite.sidecar.TestAudio.mp3())
+        assertTrue(AudioCache.localFileOrNull(song("H3")) != null)
+
+        val keep = CacheEvictionGuard.keepNamesFor((0 until 4).map { song("H$it") }, "kugou-H3", quality = q)
+
+        assertTrue("tH3 - s.mp3" in keep, "索引里登记的曲名命名")
+        assertTrue("H3-$q.mp3" in keep, "还没收编的旧命名也在")
+    }
+
+    @Test
+    fun `淘汰已改名的音频能反查到哈希并清登记，索引登记一并撤掉`() {
+        Settings.resetForTest()
+        val base = java.nio.file.Files.createTempDirectory("kugou-g7-renamed").toFile()
+        AudioCache.configure(base)
+        val dir = File(base, "audio-cache")
+        val q = Settings.requestQuality()
+        cn.spw.kugou.lite.sidecar.TestAudio.write(dir, "GONE-$q.mp3", cn.spw.kugou.lite.sidecar.TestAudio.mp3())
+        val adopted = AudioCache.localFileOrNull(song("GONE"))
+        assertEquals("tGONE - s.mp3", adopted?.name)
+        LyricsRegistry.put("kugou-GONE", "[00:01.00]x")
+
+        val dropped = cn.spw.kugou.lite.sidecar.CacheQuota.evictAudioWithSidecars(dir, 1L)
+        val ids = CacheEvictionGuard.unregisterEvicted(dropped)
+
+        assertEquals(setOf("kugou-GONE"), ids, "文件名里没有哈希，靠索引反查")
+        assertNull(LyricsRegistry.get("kugou-GONE"))
+        assertNull(cn.spw.kugou.lite.sidecar.CacheIndex.open(dir).find("GONE", q), "登记撤掉，不留悬空条目")
     }
 }

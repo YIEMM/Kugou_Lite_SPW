@@ -385,7 +385,10 @@ private fun FmCard(
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        CoverBox(songs.firstOrNull()?.coverUrl(120), 52, 8)
+                        CoverBox(
+                            songs.firstOrNull()?.coverUrl(120), 52, 8,
+                            label = songs.firstOrNull()?.let { "${it.title} - ${it.singer}" },
+                        )
                         Column(Modifier.padding(start = 11.dp).weight(1f)) {
                             Text3(songs.first().title, color = KugouTheme.colors.text)
                             Text3(

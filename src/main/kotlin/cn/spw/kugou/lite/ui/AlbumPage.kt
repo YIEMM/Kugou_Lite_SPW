@@ -49,7 +49,7 @@ fun AlbumPage() {
                 verticalAlignment = Alignment.Top,
             ) {
                 val album = (detailState.value as? Async.Success)?.value
-                AlbumCover(album?.coverUrl(300))
+                AlbumCover(album?.coverUrl(300), album?.name)
 
                 Column(Modifier.padding(start = 14.dp)) {
                     Text3(
@@ -120,8 +120,8 @@ fun AlbumPage() {
 
 /** 专辑封面（120dp 方块）。 */
 @Composable
-private fun AlbumCover(url: String?) {
-    val bitmap = rememberCover(url)
+private fun AlbumCover(url: String?, label: String?) {
+    val bitmap = rememberCover(url, label = label)
     Box(
         Modifier
             .size(120.dp)
