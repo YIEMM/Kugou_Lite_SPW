@@ -21,7 +21,7 @@ import java.util.Locale
  *   与原文行同起点（R6 精神的 TTML 版：译文挂在行内而不是独立行）
  * - 罗马音：行内 `<span ttm:role="x-roman">`
  * - 时间戳：`%02d:%02d:%02d.%03d`（Locale.ROOT，时:分:秒.毫秒，允许 >1 小时）
- * - 转义：& < > " ' 全量（& 必须最先转，否则二次转义）
+ * - 转义：& < > " ' 全量（& 必须最先转，否则二次转义）；XML 1.0 非法字符丢弃，输出必须是合法 XML
  *
  * ## 行结束时刻 = 末词唱完的时刻（2026-12-06，用户反馈「转换成 TTML 疑似舍去了行尾部时间」）
  *
@@ -137,6 +137,10 @@ object TtmlCodec {
      *
      * Line 模式下同一时间戳的多条记录会归并为一行：第一条作正文、其余作行内
      * 译文（增强 LRC 的译文行与原文行同 ts，详 [fromLrc] 的注释）。
+     *
+     * `[offset:N]` **不参与计算**，时间戳一律照原样：与 [KrcLyrics.toEnhancedLrc] 同一口径
+     * （它只是把这一行原样带进增强 LRC，不据此平移时间）。宿主重放增强 LRC 与本转换器
+     * 读到的是同一组时间，两条路径不会因为这个值差出一个偏移。
      */
     fun toTtml(raw: String): String? {
         if (raw.isBlank()) return null
@@ -197,7 +201,13 @@ object TtmlCodec {
             val lineDone = if (words.any { it.startMs >= 0 }) words.maxOf { it.endMs } else lineEnd
             lines.add(Line(lineStart, lineDone, words, lines.size))
         }
-        if (lines.isEmpty()) return null
+        // 一个词都没有的行不产出空段落（交接文档 HANDOFF-amll-interop.md §5.2）：
+        // 只有行首时间戳、没有词元的行（伴奏、或词元被裁掉）以前照样产出空的 `<p>`，
+        // 整份只有这种行时返回的是一段空 TTML 而不是 null，与 LRC 分支的语义不一致。
+        //
+        // 这一行仍留在 [lines] 里占住下标，由 [render] 跳过：KrcLyrics 的译文数组按
+        // 「有时间戳的歌词行」行序对齐（见 [render]），直接跳过会让它后面所有行的译文错位一行。
+        if (lines.none { it.words.isNotEmpty() }) return null
 
         val hasWordTiming = lines.any { line -> line.words.any { it.startMs >= 0 } }
         val translation = KrcLyrics.extractTranslation(krc)
@@ -355,6 +365,8 @@ object TtmlCodec {
         append("xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" itunes:timing=\"").append(timing).append("\">")
         append("<body><div>")
         for (line in lines) {
+            // 没有任何词的行不产出空段落；它留在列表里只是为了占住译文的行序下标（见 fromKrc）
+            if (line.words.isEmpty()) continue
             append("<p begin=\"").append(stamp(line.startMs)).append("\" end=\"").append(stamp(line.endMs)).append("\">")
             for (word in line.words) {
                 append("<span")
@@ -385,11 +397,32 @@ object TtmlCodec {
         )
     }
 
-    /** & < > " ' 全量转义；& 必须最先，否则实体被二次转义。 */
-    private fun escape(s: String): String = s
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&apos;")
+    /**
+     * & < > " ' 全量转义；& 必须最先，否则实体被二次转义。
+     *
+     * 另外，XML 1.0 不允许的字符直接丢掉（2026-12-12，交接文档 HANDOFF-amll-interop.md §5.3）：
+     * 控制字符里只留 \t \n \r，其余 U+0000–U+001F、U+FFFE / U+FFFF、落单的代理项全都不可见，
+     * 留着却会让整份 TTML 不再是合法 XML —— AMLL 那边解析失败、**整首拒收**
+     * （重试 3 次后这首歌就没有歌词了）。合法的代理对（emoji 之类）按码点读，原样保留。
+     */
+    private fun escape(s: String): String {
+        val legal = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            if (isXmlChar(cp)) legal.appendCodePoint(cp)
+            i += Character.charCount(cp)
+        }
+        return legal.toString()
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
+    }
+
+    /** XML 1.0 的 Char 产生式：`#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`。 */
+    private fun isXmlChar(cp: Int): Boolean =
+        cp == 0x9 || cp == 0xA || cp == 0xD ||
+            cp in 0x20..0xD7FF || cp in 0xE000..0xFFFD || cp in 0x10000..0x10FFFF
 }

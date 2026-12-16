@@ -106,29 +106,61 @@ class AmllRejectRetryTest {
 
     @Test
     fun `AMLL 恢复接受后重试立即成功`() {
-        // 先恒拒，模拟「轮询没跟上」；2 秒后 AMLL 就绪（快照跟上），下一轮重试应提交成功
-        val rx = AlwaysRejectReceiver()
+        // 先恒拒，模拟「轮询没跟上」；AMLL 就绪（快照跟上）后，下一轮重试应提交成功
+        val rx = FlippableReceiver()
         install(rx)
         val id = "kugou-RETRY-B"
         identity = HostIdentity(id, "/m/b.flac")
         AmllBridge.offer(id, krc)
-        Thread.sleep(1200)
-        assertTrue(rx.calls >= 2, "被拒后应有重试，实际 ${rx.calls} 次")
 
-        // AMLL 就绪：换成接受器（同 ObjectName 重装）
-        val ok = RecordingAcceptReceiver()
-        install(ok)
-        Thread.sleep(1500)
-        assertTrue(ok.calls >= 1, "AMLL 恢复后重试必须提交成功，实际 ${ok.calls} 次")
+        // 等到确实被拒过一轮再让 AMLL「就绪」。以前这里是写死的 sleep(1200ms)：worker 的
+        // 500ms 节拍从 configure 起算，冷启动时注册 MBean 慢一点，三轮重试预算就可能在这
+        // 1.2 秒里全部用完 —— 那时再就绪也没有重试可用，用例时快时慢（2026-12-12 全量首跑失败）。
+        await("第一轮被拒") { rx.rejectedCalls >= 2 }
+        assertTrue(
+            rx.rejectedCalls < 2 * AmllBridge.MAX_REJECT_RETRIES,
+            "放行之前重试预算不该用完（每轮至多 2 次调用），实际被拒 ${rx.rejectedCalls} 次",
+        )
+
+        // AMLL 就绪
+        rx.accept = true
+        await("恢复后的重试提交成功") { rx.acceptedCalls >= 1 }
     }
 
-    private class RecordingAcceptReceiver : SelectableTtmlReceiver {
-        var calls = 0
+    /** 轮询等到 [what] 成立（worker 500ms 一轮，留足余量）；超时即失败。 */
+    private fun await(what: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 6_000L
+        while (!condition()) {
+            assertTrue(System.currentTimeMillis() < deadline, "等待超时：$what")
+            Thread.sleep(20)
+        }
+    }
+
+    /**
+     * 可切换的接收器：先恒拒收，[accept] 置 true 之后接受 —— 模拟 AMLL 的 1 秒轮询跟上、
+     * currentIdentity 不再是 null。同一个 MBean 实例，不靠重装换行为。
+     */
+    private class FlippableReceiver : SelectableTtmlReceiver {
+        @Volatile
+        var accept = false
+
+        /** 被拒的调用次数。 */
+        @Volatile
+        var rejectedCalls = 0
+
+        /** 被接受的调用次数。 */
+        @Volatile
+        var acceptedCalls = 0
+
         override fun getProtocolVersion() = 1
         override fun isActive() = true
         override fun submitTtml(trackId: String, audioPath: String, ttml: String, offsetMs: Long) = false
         override fun selectLyrics(trackId: String, audioPath: String, ttml: String, offsetMs: Long): Boolean {
-            calls++
+            if (!accept) {
+                rejectedCalls++
+                return false
+            }
+            acceptedCalls++
             return true
         }
         override fun clearTtml(trackId: String, audioPath: String) = true

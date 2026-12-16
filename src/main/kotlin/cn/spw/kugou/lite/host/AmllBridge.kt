@@ -246,6 +246,8 @@ object AmllBridge : AutoCloseable {
                 // close 后的全新 offer 必须拿到完整的 3 轮重试预算）
                 rejected = null
                 rejectRetries = 0
+                // 转换结果随选择一起作废，别把上一首的 TTML 一直攥在手里
+                converted = null
                 identityProvider = null
                 receiverUp = false
                 selectSupported = null
@@ -344,9 +346,10 @@ object AmllBridge : AutoCloseable {
         // 等换曲 / 新歌词（revision 变）自然重来。
         if (rejected == selected.trackId to selected.revision && rejectRetries >= MAX_REJECT_RETRIES) return
 
-        val ttml = runCatching { TtmlCodec.toTtml(selected.raw) }.getOrNull()
+        val ttml = convertOnce(selected)
         if (ttml.isNullOrBlank()) {
-            // 转不出有效行（纯文本 / 无时间戳 / 解析失败）：不提交，也不重试轰炸。
+            // 转不出有效行（纯文本 / 无时间戳 / 解析失败）：不提交。结果是记下来的（见 convertOnce），
+            // 同一份原文不会再转第二次 —— 以前这里什么都不记，worker 500ms 一轮就每轮重转一遍。
             Diag.debug(TAG, "歌词转不出 TTML，跳过提交：${selected.trackId}")
             return
         }
@@ -449,6 +452,44 @@ object AmllBridge : AutoCloseable {
         // ⑤底栏：统一入口（external 活跃走 submitExternalFooter，否则 Host 形态）。
         submitFooterForTrack(server, FOOTER_NAME, selected.trackId, identity.audioPath,
             arrayOf("匹配来源", "歌曲 ID"), arrayOf("酷狗音乐", kugouHash(selected.trackId)))
+    }
+
+    // ------------------------------------------------------------ 转换
+
+    /**
+     * 同一份原文只转一次 TTML（2026-12-13，线上日志实证）。
+     *
+     * ## 缺陷本体
+     *
+     * worker 是 500ms 一轮的循环。提交成功时会记下 `submitted`，之后不再重转；但**转不出**的那一轮
+     * 什么都不记，于是每一轮都重新解析一遍原文、再记一条日志 —— 线上同一首歌 3 分钟打了 355 行
+     * `歌词转不出 TTML`，另一首 287 行，间隔稳定 514ms。转不出是确定性的（原文没变，结果不会变），
+     * 重转只是白费 CPU 加刷日志。
+     *
+     * ## 修法
+     *
+     * 结果跟着「选择版本」走（[Selection.revision]：每次新内容递增，同一首原文一字没变的重复登记不递增）：
+     * 同一版本只转一次，转得出转不出都记；换了版本才重转。只留最近一条 —— 同一时刻桥只服务一首歌。
+     */
+    private var converted: Pair<Long, String?>? = null
+
+    /**
+     * 只串行化「转换」这一步。不复用 [lock]：[offer] 跑在宿主切歌回调上，不该等一次整份歌词的转换；
+     * 会同时走到这里的只有 worker 与测试线程的对账。
+     */
+    private val convertLock = Any()
+
+    /** 取这一版选择的 TTML：先查缓存，没有才真转；真转的结果（包括转不出）记下来。 */
+    private fun convertOnce(selected: Selection): String? = synchronized(convertLock) {
+        val cached = synchronized(lock) { converted }
+        if (cached != null && cached.first == selected.revision) {
+            cached.second
+        } else {
+            val convert: (String) -> String? = convertForTest ?: TtmlCodec::toTtml
+            val ttml = runCatching { convert(selected.raw) }.getOrNull()
+            synchronized(lock) { converted = selected.revision to ttml }
+            ttml
+        }
     }
 
     // ------------------------------------------------------------ 可用性
@@ -709,4 +750,11 @@ object AmllBridge : AutoCloseable {
 
     /** 测试缝（A-4）：读当前 selection（停用态必须为 null）。 */
     internal fun currentSelectionForTest(): Pair<String, Long>? = synchronized(lock) { selection?.let { it.trackId to it.revision } }
+
+    /** 仅测试：替换 TTML 转换器（默认 [TtmlCodec.toTtml]）。worker 线程读，所以 volatile。 */
+    @Volatile
+    internal var convertForTest: ((String) -> String?)? = null
+
+    /** 仅测试：在调用线程上同步跑一轮对账（worker 自己的轮次照常进行）。 */
+    internal fun reconcileOnceForTest() = reconcileSafely()
 }

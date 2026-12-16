@@ -599,5 +599,83 @@ class TtmlCodecTest {
         assertEquals("00:00:02.200", a[0].getAttribute("end"))
         assertEquals("00:00:04.600", a[1].getAttribute("end"))
     }
+
+    // ---------------------------------------------------------------- 用例 21
+
+    /**
+     * 交接文档 HANDOFF-amll-interop.md §5.2：KRC 分支「全空返回 null」不成立。
+     * 行首时间戳在、但一个词都没有（纯伴奏行、或上游裁掉了词元的行）时，
+     * 以前照样建一条空 `<p>` —— 整份只有这种行时返回的不是 null 而是一段空 TTML；
+     * 夹在正常行之间时多出一个空段落。LRC 分支对同样的输入是跳过。
+     */
+    @Test
+    fun `KRC 没有任何词的行不产出空段落`() {
+        val mixed = "[1000,500]<0,500,0>你好\n[2000,300]\n[3000,200]<0,0,0>\n[4000,500]<0,500,0>世界"
+        val ps = pList(parse(TtmlCodec.toTtml(mixed) ?: error("应产出 TTML")))
+        assertEquals(listOf("你好", "世界"), ps.map { it.textContent })
+        assertTrue(ps.none { it.textContent.isBlank() })
+    }
+
+    @Test
+    fun `KRC 整份只有空行时返回 null`() {
+        assertNull(TtmlCodec.toTtml("[1000,500]\n[2000,300]\n"))
+        assertNull(TtmlCodec.toTtml("[1000,500]<0,0,0>\n[2000,300]   \n"))
+    }
+
+    /**
+     * 空行仍要占住译文的行序下标：`KrcLyrics` 的译文数组按「有时间戳的歌词行」行序对齐，
+     * 间奏行在数组里也有一格。空行要是被直接扔掉，它后面每一行的译文都会错位一行。
+     */
+    @Test
+    fun `空行之后的译文仍然对得上`() {
+        val language = "eyJjb250ZW50IjpbeyJ0eXBlIjoxLCJseXJpY0NvbnRlbnQiOltbIuS9oOWlvSJdLFtdLFsi5LiW55WMIl1dfV19"
+        val krc = "[language:$language]\n" +
+            "[1000,500]<0,500,0>こんにちは\n" +
+            "[3000,2000]\n" +
+            "[6000,500]<0,500,0>せかい"
+
+        val ps = pList(parse(TtmlCodec.toTtml(krc) ?: error("应产出 TTML")))
+
+        assertEquals(listOf("こんにちは", "せかい"), ps.map { p -> contentSpans(p).joinToString("") { it.textContent } })
+        assertEquals("你好", roleSpan(ps[0], "x-translation")?.textContent)
+        assertEquals("世界", roleSpan(ps[1], "x-translation")?.textContent)
+    }
+
+    // ---------------------------------------------------------------- 用例 22
+
+    /**
+     * 交接文档 HANDOFF-amll-interop.md §5.3 第一条：`escape` 不剔除 XML 1.0 非法字符。
+     *
+     * 歌词正文里混进控制字符（U+001F 以下除 \t \n \r 外的、U+FFFE / U+FFFF、落单的代理项）时，
+     * 转义出来的 TTML 不再是合法 XML：AMLL 那边解析返回 null → 整首拒收，
+     * 重试 3 次之后这首歌就没有歌词。这些字符全都不可见，直接丢掉即可，可见文字一个不动。
+     *
+     * Kotlin 源码里不能写 `\uXXXX` 转义（kapt 失败），非法字符一律用 `Char(0x…)` 拼出来。
+     */
+    @Test
+    fun `歌词里的 XML 非法字符被丢掉，整份 TTML 仍是合法 XML`() {
+        fun bad(vararg codes: Int) = buildString { codes.forEach { append(Char(it)) } }
+        val bads = bad(0x00, 0x08, 0x0B, 0x0C, 0x1F, 0xFFFE, 0xFFFF, 0xD83D) // 末尾是落单的高位代理项
+        val emoji = Char(0xD83D).toString() + Char(0xDE00) // 合法的代理对，必须原样保留
+        val krc = "[1000,2000]<0,500,0>a${bads}b<500,500,0>c\td${Char(0xD800)}$emoji"
+
+        val ttml = TtmlCodec.toTtml(krc) ?: error("应产出 TTML")
+
+        // 改前这里抛 SAXParseException（An invalid XML character）
+        val words = contentSpans(pList(parse(ttml))[0]).map { it.textContent }
+        assertEquals(listOf("ab", "c\td$emoji"), words, "非法字符丢掉，制表符与合法的代理对留着")
+    }
+
+    /** 行内译文走的是同一个 escape：非法字符在译文里同样不能让整份 TTML 失效。 */
+    @Test
+    fun `译文里的 XML 非法字符同样被丢掉`() {
+        val lrc = "[00:01.00]原文\n[00:01.00]译文${Char(0x02)}末${Char(0xFFFE)}尾"
+
+        val ttml = TtmlCodec.toTtml(lrc) ?: error("应产出 TTML")
+
+        val p = pList(parse(ttml)).single()
+        assertEquals("原文", contentSpans(p).single().textContent)
+        assertEquals("译文末尾", roleSpan(p, "x-translation")?.textContent)
+    }
 }
 

@@ -48,8 +48,10 @@ class KugouLyricsExtension : PlaybackExtensionPoint {
         val hit = LyricsRegistry.awaitLyrics(id, WAIT_MS)
         if (hit == null) {
             // 只在未命中时记一条：宿主只问一次，这里为空意味着该曲目最终无歌词，
-            // 是排查「这首为什么没歌词」的唯一线索。
-            cn.spw.kugou.lite.diag.Diag.warn("lyricsext", "宿主查询歌词未命中 id=$id（等待 ${WAIT_MS}ms 后仍无）")
+            // 是排查「这首为什么没歌词」的唯一线索。注册表已判定无歌词时是立刻返回的，
+            // 文案要如实（2026-12-13：上游回提示文本的歌从此走这条路，别再写成「等满 1500ms」）。
+            val why = if (LyricsRegistry.hasNoLyrics(id)) "已判定这首没有歌词" else "等待 ${WAIT_MS}ms 后仍无"
+            cn.spw.kugou.lite.diag.Diag.warn("lyricsext", "宿主查询歌词未命中 id=$id（$why）")
         }
         return hit
     }

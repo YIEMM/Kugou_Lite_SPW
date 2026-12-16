@@ -103,7 +103,10 @@ object LyricsRegistry {
     internal fun feedIsStaleForTest(gen: Long): Boolean = markGeneration.get() != gen
 
     /** 仅供测试：该 id 是否已被判定「确实没有歌词」（remove 不许制造假终态）。 */
-    internal fun noLyricsContainsForTest(trackId: String): Boolean = noLyrics.contains(trackId)
+    internal fun noLyricsContainsForTest(trackId: String): Boolean = hasNoLyrics(trackId)
+
+    /** 该曲目是否已判定「确实没有歌词」（接口明确返回空，或返回的不是歌词，见 [onNonLyric]）。 */
+    internal fun hasNoLyrics(trackId: String): Boolean = noLyrics.contains(trackId)
 
     /** 曲目显示信息。AMLL 允许 title/artist 为空，但 uri 必须非空。 */
     data class TrackMeta(
@@ -154,6 +157,11 @@ object LyricsRegistry {
     /** 登记歌词；KRC 会转成纯文本逐行 LRC（不带逐字标记）。 */
     fun put(trackId: String, raw: String?) {
         if (trackId.isBlank() || raw.isNullOrBlank()) return
+        // 上游回的不一定是歌词（纯音乐的提示文本、报错体）：没有一行带时间就不是，见 [onNonLyric]
+        if (!cn.spw.kugou.lite.sidecar.KrcLyrics.isLyricText(raw)) {
+            onNonLyric(trackId, raw)
+            return
+        }
         // **必须用增强 LRC（保留 <mm:ss.xx> 逐字标记）**，不能转纯文本。
         //
         // 宿主的歌词模型是 LyricsLine + LyricsCell（逐字单元），喂带标记的
@@ -289,6 +297,36 @@ object LyricsRegistry {
         if (trackId.isBlank()) return
         noLyrics.add(trackId)
         wakeAll()
+    }
+
+    /**
+     * 登记进来的文本不是歌词（没有一行带时间，判据见 [cn.spw.kugou.lite.sidecar.KrcLyrics.isLyricText]）。
+     *
+     * ## 为什么会有这种文本（2026-12-13，线上日志实证）
+     *
+     * 上游歌词接口对纯音乐 / 无填词的歌回的是一段提示（「纯音乐」「此歌曲为没有填词的纯音乐，请您欣赏。」），
+     * 接口出错时回的是报错体。它们此前被原样登记给宿主扩展点：宿主解析不出任何一行，却显示成「歌词=true」；
+     * AMLL 桥再把它当成歌词，整首每 500ms 转一次 TTML（线上同一首歌 355 行「歌词转不出 TTML」）。
+     *
+     * ## 怎么处理
+     *
+     * 不登记、不投桥，并按「这首确实没有歌词」处理（同 [markNoLyrics]）：宿主的查询立刻返回，不再干等。
+     * 已经有真歌词的那首不动 —— 后到的提示文本（另一次查询的空结果）不能把好歌词顶掉，也不能把它判成无歌词。
+     * 之后真歌词到了照常覆盖（[put] 会解除无歌词标记）。
+     */
+    private fun onNonLyric(trackId: String, raw: String) {
+        if (byId.containsKey(trackId)) {
+            cn.spw.kugou.lite.diag.Diag.debug("LyricsRegistry", "忽略非歌词文本（该曲目已有歌词）：$trackId")
+            return
+        }
+        if (noLyrics.add(trackId)) {
+            // 只在「变成无歌词」时记一条：同一首会被预取、切歌、缓存补登记各调一次，不刷屏
+            cn.spw.kugou.lite.diag.Diag.info(
+                "LyricsRegistry",
+                "歌词接口返回的不是歌词（没有带时间的行），按无歌词处理：$trackId（${raw.trim().length} 字符）",
+            )
+            wakeAll()
+        }
     }
 
     /** 供扩展点查询。 */
