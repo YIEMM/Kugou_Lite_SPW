@@ -18,7 +18,6 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -30,8 +29,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 临时缺陷探针：只用于本次分析，断言的是**当前（有缺陷）的行为**，
- * 目的是把代码走查结论变成可复现证据。分析结束后删除。
+ * 缺陷探针。
+ *
+ * 最初是代码走查时的临时文件：断言的是**当时（有缺陷）的行为**，把走查结论
+ * 变成可复现证据。后来多数条目已经修掉、翻成了回归断言（函数名里的
+ * 「已修，转为回归断言」）；少数还没修的仍锁着缺陷行为。
+ *
+ * 翻转规则（交接文档约定）：修掉一条就把断言改成正确行为并在注释里写明
+ * 原因与日期，**不要删用例** —— 删了就没人记得这里曾经坏过。
  */
 class BugProbeTest {
 
@@ -71,38 +76,36 @@ class BugProbeTest {
     // ---------------------------------------------------------------- probe 2
 
     @Test
-    fun `probe02 自己歌单短曲目 timelen(ms) 被当成秒`() {
-        val m = KugouApi::class.java
-            .getDeclaredMethod("parseOwnListSong", Any::class.java)
-            .apply { isAccessible = true }
-
-        @Suppress("UNCHECKED_CAST")
+    fun `probe02 自己歌单短曲目 timelen(ms) 被当成秒（已修，转为回归断言）`() {
         fun parse(timelen: Int): Song {
-            val s = m.invoke(
-                KugouApi,
+            val s = KugouApi.parseOwnListSong(
                 mapOf(
                     "name" to "歌手 - 短歌.mp3",
                     "hash" to "H",
                     "timelen" to timelen,
                 ),
-            ) as Song?
+            )
             assertNotNull(s)
             return s
         }
 
-        // 90 秒的曲目：timelen=90000ms。实际被当成 90000 秒。
-        val short = parse(90_000)
-        assertEquals(90_000, short.durationSec)
-        assertEquals("--:--", short.durationText)
+        // 2026-12-12 翻转：/playlist/track/all/new 的 timelen 契约是**毫秒**，一律按毫秒
+        // 换算。旧实现卡「> 100000 才算毫秒」，100 秒以下的曲目全部被放大 1000 倍
+        // （36 秒片段显示成 601:41），再被 Models.durationText 的 24 小时防线兜成 --:--。
+        // 90 秒的曲目：timelen=90000ms
+        assertEquals(90, parse(90_000).durationSec)
+        assertEquals("1:30", parse(90_000).durationText)
 
-        // 7 秒片段：7209ms -> 被当成 7209 秒，界面显示 120:09
-        assertEquals(7_209, parse(7_209).durationSec)
-        assertEquals("120:09", parse(7_209).durationText)
+        // 7 秒片段：7209ms -> 7 秒
+        assertEquals(7, parse(7_209).durationSec)
+        assertEquals("0:07", parse(7_209).durationText)
 
-        // 阈值边界：100000 恰好落进「按秒」分支
-        assertEquals(100_000, parse(100_000).durationSec)
-        // 100001 才按毫秒换算
+        // 旧阈值两侧必须同口径
+        assertEquals(100, parse(100_000).durationSec)
         assertEquals(100, parse(100_001).durationSec)
+        // 没有 timelen 时才退回 time_length（秒）
+        val bySeconds = KugouApi.parseOwnListSong(mapOf("hash" to "H", "name" to "A - B", "time_length" to 215))
+        assertEquals(215, bySeconds?.durationSec)
     }
 
     // ---------------------------------------------------------------- probe 3
@@ -123,22 +126,23 @@ class BugProbeTest {
     // ---------------------------------------------------------------- probe 4
 
     @Test
-    fun `probe04 JSON 尾随垃圾被静默接受`() {
-        val v = JsonLite.parse("""{"status":1} this-is-not-json""")
-        assertEquals(1, JsonLite.asInt(JsonLite.dig(v, "status")))
+    fun `probe04 JSON 尾随垃圾被静默接受（已修，转为回归断言）`() {
+        // 2026-12-12 翻转：顶层值之后还有内容必须报 Malformed，而不是读完第一个值就返回。
+        // 截断 / 拼接错的响应被当成合法数据，坏数据会一路流到解析层。
+        assertFailsWith<JsonLite.Malformed> { JsonLite.parse("""{"status":1} this-is-not-json""") }
     }
 
     @Test
-    fun `probe05 超过 2^53 的整数 id 精度丢失`() {
+    fun `probe05 超过 2^53 的整数 id 精度丢失（已修，转为回归断言）`() {
         val v = JsonLite.parse("""{"fileid":9007199254740993}""")
-        // 2^53+1 被 Double 掉成 2^53
-        assertEquals(9007199254740992L, JsonLite.asLong(JsonLite.dig(v, "fileid")))
+        // 2026-12-12 翻转：放得进 Long 的整数按 Long 存，2^53+1 不再被舍成 2^53
+        assertEquals(9007199254740993L, JsonLite.asLong(JsonLite.dig(v, "fileid")))
     }
 
     // ---------------------------------------------------------------- probe 6
 
     @Test
-    fun `probe06 ID3v2_4 的 syncsafe 帧长被当大端读，APIC 检测不到`() {
+    fun `probe06 ID3v2_4 的 syncsafe 帧长被当大端读，APIC 检测不到（已修，转为回归断言）`() {
         // 构造一个合法的 ID3v2.4 标签：一帧 APIC，body 200 字节。
         val body = ByteArray(200) { 0x41 }
         val bodySize = body.size
@@ -163,8 +167,10 @@ class BugProbeTest {
         val f = Files.createTempFile("kugou-audit-id3", ".mp3").toFile()
         try {
             f.writeBytes(header + frame)
-            // 期望：true（帧确实存在）；实际：帧长按大端读成 328 > 标签长度，直接判定没有 APIC
-            assertFalse(Id3CoverWriter.hasApicFrame(f), "v2.4 APIC 未被识别")
+            // 2026-12-12 翻转：v2.4 的帧长是 syncsafe，200 读出来就是 200。旧实现按大端读成
+            // 328 > 标签长度，于是判成「没有 APIC」—— 每次播放都重写文件，还按错位的
+            // 边界「保留」原帧。更全面的 v2.4 / v2.2 用例见 Id3CoverWriterV24Test。
+            assertTrue(Id3CoverWriter.hasApicFrame(f), "v2.4 的 APIC 必须被识别")
         } finally {
             f.delete()
         }
@@ -173,15 +179,20 @@ class BugProbeTest {
     // ---------------------------------------------------------------- probe 7
 
     @Test
-    fun `probe07 SingerName 里的 and 符号被当成多歌手分隔符`() {
+    fun `probe07 SingerName 里的 and 符号被当成多歌手分隔符（已修，转为回归断言）`() {
         val json = JsonLite.parse(
             """{"FileHash":"H","OriSongName":"The Sound of Silence","SingerName":"Simon & Garfunkel","Duration":180}""",
         )
         val s = KugouApi.parseSongForTest(json)
         assertNotNull(s)
-        // 实际被拆成两位不可点歌手
-        assertEquals(listOf("Simon", "Garfunkel"), s.artists.map { it.name })
+        // 2026-12-12 翻转：「&」是组合名的一部分，不是多歌手分隔符 —— 必须保持一位歌手
+        assertEquals(listOf("Simon & Garfunkel"), s.artists.map { it.name })
         assertEquals("Simon & Garfunkel", s.singer)
+        // 酷狗自己的多歌手分隔符「、」仍然要拆
+        val duo = KugouApi.parseSongForTest(
+            JsonLite.parse("""{"FileHash":"H2","OriSongName":"X","SingerName":"甲、乙","Duration":180}"""),
+        )
+        assertEquals(listOf("甲", "乙"), duo?.artists?.map { it.name })
     }
 
     // ---------------------------------------------------------------- probe 8
@@ -271,10 +282,10 @@ class BugProbeTest {
     }
 
     @Test
-    fun `probe11 15 位整数 id 在 asString 里变成科学计数法`() {
+    fun `probe11 15 位整数 id 在 asString 里变成科学计数法（已修，转为回归断言）`() {
         val v = JsonLite.parse("""{"album_audio_id":1234567890123456}""")
-        // 期望原样数字串；实际 numberToPlainString 的阈值写成 < 1e15
-        assertEquals("1.234567890123456E15", JsonLite.asString(JsonLite.dig(v, "album_audio_id")))
+        // 2026-12-12 翻转：整数值的 Double 一律吐纯数字，不再卡 1e15 阈值
+        assertEquals("1234567890123456", JsonLite.asString(JsonLite.dig(v, "album_audio_id")))
     }
 
     @Test
@@ -288,14 +299,17 @@ class BugProbeTest {
     }
 
     @Test
-    fun `probe13 TrackWatcher 停止后无法再次启动`() {
+    fun `probe13 TrackWatcher 停止后可以再次启动（已修，转为回归断言）`() {
         TrackWatcher.start()
         Thread.sleep(100)
         TrackWatcher.stop()
-        // 期望 start 能重启监听；实际单线程 executor 已被 shutdownNow，execute 直接抛
-        assertFailsWith<RejectedExecutionException> {
-            TrackWatcher.start()
-        }
+        // 2026-12-12 翻转：以前轮询执行器只建一次，stop 把它 shutdownNow 之后第二次 start
+        // 抛 RejectedExecutionException。现在每次 start 新建执行器并带代际号；插件一启动
+        // 就要起监听（接管宿主恢复的队列），停用再启用必须能重来。
+        // 并存循环、代际等细节见 host/TrackWatcherRestartTest。
+        TrackWatcher.start()
+        Thread.sleep(100)
+        TrackWatcher.stop()
     }
 
     @Test
@@ -323,12 +337,19 @@ class BugProbeTest {
     }
 
     @Test
-    fun `probe10 ExploreApi 无取流键的条目仍进入列表`() {
+    fun `probe10 ExploreApi 无取流键的条目仍进入列表（已修，转为回归断言）`() {
         val json = JsonLite.parse(
-            """{"data":{"song_list":[{"songname":"无键歌曲","author_name":"A","time_length":120}]}}""",
+            """{"data":{"song_list":[
+                {"songname":"无键歌曲","author_name":"A","time_length":120},
+                {"songname":"有哈希","author_name":"B","hash":"ABC"},
+                {"songname":"只有 mixsongid","author_name":"C","mixsongid":123456789}]}}""",
         )
         val songs = cn.spw.kugou.lite.sidecar.ExploreApi.parseStyleRecommend(json)
-        assertEquals(1, songs.size)
-        assertFalse(songs[0].canStream)
+        // 2026-12-12 翻转：与 KugouApi.parseSong 同一口径。hash 与 album_audio_id（含 mixsongid 这些
+        // 别名）都没有的条目取不了流（streamUrl 直接报「缺少取流标识」），留在列表里只是点了
+        // 没反应的死条目。以前这里断言它「仍进入列表」，锁的是两套解析口径不一致。
+        assertEquals(listOf("有哈希", "只有 mixsongid"), songs.map { it.title })
+        assertTrue(songs.all { it.canStream })
+        assertEquals("123456789", songs[1].albumAudioId, "mixsongid 是 album_audio_id 的别名，要当取流键带上")
     }
 }

@@ -1,6 +1,7 @@
 package cn.spw.kugou.lite.audit
 
 import cn.spw.kugou.lite.sidecar.ApiExec
+import cn.spw.kugou.lite.sidecar.Async
 import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.ExploreApi
 import cn.spw.kugou.lite.sidecar.JsonLite
@@ -297,7 +298,7 @@ class Audit20261115ProbeTest {
      * 严格的上游/网关会把这当成空键参数（现有边车容忍，属潜在隐患）。
      */
     @Test
-    fun `P09 空参数接口的 query 以 & 开头`() {
+    fun `P09 空参数接口的 query 以 & 开头（已修，转为回归断言）`() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val seen = ArrayList<String>()
         server.createContext("/rank/list") { exchange ->
@@ -318,7 +319,10 @@ class Audit20261115ProbeTest {
             userField.set(auth.getField("INSTANCE").get(null), "U")
             KugouApi.ranks()
             assertEquals(1, seen.size)
-            assertTrue(seen[0].startsWith("&"), "实际 query：${seen[0]}")
+            // 2026-12-12 翻转：`KugouApi.buildUrl` 改成逐段拼接（业务参数 → token / userid → 时间戳），
+            // 不再无条件 `append("&token=…")`。空参数接口的 query 现在以 token 开头，没有前导 &。
+            // 上面的 KDoc 记的是修复前的缺陷本体。
+            assertEquals("token=T&userid=U", seen[0], "query 不应以 & 开头")
         } finally {
             tokenField.set(auth.getField("INSTANCE").get(null), null)
             userField.set(auth.getField("INSTANCE").get(null), null)
@@ -441,18 +445,39 @@ class Audit20261115ProbeTest {
  * P10 的子进程入口。
  *
  * 在**独立 JVM** 里复现「插件被重新启用后线程池已死」：先 `shutdown()`，
- * 再 `load` 一个新状态并等 600ms，然后打印状态与「回调是否执行」。
+ * 再 `load` 一个新状态，等它离开 Loading，然后打印状态与「回调是否执行」。
+ *
+ * 2026-12-13：把固定等待（`sleep(600)` 后打印 STATE、`sleep(300)` 后打印 CALLBACK）改成
+ * 「等到条件成立或超时」。机器上同时跑几路 Gradle 时，冷启动的子 JVM 600ms 内跑不完任务，
+ * 探针就在 `STATE=Loading` 或 `CALLBACK=false` 上假红（主线全量里连续两次、形态不同）。
+ * 断言的语义没变：线程池关闭后必须能重建，状态必须能离开 Loading、回调必须执行；
+ * 真不成立时会在上限（各 15 秒）之后如实打印并失败。
  */
 fun main() {
     // 已修（N18）：shutdown 后线程池会自动重建，状态必须能离开 Loading
     ApiExec.shutdown()
     val state = MutableAsyncState<Int>()
     state.load { 42 }
-    Thread.sleep(600)
-    println("STATE=" + state.value::class.simpleName)
+    val settled = awaitConditionUntil(15_000) { state.value !is Async.Loading }
+    println("STATE=" + state.value::class.simpleName + " SETTLED=$settled")
     var called = false
     ApiExec.run({ called = true }) { 1 }
-    Thread.sleep(300)
-    println("CALLBACK=$called")
+    val callback = awaitConditionUntil(15_000) { called }
+    println("CALLBACK=$callback")
     println("END")
+}
+
+/** 轮询等到 [condition] 成立；到 [timeoutMs] 还不成立就返回 false（不抛异常，由调用方如实打印）。 */
+private fun awaitConditionUntil(timeoutMs: Long, condition: () -> Boolean): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (!condition()) {
+        if (System.currentTimeMillis() >= deadline) return false
+        try {
+            Thread.sleep(20)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+    }
+    return true
 }
