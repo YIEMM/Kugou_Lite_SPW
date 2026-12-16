@@ -175,7 +175,9 @@ fun DiscoverPage() {
 
         val visible = config.visible
         if ("daily" in visible) {
-            daily.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
+            // 接口失败 ≠ 确实没有（2026-12-13，见 discoverSectionList）：失败进 Failure 分支，显示「加载失败 + 点击重试」，
+            // 以前折成空列表后整块消失，无提示无重试。
+            daily.load { discoverSectionList(DiscoverApi.dailyRecommend()) }
         }
         if ("discover" in visible) {
             if (discover.value is Async.Success) {
@@ -187,10 +189,10 @@ fun DiscoverPage() {
             }
         }
         if ("newSongs" in visible) {
-            newSongs.load { runCatching { DiscoverApi.newSongs() }.getOrDefault(emptyList()) }
+            newSongs.load { discoverSectionList(DiscoverApi.newSongs()) }
         }
         if ("newAlbums" in visible) {
-            newAlbums.load { runCatching { DiscoverApi.newAlbums() }.getOrDefault(emptyList()) }
+            newAlbums.load { discoverSectionList(DiscoverApi.newAlbums()) }
         }
         if ("fm" in visible) {
             // 捕获成局部变量：load 的 block 跑在后台线程，不读 Compose 状态

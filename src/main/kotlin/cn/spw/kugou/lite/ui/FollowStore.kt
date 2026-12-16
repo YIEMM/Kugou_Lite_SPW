@@ -1,6 +1,7 @@
 package cn.spw.kugou.lite.ui
 
 import cn.spw.kugou.lite.diag.Diag
+import cn.spw.kugou.lite.sidecar.replaceByMove
 import java.io.File
 import java.util.Properties
 
@@ -110,21 +111,31 @@ object FollowStore {
     }
 
     /**
-     * properties 原子落盘（N24）：先写 .part 再 rename。
+     * properties 原子落盘（N24）：先写 .part 再原子覆盖到目标。
      *
      * 进程在 `store` 中途被杀会留下半截 follow.properties，
      * 读取失败按空集合处理 —— 用户点过的关注全部丢失。
-     * rename 在同一目录内原子生效，读者要么看到完整的旧文件，要么看到完整的新文件。
+     * 覆盖是同目录内的一次改名，读者要么看到完整的旧文件，要么看到完整的新文件。
+     *
+     * 用 [replaceByMove] 而不是 `File.renameTo`（2026-12-12）：JDK 25 上 renameTo
+     * 覆盖已存在的目标一律失败，旧的「改名失败 → 删目标 → 再改名」等于每次保存
+     * 都先把这个文件删掉一次 —— 删掉之后改名再失败，关注记录就整个没了。
+     * 替换不了就让目标保持原样并报错（调用方 runCatching 记日志）。
      */
-    private fun atomicWriteProperties(target: File, props: Properties) {
+    internal fun atomicWriteProperties(
+        target: File,
+        props: Properties,
+        replace: (File, File) -> Boolean = ::replaceByMove,
+    ) {
         val part = File(target.parentFile, target.name + ".part")
-        part.outputStream().use { props.store(it, "Kugou Lite followed artists") }
-        if (!part.renameTo(target)) {
-            // rename 不能覆盖已存在文件时先删目标再改名（与 AudioCache.atomicWriteText 同模式）
-            target.delete()
-            if (!part.renameTo(target)) {
-                throw IllegalStateException("rename 失败：${part.name} -> ${target.name}")
-            }
+        try {
+            part.outputStream().use { props.store(it, "Kugou Lite followed artists") }
+            if (replace(part, target)) return
+            if (!target.exists() && part.renameTo(target)) return
+            throw IllegalStateException("改名失败：${part.name} -> ${target.name}（原文件保持不动）")
+        } catch (t: Throwable) {
+            runCatching { part.delete() }
+            throw t
         }
     }
 }

@@ -170,6 +170,20 @@ internal fun searchFooterReached(
     return footerY < rootHeightPx + slackPx
 }
 
+/**
+ * 翻页回包是否属于上一轮搜索（2026-12-12）。
+ *
+ * 翻页走裸 `ApiExec.run`，不像第一页那样有 `MutableAsyncState` 的代号保护。
+ * 成功分支原本自己比对关键词，**失败分支没有**：旧关键词的翻页失败在新关键词
+ * 搜索之后才到达，会把「加载失败，点击重试」安到新关键词头上，并且让新关键词的
+ * 自动翻页停住（错误非空时触发器直接返回）。
+ *
+ * 按轮次而不是按关键词比对：同一个关键词重新搜一遍，上一轮还在途的翻页同样作废
+ * （否则它的第 2 页会拼进新一轮的第 1 页后面，页码记账也跟着乱）。
+ */
+internal fun searchPageIsStale(requestGen: Int, currentGen: Int): Boolean =
+    requestGen != currentGen
+
 @Composable
 fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
     var keyword by remember { mutableStateOf("") }
@@ -190,9 +204,12 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
     var songFooterY by remember { mutableStateOf(Float.POSITIVE_INFINITY) }
     var songRetryTick by remember { mutableStateOf(0) }
     var songMergedTick by remember { mutableStateOf(0) } // 每次成功追加自增，驱动触发器重跑
+    // 单曲搜索的轮次：每次 resetSongPaging 自增。翻页回包凭它判断是否已过期（见 searchPageIsStale）
+    var songSearchGen by remember { mutableStateOf(0) }
 
     /** 新关键词提交时重置单曲分页状态（与 songState.reset() 配对调用）。 */
     fun resetSongPaging() {
+        songSearchGen++
         songPagesLoaded = 0
         songMoreLoading = false
         songMoreError = null
@@ -205,10 +222,10 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
      * 拉取单曲下一页并追加（footer 触发 / 失败重试共用）。
      *
      * 页码按「已请求页数 + 1」记账（searchNextPage），只在翻页请求成功后记账 ——
-     * 失败留在同一页等重试。防过期：dispatch 时捕获当前关键词，回调到达时
-     * 关键词已变（或 songState 已被 reset 置 Idle）则静默丢弃，避免旧词结果
-     * 混进新词列表（MutableAsyncState 的 generation 只护 load()，这里手工
-     * 走 ApiExec.run 必须自己防 BUG-13 同款竞争）。
+     * 失败留在同一页等重试。防过期：dispatch 时捕获当前搜索轮次，回调到达时
+     * 轮次已变（换了关键词，或同一关键词重新搜过）则整体作废 —— 成功、失败都不落地，
+     * 连 loading 标记也不碰（它此刻属于新一轮）。只比对关键词还不够：失败分支
+     * 此前没有比对，旧关键词的失败会把「点击重试」安到新关键词头上。
      */
     fun loadMoreSongs() {
         if (submitted.isBlank()) return
@@ -217,9 +234,12 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
         if (!searchHasMore(current.total, current.songs.size)) return
         val page = searchNextPage(songPagesLoaded)
         val query = submitted
+        val gen = songSearchGen
         songMoreLoading = true
         songMoreError = null
         ApiExec.run({ result ->
+            // 属于上一轮搜索：整体丢弃（见 searchPageIsStale）
+            if (searchPageIsStale(gen, songSearchGen)) return@run
             songMoreLoading = false
             result.fold(
                 onSuccess = { pageResult ->

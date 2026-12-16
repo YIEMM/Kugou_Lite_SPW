@@ -87,10 +87,19 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
  *
  * `/playlist/del` 成功后读缓存有 3–8 秒延迟（实测），立即回读会看到旧数据。
  * UI 先本地剔除再后台 [PlaylistManage.verifyGone] 轮询确认，失败才回滚提示。
+ *
+ * ## 2026-12-12 修订：失败 ≠ 空、删除后真的消失
+ *
+ * - 「我的歌单」第 1 页失败时改成 [KugouApi.userPlaylistsResult] 的 `failed` 分支：
+ *   给出「加载失败，点击重试」/ 登录引导。此前失败也是空列表，界面显示「暂无歌单」，
+ *   用户会以为账号里的歌单没了。
+ * - 删除成功后立刻从界面上剔除这一项（见 `locallyRemoved`）。旧实现在删除成功后
+ *   马上 `reload`：服务端读缓存延迟 3–8 秒、边车又把 2 分钟前的列表缓存着，
+ *   于是刚删的歌单原样回到网格里。现在回读确认之后再重拉一次对齐服务端。
  */
 @Composable
 fun PlaylistPage() {
-    val state = rememberAsyncState<List<Playlist>?>()
+    val state = rememberAsyncState<KugouApi.UserPlaylistsResult>()
     var reload by remember { mutableStateOf(0) }
     var filter by remember { mutableStateOf(0) }              // 0全部 1我喜欢 2自建 3收藏
     var creating by remember { mutableStateOf(false) }
@@ -99,21 +108,53 @@ fun PlaylistPage() {
     var notice by remember { mutableStateOf<String?>(null) }
     /** 等待二次确认删除的歌单 listid（null = 无待确认）。 */
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
+    /** 删除已受理、但服务端还没确认消失的歌单：先从界面上拿掉。 */
+    var locallyRemoved by remember { mutableStateOf(setOf<String>()) }
+    /**
+     * 「删除确认之后触发的那次重拉」正在路上。它拿到结果时以服务端为准，解除本地剔除
+     * （见 [locallyRemovedAfterReload]）—— 名单以前从不清空，删除其实没生效的歌单在本次打开期间
+     * 再也找不到了，想再删一次都没处点。
+     */
+    var unhideOnFresh by remember { mutableStateOf(false) }
+    /**
+     * 回读确认线程还在跑的 listid。别的删除触发的重拉拿到结果时，这些不能被解除
+     * （见 [locallyRemovedAfterReload]）。
+     * 用并发集合而不是 Compose 状态：删除回包（线程池）往里加、确认线程往外删，两边会同时写；
+     * 它只在处理重拉结果时被读，不需要触发重组。
+     */
+    val awaitingVerify = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
+    /** 最近一次成功拿到的结果：重拉期间继续显示它，列表不会闪成「正在加载」。 */
+    var lastGood by remember { mutableStateOf<KugouApi.UserPlaylistsResult?>(null) }
 
-    LaunchedEffect(reload) { state.load { KugouApi.userPlaylists() } }
+    LaunchedEffect(state.value) {
+        val fresh = (state.value as? Async.Success)?.value ?: return@LaunchedEffect
+        lastGood = fresh
+        // 每次拿到结果都走到这里（重拉会先经过 Loading，所以前后两份结果相同也会触发）
+        locallyRemoved = locallyRemovedAfterReload(
+            locallyRemoved, freshResultArrived = true, unhideOnFresh = unhideOnFresh, awaitingVerify = awaitingVerify,
+        )
+        unhideOnFresh = false
+    }
+    LaunchedEffect(reload) { state.load { KugouApi.userPlaylistsResult() } }
 
     Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        when (val s = state.value) {
-            is Async.Idle, is Async.Loading -> StatusBlock("正在加载…")
-            is Async.Failure -> StatusBlock("加载失败：${s.message}")
-            is Async.Success -> {
-                val list = s.value
+        val s = state.value
+        // 重拉期间（或重拉失败）退回上一次的结果，不把已有列表换成整页「正在加载」
+        val result = (s as? Async.Success)?.value ?: lastGood
+        when (result) {
+            null -> when (s) {
+                is Async.Failure -> StatusBlock("加载失败：${s.message}，点击重试", onRetry = { reload++ })
+                else -> StatusBlock("正在加载…")
+            }
+            else -> {
+                // 本地已剔除的（删除已受理、尚未回读确认）不再显示
+                val list = result.playlists.filterNot { it.listId in locallyRemoved }
                 when {
-                    list == null -> StatusBlock(
-                        if (KugouApi.lastNeedsLogin) "需要登录酷狗账号（token 可能已过期）"
-                        else "加载失败：${KugouApi.lastError ?: "未知错误"}",
+                    result.failed && list.isEmpty() -> StatusBlock(
+                        if (KugouApi.lastNeedsLogin) "需要登录酷狗账号（token 可能已过期），点击重试"
+                        else "加载失败：${KugouApi.lastError ?: "未知错误"}，点击重试",
+                        onRetry = { reload++ },
                     )
-                    list.isEmpty() -> StatusBlock("暂无歌单")
                     else -> {
                         // 系统歌单（我喜欢 listid=2 / 默认收藏 listid=1）
                         val system = list.filter { it.isFavorites || it.listId == "1" }
@@ -198,6 +239,17 @@ fun PlaylistPage() {
                             )
                         }
 
+                        // 重拉失败但手里还有上一次的结果：照常显示，并说明这是旧数据
+                        if (result.failed) {
+                            Text3(
+                                text = "列表刷新失败（${KugouApi.lastError ?: "网络异常"}），显示的是上一次的结果，点击重试",
+                                color = KugouTheme.colors.muted,
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .clickable { reload++ },
+                            )
+                        }
+
                         // ------------------------------------------- 分组网格
                         val shown: List<Playlist> = when (filter) {
                             1 -> system
@@ -259,18 +311,31 @@ fun PlaylistPage() {
                                                                                 pendingDeleteId = null
                                                                                 notice = when {
                                                                                     !ok && KugouApi.lastNeedsLogin -> "请先登录"
-                                                                                    !ok -> "删除失败"
+                                                                                    !ok -> "删除失败：${KugouApi.lastError ?: "未知原因"}"
                                                                                     else -> "已删除「$nm」"
                                                                                 }
                                                                                 if (ok) {
-                                                                                    reload++
+                                                                                    // 先本地剔除：服务端读缓存有 3–8 秒延迟，马上重拉会把它又拉回来
+                                                                                    locallyRemoved = locallyRemoved + id
+                                                                                    awaitingVerify.add(id)
                                                                                     // 后台确认消失（读缓存延迟）。
                                                                                     // 注意：Sleep 在独立线程做，不占 ApiExec 池。
                                                                                     Thread {
-                                                                                        val gone = PlaylistManage.verifyGone(id)
-                                                                                        if (!gone) {
-                                                                                            notice = "「$nm」可能仍在服务端，请刷新确认"
+                                                                                        try {
+                                                                                            val gone = PlaylistManage.verifyGone(id)
+                                                                                            if (!gone) {
+                                                                                                notice = "「$nm」服务端尚未确认删除，请稍后刷新确认"
+                                                                                            }
+                                                                                        } finally {
+                                                                                            // 先移出「确认中」再触发重拉：这次重拉的结果只代表这个歌单的确认，
+                                                                                            // 名单里别的还在确认中的歌单要靠这个标记继续剔除。
+                                                                                            awaitingVerify.remove(id)
                                                                                         }
+                                                                                        // 无论确认与否，最后都按服务端重拉一次（已标记绕过边车缓存），
+                                                                                        // 让列表回到真实状态。这次重拉拿到结果后解除本地剔除：
+                                                                                        // 服务端还留着它，就让它重新出现（见 locallyRemovedAfterReload）
+                                                                                        unhideOnFresh = true
+                                                                                        reload++
                                                                                     }.apply { isDaemon = true }.start()
                                                                                 }
                                                                             }) {
@@ -387,10 +452,19 @@ private fun InlineField(
     )
 }
 
-/** 一段状态提示（加载中/失败/空）。 */
+/**
+ * 一段状态提示（加载中/失败/空）。给了 [onRetry] 时整张卡可点，文案应自带「点击重试」。
+ *
+ * 失败态必须有重试入口：以前只显示一行「加载失败」，用户只能退出页面再进来。
+ */
 @Composable
-private fun StatusBlock(text: String) {
-    SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+private fun StatusBlock(text: String, onRetry: (() -> Unit)? = null) {
+    SaltCard(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .let { if (onRetry != null) it.clickable { onRetry() } else it },
+    ) {
         Box(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
             contentAlignment = Alignment.CenterStart,
@@ -634,26 +708,29 @@ internal fun playSongsFromQueue(
                 val cached = AudioCache.localFileOrNull(song)
                 if (cached != null) {
                     Diag.info("[page] 取流失败但命中本地缓存，直接播放「${song.title}」")
-                    val okLocal = PlaybackBridge.playQueue(
-                        queue, index, { s -> KugouApi.streamUrl(s) }, cached,
-                    )
-                    if (!okLocal) {
-                        // 本地文件已就绪，不需要真实流地址
-                        PlaybackBridge.play(
-                            song,
-                            cn.spw.kugou.lite.sidecar.StreamInfo(
-                                url = "",
-                                backupUrls = emptyList(),
-                                bitRate = 0,
-                                fileSize = 0,
-                                extName = "mp3",
-                                durationSec = 0,
-                            ),
-                            cached,
+                    // duringPick：建队到登记之间监听不碰点选的那首（见 TrackWatcher.duringPick）
+                    TrackWatcher.duringPick(pickedTrackId) {
+                        val okLocal = PlaybackBridge.playQueue(
+                            queue, index, { s -> KugouApi.streamUrl(s) }, cached,
                         )
+                        if (!okLocal) {
+                            // 本地文件已就绪，不需要真实流地址
+                            PlaybackBridge.play(
+                                song,
+                                cn.spw.kugou.lite.sidecar.StreamInfo(
+                                    url = "",
+                                    backupUrls = emptyList(),
+                                    bitRate = 0,
+                                    fileSize = 0,
+                                    extName = "mp3",
+                                    durationSec = 0,
+                                ),
+                                cached,
+                            )
+                        }
+                        TrackWatcher.updateQueue(queue, index, needMore)
+                        TrackWatcher.start()
                     }
-                    TrackWatcher.updateQueue(queue, index, needMore)
-                    TrackWatcher.start()
                     return@run
                 }
 
@@ -686,14 +763,17 @@ internal fun playSongsFromQueue(
                 )
             }
 
-            val ok = PlaybackBridge.playQueue(queue, index, { s -> KugouApi.streamUrl(s) }, local)
-            if (!ok) {
-                Diag.warn("[page] 建立队列失败，回退单曲播放")
-                PlaybackBridge.play(song, stream, local)
+            // duringPick：建队到登记之间监听不碰点选的那首（见 TrackWatcher.duringPick）
+            TrackWatcher.duringPick(pickedTrackId) {
+                val ok = PlaybackBridge.playQueue(queue, index, { s -> KugouApi.streamUrl(s) }, local)
+                if (!ok) {
+                    Diag.warn("[page] 建立队列失败，回退单曲播放")
+                    PlaybackBridge.play(song, stream, local)
+                }
+                // 登记队列并启动切歌监听（带续拉回调：队列快播完时自动拉下一批）
+                TrackWatcher.updateQueue(queue, index, needMore)
+                TrackWatcher.start()
             }
-            // 登记队列并启动切歌监听（带续拉回调：队列快播完时自动拉下一批）
-            TrackWatcher.updateQueue(queue, index, needMore)
-            TrackWatcher.start()
         } finally {
             // 不论成败、从哪个出口离开，都把这首歌交回给轮询
             cn.spw.kugou.lite.host.BufferIndicator.end(pickedTrackId)

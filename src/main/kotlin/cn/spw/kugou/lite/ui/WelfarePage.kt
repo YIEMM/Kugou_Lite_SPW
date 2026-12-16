@@ -92,11 +92,15 @@ fun WelfarePage() {
     var busiVipList by remember { mutableStateOf<Any?>(null) }
     LaunchedEffect(Unit) {
         if (!AuthStore.isLoggedIn) return@LaunchedEffect
-        val json = KugouApi.getRaw("/user/vip/detail") ?: return@LaunchedEffect
-        // MD3 KugouUserVipDetail.fromJson 同款容错：data 缺失时从根节点取
-        busiVipList = JsonLite.dig(json, "data", "busi_vip")
-            ?: JsonLite.asObject(json)?.get("busi_vip")
-        Diag.info("[welfare] vip/detail busi_vip=${busiVipList != null}")
+        // getRaw 是阻塞 HTTP：不能在界面线程的效果协程里直接调（2026-12-13）—— 请求期间整个
+        // 宿主界面卡住不动，网络慢时要等到超时。交给 ApiExec 的后台线程，结果回来再写状态。
+        ApiExec.run(onResult = { res ->
+            val json = res.getOrNull() ?: return@run
+            // MD3 KugouUserVipDetail.fromJson 同款容错：data 缺失时从根节点取
+            busiVipList = JsonLite.dig(json, "data", "busi_vip")
+                ?: JsonLite.asObject(json)?.get("busi_vip")
+            Diag.info("[welfare] vip/detail busi_vip=${busiVipList != null}")
+        }) { KugouApi.getRaw("/user/vip/detail") }
     }
 
     /** 签到块（签到按钮与验证成功后的自动重试共用）。 */

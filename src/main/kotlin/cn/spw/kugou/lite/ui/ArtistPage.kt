@@ -59,7 +59,8 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
  *    追加只写 [hotSongs]。否则每翻一页都把状态打回 Loading，整块内容会
  *    闪一下、滚动位置也归零。
  * 2. **失败保留已加载部分**。追加失败只记一条 `hotLoadError`，不清空列表
- *    —— 用户至少还能听/看前面拿到的。诊断信息走 [Diag]（R22）。
+ *    —— 用户至少还能听/看前面拿到的；失败的页不算翻过，页脚那条提示
+ *    同时是重试入口（2026-12-13，见 [artistMoreFailedHint]）。诊断信息走 [Diag]（R22）。
  * 3. **有页上限**（[ARTIST_MAX_PAGES]）。头部歌手 1000+ 首，无上限地连发
  *    请求会触发酷狗频控（详情页已有实测教训），反而把本来能用的页面拖死。
  */
@@ -132,6 +133,9 @@ fun ArtistPage() {
             return
         }
         hotLoadingMore = true
+        // 发请求前清掉上一轮的失败提示（重试入口就是那条提示，见 artistMoreFailedHint）：
+        // 否则重试成功后页脚还写着「后续加载失败」。
+        hotLoadError = null
         ApiExec.run(onResult = { res ->
             // 页面已经切到别的歌手：这批结果作废，不能写进新歌手的列表
             if (PageNav.artistId != artistId) return@run
@@ -140,7 +144,12 @@ fun ArtistPage() {
                 // 失败**保留已加载部分**（R22）：只记诊断 + 一条轻提示，不清空列表
                 val msg = res.exceptionOrNull()?.message ?: "网络请求失败"
                 hotLoadError = msg
-                hotHasMore = false
+                // 失败的页不算「翻过」（2026-12-13，与详情页同一条规则，见 detailPageAfterFailedMore）：
+                // 页码不动、hasMore 保持真 —— 页脚的失败提示就是重试入口，点下去请求的还是第 next 页。
+                // 以前这里把 hasMore 清掉，列表停在半截，只能退出重进。
+                // 不会自动重试：这里直接 return，不再调 requestNextHotPage；首屏的 LaunchedEffect
+                // 也不以 hotHasMore 为 key。
+                hotHasMore = detailPageAfterFailedMore(pageBeforeRequest = next - 1).hasMore
                 hotLoadingMore = false
                 Diag.warn("[artist] 热门歌曲第 $next 页失败，保留已加载 ${hotSongs.size} 首：$msg")
                 return@run
@@ -188,13 +197,17 @@ fun ArtistPage() {
             return
         }
         albumLoadingMore = true
+        // 同上：发请求前清掉上一轮的失败提示
+        albumLoadError = null
         ApiExec.run(onResult = { res ->
             if (PageNav.artistId != artistId) return@run
             val page = res.getOrNull()
-            if (res.isFailure || page == null) {
+            // page.failed：接口失败回的是 failed=true 的空页，不是「这一页到底」（AlbumPage 2026-12-13 起带该标记）
+            if (res.isFailure || page == null || page.failed) {
                 val msg = res.exceptionOrNull()?.message ?: "网络请求失败"
                 albumLoadError = msg
-                albumHasMore = false
+                // 失败的页不算「翻过」（2026-12-13，同热门歌曲）：页码不动、hasMore 保持真，页脚提示即重试入口。
+                albumHasMore = detailPageAfterFailedMore(pageBeforeRequest = next - 1).hasMore
                 albumLoadingMore = false
                 Diag.warn("[artist] 专辑第 $next 页失败，保留已加载 ${albumItems.size} 张：$msg")
                 return@run
@@ -228,6 +241,9 @@ fun ArtistPage() {
         val s = hotState.value
         if (s !is Async.Success) return@LaunchedEffect
         val page = s.value
+        // 接口失败（没登录 / 网络异常 / 风控）回的是 failed=true 的空页，不是「没有歌」（2026-12-13）：
+        // 不回填、不启动续拉，界面由 artistSectionState 还原成失败态。
+        if (page.failed) return@LaunchedEffect
         // 走到这里一定是「请求成功」——失败是 Failure 态，不会进 Success。
         // 所以空列表就是该歌手确实没歌。
         hotSongs = page.songs
@@ -245,6 +261,9 @@ fun ArtistPage() {
         val s = albumState.value
         if (s !is Async.Success) return@LaunchedEffect
         val page = s.value
+        // 接口失败回的是 failed=true 的空页，不是「没有专辑」（2026-12-13）：不回填、不启动续拉，
+        // 界面由 artistSectionState 还原成失败态。
+        if (page.failed) return@LaunchedEffect
         albumItems = page.items
         albumTotal = page.total
         albumPage = 1
@@ -331,21 +350,28 @@ fun ArtistPage() {
 
                 when (tab) {
                     0 -> HotSongs(
-                        state = hotState.value,
+                        // failed=true 的空页还原成失败态：否则会显示「该歌手暂无歌曲」
+                        state = artistSectionState(hotState.value) { it.failed },
                         songs = hotSongs,
+                        hasMore = hotHasMore,
                         loadingMore = hotLoadingMore,
                         remaining = artistRemainingHint(hotSongs.size, hotTotal.takeIf { it > 0 }),
                         capped = hotCapped,
                         loadError = hotLoadError,
                         showAlbum = showAlbum,
+                        // 续拉失败的页脚就是重试入口（失败不算翻过，请求的还是刚才那一页）
+                        onRetry = { requestNextHotPage() },
                     )
                     1 -> Albums(
-                        state = albumState.value,
+                        // 同热门歌曲：failed=true 的空页还原成失败态，否则会显示「该歌手暂无专辑」
+                        state = artistSectionState(albumState.value) { it.failed },
                         items = albumItems,
+                        hasMore = albumHasMore,
                         loadingMore = albumLoadingMore,
                         remaining = artistRemainingHint(albumItems.size, albumTotal.takeIf { it > 0 }),
                         capped = albumCapped,
                         loadError = albumLoadError,
+                        onRetry = { requestNextAlbumPage() },
                     )
                     else -> Info(detail)
                 }
@@ -379,11 +405,14 @@ private fun HeroChip(label: String, onClick: () -> Unit) {
 private fun HotSongs(
     state: Async<KugouApi.ArtistSongPage>,
     songs: List<Song>,
+    /** 续拉失败之后是否还算有下一页（失败不算翻过时为真，页脚提示才是重试入口）。 */
+    hasMore: Boolean,
     loadingMore: Boolean,
     remaining: Int?,
     capped: Boolean,
     loadError: String?,
     showAlbum: Boolean,
+    onRetry: () -> Unit,
 ) {
     when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
@@ -424,6 +453,8 @@ private fun HotSongs(
                     loadError = loadError,
                     loaded = list.size,
                     unit = "首",
+                    hasMore = hasMore,
+                    onRetry = onRetry,
                 )
             }
         }
@@ -435,10 +466,13 @@ private fun HotSongs(
 private fun Albums(
     state: Async<ExploreApi.AlbumPage>,
     items: List<AlbumBrief>,
+    /** 同 [HotSongs.hasMore]。 */
+    hasMore: Boolean,
     loadingMore: Boolean,
     remaining: Int?,
     capped: Boolean,
     loadError: String?,
+    onRetry: () -> Unit,
 ) {
     when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
@@ -472,6 +506,8 @@ private fun Albums(
                     loadError = loadError,
                     loaded = list.size,
                     unit = "张",
+                    hasMore = hasMore,
+                    onRetry = onRetry,
                 )
             }
         }
@@ -483,6 +519,11 @@ private fun Albums(
  *
  * 只做**轻提示**，不占位、不遮内容：追加是后台行为，不该打断浏览。
  * 失败时保留「已加载 N」，让用户知道前面的是好的（R22）。
+ *
+ * 失败提示在「还有下一页」时同时是重试入口（2026-12-13，见 [artistMoreFailedHint]）。
+ *
+ * @param hasMore 失败之后是否还算有下一页；为假时失败提示不可点
+ * @param onRetry 点击失败提示时的回调（重新请求刚才失败的那一页）
  */
 @Composable
 private fun PagingFooter(
@@ -492,9 +533,21 @@ private fun PagingFooter(
     loadError: String?,
     loaded: Int,
     unit: String,
+    hasMore: Boolean,
+    onRetry: () -> Unit,
 ) {
+    if (loadError != null) {
+        // 文案与「能不能点」由同一个 hasMore 决定：没承诺「点击重试」就不会响应点击。
+        Text3(
+            text = artistMoreFailedHint(loaded, unit, loadError, hasMore),
+            color = if (hasMore) KugouTheme.colors.text else KugouTheme.colors.muted,
+            modifier = Modifier
+                .clickable(enabled = hasMore) { onRetry() }
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+        return
+    }
     val text = when {
-        loadError != null -> "已加载 $loaded $unit，后续加载失败：$loadError"
         loadingMore && remaining != null && remaining > 0 -> "正在加载剩余 $remaining $unit…"
         loadingMore -> "正在加载更多…"
         capped -> "已加载 $loaded $unit（已达上限，可能未拉全）"

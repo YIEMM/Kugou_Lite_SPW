@@ -32,7 +32,6 @@ import cn.spw.kugou.lite.sidecar.ExploreApi
 import cn.spw.kugou.lite.sidecar.KugouApi
 import cn.spw.kugou.lite.sidecar.SquareApi
 import cn.spw.kugou.lite.sidecar.SquarePlaylist
-import cn.spw.kugou.lite.sidecar.SquareTagGroup
 import cn.spw.kugou.lite.sidecar.rememberAsyncState
 
 /**
@@ -45,13 +44,20 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
  * - 歌单：`/top/playlist?module_id=2&category_id=&page=&pagesize=`
  *   → `special_list[]` + `has_next`；「加载更多」用底部按钮追加（不做无限滚动）。
  *
+ * ## 失败与迟到响应（2026-12-12）
+ *
+ * - 请求失败显示「加载失败，点击重试」，不再冒充「这个分类暂时没有歌单」；
+ *   「加载更多」失败只在这一行提示，列表与按钮保留；
+ * - 每次重拉第一页换一个令牌，「加载更多」的回包令牌不符就丢弃
+ *   （见 [squareLoadMoreApplies]）。
+ *
  * ## 为什么不用 /sheet/…
  *
  * `/sheet/…` 实测是**曲谱广场**接口（返回 AI 弹唱谱），与歌单无关 —— 裁决见附录。
  */
 @Composable
 fun SquarePage() {
-    val tagsState = rememberAsyncState<List<SquareTagGroup>>()
+    val tagsState = rememberAsyncState<SquareApi.TagsPage>()
     val listState = rememberAsyncState<SquareApi.SquarePage>()
     var tab by remember { mutableStateOf(0) }                 // 0=精选，1..=各父分组
     var activeTag by remember { mutableStateOf("0") }         // 当前 category_id
@@ -59,16 +65,29 @@ fun SquarePage() {
     var loaded by remember { mutableStateOf(ArrayList<SquarePlaylist>()) }
     var hasNext by remember { mutableStateOf(true) }
     var loadingMore by remember { mutableStateOf(false) }
+    /** 「加载更多」这一行的失败提示（null = 没有失败）；重拉第一页或重试成功时清掉。 */
+    var moreError by remember { mutableStateOf<String?>(null) }
+    /**
+     * 列表令牌：每次重拉第一页自增。「加载更多」的回包带着发出时的令牌回来，
+     * 对不上就说明列表已经不是当时那个了（见 [squareLoadMoreApplies]）。
+     */
+    var listToken by remember { mutableStateOf(0) }
+    /** 分类标签的重试计数：点「重试」时自增以重发请求。 */
+    var tagsReload by remember { mutableStateOf(0) }
 
-    LaunchedEffect(Unit) { tagsState.load { SquareApi.tags() } }
+    LaunchedEffect(tagsReload) { tagsState.load { SquareApi.tagsPage() } }
 
-    val groups = (tagsState.value as? Async.Success)?.value.orEmpty()
+    val tagsPage = (tagsState.value as? Async.Success)?.value
+    val groups = tagsPage?.groups.orEmpty()
     val tabs = listOf("精选") + groups.take(5).map { it.name }
 
     fun reload() {
         page = 1
         loaded = ArrayList()
         hasNext = true
+        loadingMore = false
+        moreError = null
+        listToken++
         listState.load { SquareApi.playlists(categoryId = activeTag, page = 1) }
     }
 
@@ -84,6 +103,38 @@ fun SquarePage() {
         }
     }
 
+    /** 「加载更多」：追加下一页（底部按钮与失败提示行共用）。 */
+    fun loadMore() {
+        if (loadingMore) return
+        loadingMore = true
+        moreError = null
+        val next = page + 1
+        // 发出时的令牌：回包回来时列表若已重拉（切 Tab / 重试），这次结果作废
+        val token = listToken
+        ApiExec.run(onResult = { res ->
+            // 已不是当时那个列表：丢弃，不碰 page / loaded / loadingMore
+            if (!squareLoadMoreApplies(token, listToken)) return@run
+            loadingMore = false
+            res.fold(
+                onSuccess = { r ->
+                    if (r.failed) {
+                        // 失败不是「到底了」：列表与按钮都留着，只提示这一行
+                        moreError = "加载失败：${KugouApi.lastError ?: "网络异常"}，点击重试"
+                        Diag.warn("square", "广场第 $next 页加载失败：${KugouApi.lastError}")
+                    } else {
+                        page = next
+                        loaded = ArrayList(appendSquarePage(loaded, r))
+                        hasNext = r.hasNext
+                    }
+                },
+                onFailure = { e ->
+                    moreError = "加载失败：${e.message ?: "网络异常"}，点击重试"
+                    Diag.warn("square", "广场第 $next 页加载异常：${e.message}")
+                },
+            )
+        }) { SquareApi.playlists(categoryId = activeTag, page = next) }
+    }
+
     // 外层由 KugouLitePage 的 SubPage 提供宿主原生页框（标题 + 返回），
     // 这里不要再套 SaltScreen（双层会双标题栏，且内层返回键会退出整个插件页）。
     Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
@@ -92,6 +143,15 @@ fun SquarePage() {
                     tab = idx
                     activeTag = if (idx == 0) "0" else groups.getOrNull(idx - 1)?.tagId ?: "0"
                 })
+            } else if (tagsPage?.failed == true) {
+                // 标签没拿到 ≠ 没有标签：留一句可点的提示，页面只剩「精选」时用户才知道少了什么
+                Text3(
+                    text = "分类标签加载失败，点击重试",
+                    color = KugouTheme.colors.muted,
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .clickable { tagsReload++ },
+                )
             }
 
             // 子标签 chips（当前父分组的 son[]）
@@ -110,7 +170,9 @@ fun SquarePage() {
 
             when (val s = listState.value) {
                 is Async.Idle, is Async.Loading -> if (loaded.isEmpty()) StatusCardSimple("正在加载…")
-                is Async.Failure -> StatusCardSimple("加载失败：${s.message}")
+                is Async.Failure -> if (loaded.isEmpty()) {
+                    StatusCardSimple("加载失败：${s.message}，点击重试", onRetry = { reload() })
+                }
                 is Async.Success -> Unit
             }
 
@@ -143,22 +205,24 @@ fun SquarePage() {
                         Text3(
                             text = if (loadingMore) "加载中…" else "加载更多",
                             color = if (loadingMore) KugouTheme.colors.faint else KugouTheme.colors.text,
-                            modifier = Modifier.clickable(enabled = !loadingMore) {
-                                loadingMore = true
-                                val next = page + 1
-                                ApiExec.run(onResult = { res ->
-                                    val r = res.getOrNull()
-                                    if (r != null) {
-                                        page = next
-                                        loaded = ArrayList(loaded + r.items)
-                                        hasNext = r.hasNext
-                                    }
-                                    loadingMore = false
-                                }) { SquareApi.playlists(categoryId = activeTag, page = next) }
-                            },
+                            modifier = Modifier.clickable(enabled = !loadingMore) { loadMore() },
                         )
                     }
                 }
+
+                moreError?.let { err ->
+                    Text3(
+                        text = err,
+                        color = KugouTheme.colors.muted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .clickable(enabled = !loadingMore) { loadMore() },
+                    )
+                }
+            } else if ((listState.value as? Async.Success)?.value?.failed == true) {
+                // 请求没成功 ≠ 这个分类没有歌单
+                StatusCardSimple("加载失败，点击重试", onRetry = { reload() })
             } else if (listState.value is Async.Success) {
                 StatusCardSimple("这个分类暂时没有歌单")
             }
@@ -406,10 +470,18 @@ private fun TagChip(label: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
-/** 简单状态卡（本文件内部用，避免依赖 BrowsePages 的私有实现）。 */
+/**
+ * 简单状态卡（本文件内部用，避免依赖 BrowsePages 的私有实现）。
+ * 给了 [onRetry] 时整张卡可点（文案自带「点击重试」）。
+ */
 @Composable
-private fun StatusCardSimple(text: String) {
-    SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+private fun StatusCardSimple(text: String, onRetry: (() -> Unit)? = null) {
+    SaltCard(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .let { if (onRetry != null) it.clickable { onRetry() } else it },
+    ) {
         Box(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 20.dp),
             contentAlignment = Alignment.CenterStart,

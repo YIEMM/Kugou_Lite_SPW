@@ -235,11 +235,11 @@ object DiscoverApi {
      *
      * 需要登录态：未登录时上游返回 `errcode 20028`，[KugouApi.lastNeedsLogin]
      * 会被置位，界面据此显示「去登录」。
+     *
+     * @return 无响应时 [SectionResult.failed]（**不是空列表**）；未登录时 [SectionResult.needsLogin] 置位
      */
-    fun dailyRecommend(): List<Song> {
-        val json = KugouApi.getRaw("/everyday/recommend") ?: return emptyList()
-        return parseSongList(json, "song_list")
-    }
+    fun dailyRecommend(): SectionResult<Song> =
+        requestSection("/everyday/recommend") { parseSongList(it, "song_list") }
 
     /** 刷歌推荐（`/recommend/songs`）。 */
     fun refreshRecommend(): List<Song> {
@@ -312,26 +312,83 @@ object DiscoverApi {
     internal fun discoverPlayNumAfter(current: Int, added: Int): Int =
         current + added
 
-    /** 新歌速递（`/top/song`，按 `rank_id=21608` 取第一页）。 */
-    fun newSongs(): List<Song> {
-        val json = KugouApi.getRaw(
+    /**
+     * 新歌速递（`/top/song`，按 `rank_id=21608` 取第一页）。
+     *
+     * @return 无响应时 [SectionResult.failed]（**不是空列表**）
+     */
+    fun newSongs(): SectionResult<Song> =
+        requestSection(
             "/top/song",
             mapOf(
                 "page" to "1",
                 "pagesize" to "30",
                 "type" to TOP_SONG_RANK_ID,
             ),
-        ) ?: return emptyList()
-        return parseTopSong(json)
-    }
+            ::parseTopSong,
+        )
 
-    /** 新碟上架（`/top/album`，四个语种桶各 3 张）。 */
-    fun newAlbums(): List<AlbumBrief> {
-        val json = KugouApi.getRaw(
+    /**
+     * 新碟上架（`/top/album`，四个语种桶各 3 张）。
+     *
+     * @return 无响应时 [SectionResult.failed]（**不是空列表**）
+     */
+    fun newAlbums(): SectionResult<AlbumBrief> =
+        requestSection(
             "/top/album",
             mapOf("page" to "1", "pagesize" to "30"),
-        ) ?: return emptyList()
-        return parseTopAlbum(json)
+            ::parseTopAlbum,
+        )
+
+    /**
+     * 发现页区块的一次请求结果。
+     *
+     * [failed] = 这次请求根本没成功（网络 / 边车 / 风控 / 未登录），**不是「确实没有」**。
+     * 「确实没有」要折叠整块，失败要提示并允许重试 —— 两者不能混；口径同
+     * `KugouApi.SongPage.failed` 与 `ExploreApi.HistoryPage.failed`。
+     *
+     * @param error 失败原因（请求现场取自 [KugouApi.lastError]）；成功时为 null
+     * @param needsLogin 失败原因是未登录 / 登录态失效（请求现场取自 [KugouApi.lastNeedsLogin]）
+     */
+    data class SectionResult<T>(
+        val items: List<T>,
+        val failed: Boolean = false,
+        val error: String? = null,
+        val needsLogin: Boolean = false,
+    )
+
+    /**
+     * 区块请求的回包 → 结果（纯函数，带单测）。
+     *
+     * ## 为什么 root == null 要算失败而不是空（2026-12-13）
+     *
+     * [KugouApi.getRaw] 无响应时返回 null。以前每日推荐 / 新歌速递 / 新碟上架直接
+     * `?: return emptyList()`，界面拿到的是「成功的空列表」，于是把整块折叠 ——
+     * 一次网络抖动看起来和「确实没有内容」一模一样，既没有提示也没有重试入口。
+     *
+     * @param root 回包 JSON 树；null = 无响应
+     * @param error 请求现场读到的失败原因，只回写进失败结果
+     * @param needsLogin 请求现场读到的「是不是未登录」，只回写进失败结果
+     */
+    internal fun <T> sectionResult(
+        root: Any?,
+        error: String?,
+        needsLogin: Boolean,
+        parse: (Any?) -> List<T>,
+    ): SectionResult<T> =
+        if (root == null) SectionResult(emptyList(), failed = true, error = error, needsLogin = needsLogin)
+        else SectionResult(parse(root))
+
+    /**
+     * 发一次区块请求并整理成 [SectionResult]；无响应时在请求现场记日志（R22，原因经脱敏）。
+     * [sectionResult] 是纯的，读全局 [KugouApi.lastError] / [KugouApi.lastNeedsLogin] 只在这里做。
+     */
+    private fun <T> requestSection(path: String, params: Map<String, String> = emptyMap(), parse: (Any?) -> List<T>): SectionResult<T> {
+        val root = KugouApi.getRaw(path, params)
+        if (root == null) {
+            Diag.warn(TAG, "区块 $path 请求无响应：${KugouApi.redactForLog(KugouApi.lastError ?: "未知原因")}")
+        }
+        return sectionResult(root, KugouApi.lastError, KugouApi.lastNeedsLogin, parse)
     }
 
     /**

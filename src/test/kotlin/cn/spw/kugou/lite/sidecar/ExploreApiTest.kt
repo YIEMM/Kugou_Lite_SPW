@@ -215,6 +215,34 @@ class ExploreApiTest {
         assertEquals("Hana、初音ミク", page.items[0].artist)
     }
 
+    // ------------------------------------------------------------ 歌手专辑：失败 ≠ 空页（2026-12-13）
+
+    @Test
+    fun `歌手专辑解析_无响应是失败页不是空页`() {
+        // 以前无响应回 failed=false 的空页，歌手页「专辑」首屏接口失败被显示成「该歌手暂无专辑」。
+        val failed = ExploreApi.parseArtistAlbums(null)
+        assertTrue(failed.failed)
+        assertTrue(failed.items.isEmpty())
+    }
+
+    @Test
+    fun `歌手专辑解析_成功但为空不是失败`() {
+        val empty = ExploreApi.parseArtistAlbums(JsonLite.parse("""{"total":0,"error_code":0,"data":[]}"""))
+        assertFalse(empty.failed)
+        assertTrue(empty.items.isEmpty())
+    }
+
+    @Test
+    fun `歌手专辑解析_成功带内容时不是失败`() {
+        val root = JsonLite.parse(
+            """{"total":1,"error_code":0,"data":[
+                {"album_name":"Blue","author_name":"Hana","sizable_cover":"http://imge.kugou.com/stdmusic/{size}/x.jpg"}]}""",
+        )
+        val page = ExploreApi.parseArtistAlbums(root)
+        assertFalse(page.failed)
+        assertEquals(1, page.items.size)
+    }
+
     // ------------------------------------------------------------ 每日推荐历史 / 风格推荐
 
     @Test

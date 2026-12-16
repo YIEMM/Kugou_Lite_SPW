@@ -2,6 +2,8 @@ package cn.spw.kugou.lite.sidecar
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -79,6 +81,66 @@ class DiscoverApiTest {
     fun `异常响应返回空列表`() {
         assertTrue(DiscoverApi.parseSongList(null, "song_list").isEmpty())
         assertTrue(DiscoverApi.parseHomeDiscover(JsonLite.parse("""{"data":{}}""")).isEmpty())
+    }
+
+    // ------------------------------------------------------------ 区块请求：失败 ≠ 空列表（2026-12-13）
+
+    @Test
+    fun `区块请求_无响应是失败并带出原因`() {
+        // 以前每日推荐 / 新歌速递 / 新碟上架请求失败回空列表，发现页整块折叠、无提示无重试。
+        val result = DiscoverApi.sectionResult(null, error = "网络异常", needsLogin = false) { emptyList<Song>() }
+        assertTrue(result.failed)
+        assertTrue(result.items.isEmpty())
+        assertEquals("网络异常", result.error)
+        assertFalse(result.needsLogin)
+    }
+
+    @Test
+    fun `区块请求_无响应且未登录：带出登录态`() {
+        val result = DiscoverApi.sectionResult(null, error = "需要登录酷狗账号", needsLogin = true) { emptyList<Song>() }
+        assertTrue(result.failed)
+        assertTrue(result.needsLogin)
+        assertEquals("需要登录酷狗账号", result.error)
+    }
+
+    @Test
+    fun `区块请求_成功但为空不是失败`() {
+        val result = DiscoverApi.sectionResult(
+            JsonLite.parse("""{"status":1,"data":{"song_list":[]}}"""),
+            error = null,
+            needsLogin = false,
+        ) { DiscoverApi.parseSongList(it, "song_list") }
+        assertFalse(result.failed)
+        assertTrue(result.items.isEmpty())
+        assertNull(result.error)
+        assertFalse(result.needsLogin)
+    }
+
+    @Test
+    fun `区块请求_成功时带出内容`() {
+        val result = DiscoverApi.sectionResult(
+            JsonLite.parse(
+                """{"status":1,"data":{"song_list":[
+                    {"songname":"夜に駆ける","hash":"AAA","author_name":"YOASOBI","timelen":261000}]}}""",
+            ),
+            error = null,
+            needsLogin = false,
+        ) { DiscoverApi.parseSongList(it, "song_list") }
+        assertFalse(result.failed)
+        assertEquals(1, result.items.size)
+        assertEquals("AAA", result.items[0].hash)
+    }
+
+    @Test
+    fun `区块请求_新歌速递与新碟上架走同一条规则`() {
+        val topSong = DiscoverApi.sectionResult(JsonLite.parse("""{"status":1,"data":[]}"""), null, false) { DiscoverApi.parseTopSong(it) }
+        assertFalse(topSong.failed)
+        assertTrue(topSong.items.isEmpty())
+        val topAlbum = DiscoverApi.sectionResult(JsonLite.parse("""{"status":1,"data":[]}"""), null, false) { DiscoverApi.parseTopAlbum(it) }
+        assertFalse(topAlbum.failed)
+        assertTrue(topAlbum.items.isEmpty())
+        assertTrue(DiscoverApi.sectionResult(null, null, false) { DiscoverApi.parseTopSong(it) }.failed)
+        assertTrue(DiscoverApi.sectionResult(null, null, false) { DiscoverApi.parseTopAlbum(it) }.failed)
     }
 
     // ------------------------------------------------------------ 刷歌推荐换一批（F39 缺陷修复 2026-11-28）

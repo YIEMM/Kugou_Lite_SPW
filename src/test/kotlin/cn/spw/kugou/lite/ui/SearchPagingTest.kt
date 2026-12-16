@@ -172,4 +172,28 @@ class SearchPagingTest {
         assertFalse(searchFooterReached(footerY = 0f, rootHeightPx = 0))
         assertFalse(searchFooterReached(footerY = 0f, rootHeightPx = -1))
     }
+
+    // ------------------------------------------------ 翻页回包的过期判定（2026-12-12）
+
+    @Test
+    fun `同一轮搜索的翻页回包不过期`() {
+        assertFalse(searchPageIsStale(requestGen = 3, currentGen = 3))
+    }
+
+    /**
+     * 缺陷本体：旧关键词的翻页**失败**在新关键词搜索之后才到达。此前只有成功分支
+     * 比对关键词，失败无条件落地 → 新关键词头上出现「加载失败，点击重试」，
+     * 而且它的自动翻页被这个错误挡住（错误非空时触发器直接返回）。
+     */
+    @Test
+    fun `换了关键词之后旧关键词的翻页回包过期`() {
+        // 第 1 轮搜「A」并翻页（轮次 1）→ 改搜「B」（轮次 2）→ A 的回包到达
+        assertTrue(searchPageIsStale(requestGen = 1, currentGen = 2))
+    }
+
+    @Test
+    fun `同一个关键词重新搜索后上一轮的翻页回包也过期`() {
+        // 搜「A」（轮次 5）→ 翻页在途 → 回车重搜「A」（轮次 6）
+        assertTrue(searchPageIsStale(requestGen = 5, currentGen = 6))
+    }
 }

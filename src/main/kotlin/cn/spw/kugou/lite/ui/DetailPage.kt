@@ -91,6 +91,8 @@ fun DetailPage() {
     var allSongs by remember { mutableStateOf(ArrayList<Song>()) }
     var hasMore by remember { mutableStateOf(true) }
     var loadingMore by remember { mutableStateOf(false) }
+    /** 上一页「加载更多」失败了：按钮改写成重试提示（hasMore 保持真，见 [detailPageAfterFailedMore]）。 */
+    var moreLoadFailed by remember { mutableStateOf(false) }
     /** 服务端声明的曲目总数（0 = 未知）。优先用它，其次用列表页带过来的 declaredCount。 */
     var serverTotal by remember { mutableStateOf(0) }
     /** 首页服务端返回的**原始**条数（含被版权屏蔽的占位项，用于分页判定）。 */
@@ -145,6 +147,7 @@ fun DetailPage() {
         page = 1
         allSongs = ArrayList()
         hasMore = true
+        moreLoadFailed = false
         serverTotal = 0
         firstPageRawCount = 0
         droppedTotal = 0
@@ -177,9 +180,9 @@ fun DetailPage() {
                 droppedTotal = p.droppedCount
                 p.songs
             }
-            "daily" -> songs.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
+            "daily" -> songs.load { discoverSectionList(DiscoverApi.dailyRecommend()) }
             "discover" -> when (sectionId) {
-                "daily" -> songs.load { runCatching { DiscoverApi.dailyRecommend() }.getOrDefault(emptyList()) }
+                "daily" -> songs.load { discoverSectionList(DiscoverApi.dailyRecommend()) }
                 "discover" -> {
                     // 复用区块当前批次：详情页重拉 homeDiscover()（默认游标 0）会拿到新一批，
                     // 表现为「打开歌曲列表直接替代了原来的歌」（换一批修复引入的回归，2026-11-28）。
@@ -191,8 +194,10 @@ fun DetailPage() {
                         songs.load { runCatching { DiscoverApi.homeDiscover() }.getOrDefault(emptyList()) }
                     }
                 }
-                "newSongs" -> songs.load { runCatching { DiscoverApi.newSongs() }.getOrDefault(emptyList()) }
-                "newAlbums" -> albums.load { runCatching { DiscoverApi.newAlbums() }.getOrDefault(emptyList()) }
+                // 接口失败 ≠ 确实没有（2026-12-13，见 discoverSectionList）：失败进 Failure 分支显示「加载失败」，
+                // 以前折成空列表后被渲染成「该列表暂无歌曲」（与上面 rank / album 分支同一条教训）。
+                "newSongs" -> songs.load { discoverSectionList(DiscoverApi.newSongs()) }
+                "newAlbums" -> albums.load { discoverSectionList(DiscoverApi.newAlbums()) }
                 else -> songs.load { emptyList() }
             }
             // playlist / square：用大页一次拿尽可能多（listId 有值时走 /new 接口拿到完整曲目）
@@ -303,6 +308,7 @@ fun DetailPage() {
     fun rankRequestNextPage() {
         if (loadingMore || !hasMore) return
         loadingMore = true
+        moreLoadFailed = false
         val next = page + 1
         cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = { res ->
             val pageData = res.getOrNull()
@@ -311,9 +317,11 @@ fun DetailPage() {
             // SongPage(failed = true) 而不是抛异常。只判 null 的话失败页会被当成
             // 空批继续推进页码，看起来像「拉完了」，实际是静默丢数据（BUG-03 同类）。
             if (pageData == null || pageData.failed) {
-                // 失败：保留已加载部分，只停下并留下可诊断的日志（R22）
+                // 失败：保留已加载部分，页码不前进、也不判到底 —— 「加载更多」留着当重试入口
+                // （见 detailPageAfterFailedMore）；只留下可诊断的日志（R22）
+                hasMore = detailPageAfterFailedMore(pageBeforeRequest = page).hasMore
+                moreLoadFailed = true
                 loadingMore = false
-                hasMore = false
                 Diag.warn(
                     "[detail] 榜单 ${rankId} 第 $next 页失败，保留已加载 ${allSongs.size} 首：" +
                         (res.exceptionOrNull()?.message ?: "接口未返回曲目数组"),
@@ -366,10 +374,27 @@ fun DetailPage() {
         }
         if (type != "playlist" && type != "square" && type != "album") return
         loadingMore = true
+        moreLoadFailed = false
         val next = page + 1
         cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = { res ->
-            val pageData = res.getOrNull()
-            val more = pageData?.songs.orEmpty()
+            // 失败判定要同时看异常和 failed 标志（与榜单分支一致）：接口失败回的是 failed=true 的空页。
+            // 失败不算「翻过」这一页，更不能按「这页 0 条」判到底 —— 那会让列表半截结束，
+            // 而且「加载更多」按钮跟着消失，用户没有重试入口（2026-12-13，见 detailPageAfterFailedMore）。
+            val got = res.getOrNull()
+            if (res.isFailure || got == null || got.failed) {
+                val step = detailPageAfterFailedMore(pageBeforeRequest = page)
+                page = step.page
+                hasMore = step.hasMore
+                moreLoadFailed = true
+                loadingMore = false
+                Diag.warn(
+                    "[detail] 第 $next 页加载失败，保留已加载 ${allSongs.size} 首，点「加载更多」重试：" +
+                        (res.exceptionOrNull()?.message ?: "接口未返回曲目数组"),
+                )
+                return@run
+            }
+            val pageData = got
+            val more = pageData.songs.orEmpty()
             page = next
             // ⚠️ 总数只在**第 1 页**可信：实测第 2 页的 list_info.count 会变成 1
             // （服务端只对首页返回准确总数）。所以这里只在「还没有可信总数」时采纳，
@@ -577,7 +602,12 @@ fun DetailPage() {
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 Text3(
-                                    text = if (loadingMore) "加载中…" else "加载更多",
+                                    text = when {
+                                        loadingMore -> "加载中…"
+                                        // 上一页失败：按钮就是重试入口（hasMore 没有被清掉）
+                                        moreLoadFailed -> "第 ${page + 1} 页加载失败，点击重试"
+                                        else -> "加载更多"
+                                    },
                                     color = if (loadingMore) KugouTheme.colors.faint else KugouTheme.colors.text,
                                     modifier = Modifier.clickable(enabled = !loadingMore) { requestNextPage() },
                                 )

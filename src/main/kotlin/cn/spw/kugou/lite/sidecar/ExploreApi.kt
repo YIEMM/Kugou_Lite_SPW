@@ -61,8 +61,13 @@ object ExploreApi {
         val userStatus: Int,
     )
 
-    /** 歌手专辑分页（total 在顶层，不在 data 里）。 */
-    data class AlbumPage(val total: Int, val items: List<AlbumBrief>)
+    /**
+     * 歌手专辑分页（total 在顶层，不在 data 里）。
+     *
+     * [failed] = 这次请求根本没成功（网络 / 边车 / 登录态），**不是空页**；
+     * 口径同 [HistoryPage.failed] 与 `KugouApi.SongPage.failed`。
+     */
+    data class AlbumPage(val total: Int, val items: List<AlbumBrief>, val failed: Boolean = false)
 
     /** 每日推荐历史的一天。 */
     data class EverydayDay(val dateKey: String, val title: String, val songs: List<Song>)
@@ -80,12 +85,20 @@ object ExploreApi {
      * 边车本来就会丢弃的 `page`/`pagesize`。边车 apicache 按 URL 缓存，所以升级后
      * 首屏会 miss 一次，无害。
      *
+     * ## 首页绕过缓存（2026-12-12）
+     *
+     * 播完的歌由 [KugouApi.uploadPlayHistory] 上报。首页请求不带 `bp`，URL 恒定，
+     * 会命中边车 2 分钟的缓存 —— 于是「刚播完 → 打开播放历史」看不到刚才那首，
+     * 要等缓存过期（交接文档实测：14:10:45 上传，14:11:46 刷新仍看不到）。
+     * 所以首页带 `noCache`；翻页的 URL 每次游标都不同，照常吃缓存。
+     *
      * @param bp 下一页游标；null / 空 = 第一页
      * @return 无响应时 [HistoryPage.failed]（**不是空页**），调用方据此保留旧数据、提示重试
      */
     fun historyPage(bp: String? = null): HistoryPage {
-        val params = bp?.takeIf { it.isNotBlank() }?.let { mapOf("bp" to it) } ?: emptyMap()
-        val root = KugouApi.getRaw("/user/history", params)
+        val cursor = bp?.takeIf { it.isNotBlank() }
+        val params = cursor?.let { mapOf("bp" to it) } ?: emptyMap()
+        val root = KugouApi.getRaw("/user/history", params, noCache = cursor == null)
         if (root == null) {
             // R22：失败必须可诊断。在请求现场记（此刻 lastError 最准），不当空页
             Diag.warn(TAG, "播放历史 bp=${bp ?: "首页"} 请求无响应：${KugouApi.lastError}")
@@ -100,34 +113,43 @@ object ExploreApi {
     fun artistDetail(id: String): ArtistDetail? =
         parseArtistDetail(KugouApi.getRaw("/artist/detail", mapOf("id" to id)))
 
-    /** 歌手专辑列表。 */
-    fun artistAlbums(id: String, page: Int = 1, pageSize: Int = 30): AlbumPage =
-        parseArtistAlbums(
-            KugouApi.getRaw(
-                "/artist/albums",
-                mapOf("id" to id, "page" to page.toString(), "pagesize" to pageSize.toString()),
-            ),
+    /** 歌手专辑列表。无响应时 [AlbumPage.failed]（**不是空页**），调用方据此提示而不是显示「暂无专辑」。 */
+    fun artistAlbums(id: String, page: Int = 1, pageSize: Int = 30): AlbumPage {
+        val root = KugouApi.getRaw(
+            "/artist/albums",
+            mapOf("id" to id, "page" to page.toString(), "pagesize" to pageSize.toString()),
         )
+        if (root == null) {
+            // R22：失败必须可诊断。在请求现场记（此刻 lastError 最准），不当空页；原因经脱敏再进日志。
+            Diag.warn(TAG, "歌手专辑 id=$id 第 $page 页 请求无响应：${KugouApi.redactForLog(KugouApi.lastError ?: "未知原因")}")
+        }
+        return parseArtistAlbums(root)
+    }
 
-    /** 关注歌手。返回上游受理结果（true = status 1）。 */
+    /**
+     * 关注歌手。返回上游受理结果（true = status 1）。
+     *
+     * 写请求一律 `noCache`（2026-12-12）：边车缓存不分读写、按 URL 回放 2 分钟，
+     * 「关注 → 取关 → 再关注」的第三次不打缓存就会被直接回放成上一次的回包。
+     */
     fun follow(id: String): Boolean {
         if (!AuthStore.isLoggedIn) {
             KugouApi.markNeedsLogin()
             return false
         }
-        val root = KugouApi.getRaw("/artist/follow", mapOf("id" to id)) ?: return false
+        val root = KugouApi.getRaw("/artist/follow", mapOf("id" to id), noCache = true) ?: return false
         val ok = JsonLite.asInt(JsonLite.dig(root, "status")) == 1
         Diag.info(TAG, "关注歌手 $id 受理=$ok")
         return ok
     }
 
-    /** 取关歌手。 */
+    /** 取关歌手（同样绕过缓存，见 [follow]）。 */
     fun unfollow(id: String): Boolean {
         if (!AuthStore.isLoggedIn) {
             KugouApi.markNeedsLogin()
             return false
         }
-        val root = KugouApi.getRaw("/artist/unfollow", mapOf("id" to id)) ?: return false
+        val root = KugouApi.getRaw("/artist/unfollow", mapOf("id" to id), noCache = true) ?: return false
         val ok = JsonLite.asInt(JsonLite.dig(root, "status")) == 1
         Diag.info(TAG, "取关歌手 $id 受理=$ok")
         return ok
@@ -267,7 +289,8 @@ object ExploreApi {
     }
 
     internal fun parseArtistAlbums(root: Any?): AlbumPage {
-        if (root == null) return AlbumPage(0, emptyList())
+        // 无响应 = 请求失败，不是「该歌手没有专辑」（2026-12-13）：与 [parseHistoryPage] 同一口径。
+        if (root == null) return AlbumPage(0, emptyList(), failed = true)
         val total = JsonLite.asInt(JsonLite.dig(root, "total"))
         val items = JsonLite.asArray(JsonLite.dig(root, "data")).orEmpty().mapNotNull { item ->
             val obj = JsonLite.asObject(item) ?: return@mapNotNull null
@@ -320,6 +343,17 @@ object ExploreApi {
             ?: JsonLite.asString(obj["name"])
             ?: return null
         val hash = JsonLite.asString(obj["hash"]) ?: ""
+        // 取流键的别名与 KugouApi.parseSong 同一套：有的接口不给 album_audio_id、只给 mixsongid
+        val albumAudioId = JsonLite.asString(obj["album_audio_id"])
+            ?: JsonLite.asString(obj["albumAudioId"])
+            ?: JsonLite.asString(obj["mixsongid"])
+            ?: JsonLite.asString(obj["MixSongID"])
+            ?: ""
+
+        // 两个取流键都没有 => 这首歌点不了，不要放进列表（与 KugouApi.parseSong 同一口径）：
+        // streamUrl 对它只会报「缺少取流标识」，留在列表里是点了没反应的死条目。
+        // 以前这里照收不误（BugProbeTest probe10 锁的就是两套解析口径不一致，2026-12-12 翻转）。
+        if (hash.isBlank() && albumAudioId.isBlank()) return null
 
         // 时长：time_length 是秒；timelen 是毫秒，需要 /1000。
         //
@@ -346,7 +380,7 @@ object ExploreApi {
             fileSize = JsonLite.asLong(obj["file_size"]),
             payType = JsonLite.asInt(obj["pay_type"]),
             albumName = JsonLite.asString(obj["album_name"]),
-            albumAudioId = JsonLite.asString(obj["album_audio_id"]) ?: "",
+            albumAudioId = albumAudioId,
             albumId = JsonLite.asString(obj["album_id"]) ?: "",
             mixSongId = JsonLite.asString(obj["mixsongid"]) ?: "",
         )

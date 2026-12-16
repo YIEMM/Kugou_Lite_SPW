@@ -77,7 +77,10 @@ internal fun PlaylistPickerSheet(
             return@LaunchedEffect
         }
         loaded.load {
-            val lists = KugouApi.userPlaylists()
+            // 没拿到列表 ≠ 没有自建歌单：失败要抛出去走 Async.Failure。
+            // 此前失败也是空列表，弹层显示「还没有自建歌单，可在下方新建」——
+            // 用户照着新建、再把歌加进去，其实只是网络抖了一下。
+            val lists = KugouApi.userPlaylistsResult().playlistsOrFailure()
             // 只列自建歌单：收藏来的歌单（type=1）写接口不接受 listid，
             // 勾了也只会得到一次失败请求。
             val own = lists.filter { it.isOwn && !it.isFavorites }
@@ -106,7 +109,8 @@ internal fun PlaylistPickerSheet(
             is Async.Failure -> {
                 Diag.warn("[ui] 歌单列表加载失败：${s.message}")
                 loading = false
-                loadError = "歌单列表加载失败"
+                // 带上原因：登录失效 / 风控 / 网络抖动的处理办法不一样
+                loadError = "歌单列表加载失败：${s.message}"
             }
             else -> Unit
         }
