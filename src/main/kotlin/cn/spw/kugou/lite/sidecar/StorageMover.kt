@@ -1,5 +1,6 @@
 package cn.spw.kugou.lite.sidecar
 
+import cn.spw.kugou.lite.diag.Diag
 import java.io.File
 
 /**
@@ -14,6 +15,8 @@ import java.io.File
  */
 object StorageMover {
 
+    private const val TAG = "storage"
+
     /** 迁移结果：成功迁移的文件数、失败留在旧目录的文件数。 */
     data class Result(val moved: Int, val failed: Int)
 
@@ -25,14 +28,25 @@ object StorageMover {
         newDir.mkdirs()
         for (f in files) {
             val target = File(newDir, f.name)
-            val ok = if (f.renameTo(target)) {
-                true
-            } else {
-                // 跨盘 rename 失败：copy + delete 兜底
-                runCatching {
+            val ok = try {
+                // 优先 Files.move（见 replaceByMove）：同盘是一次改名，新目录里已有同名文件时
+                // 也能原子覆盖。`File.renameTo` 在 JDK 25 上覆盖已存在的目标一律失败，于是
+                // 「迁移到一半再迁一次 / 新目录里本来就有同名文件」的每个文件都要整文件复制。
+                if (replaceByMove(f, target)) {
+                    true
+                } else {
+                    // 改名也不行（目标被占用等）：复制后删除兜底。源文件删不掉时它还留在旧目录，
+                    // 新目录里已有一份完整的 —— 记一条日志，不算迁移失败。
                     f.copyTo(target, overwrite = true)
-                    f.delete()
-                }.isSuccess
+                    if (f.exists() && !f.delete()) {
+                        Diag.warn(TAG, "迁移后源文件删不掉，旧目录留有一份副本：" + f.name)
+                    }
+                    true
+                }
+            } catch (e: Exception) {
+                // 单个文件失败不影响其余文件（「尽力而为」）
+                Diag.warn(TAG, "迁移失败，留在旧目录：" + f.name + "（" + e.javaClass.simpleName + "）")
+                false
             }
             if (ok) moved++ else failed++
         }

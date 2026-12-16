@@ -91,31 +91,28 @@ internal object NativeLibExtractor {
         NativeLibExtractor::class.java.classLoader?.getResourceAsStream("native/$name")?.use { it.readBytes() }
 
     /**
-     * 字节原子写（N24）：先写 `<name>.part` 再 rename 到目标。
+     * 字节原子写（N24）：先写 `<name>.part` 再覆盖到目标。
      *
      * 为什么不能直接 `writeBytes`：它先截断为 0 再逐块写，进程在中间被杀
      * 就留下半截文件；而指纹 stamp 后写，会出现「旧 stamp + 半截新 dll」，
      * 下次启动指纹匹配 → 跳过重写 → `System.load` 加载截断 dll 直接崩溃。
-     * rename 在同一目录内原子生效：读者要么看到完整的旧文件，要么完整的新文件，
-     * 半截内容只存在于 .part。rename 不能覆盖已存在文件时先删目标再改名
-     * （与 AudioCache.atomicWriteText 同模式），仍失败则抛出并清理 .part。
-     * internal 供单测直测。
+     * 覆盖是同目录内的一次改名：读者要么看到完整的旧文件，要么完整的新文件，
+     * 半截内容只存在于 .part。替换失败时**原目标保持不动**（见 [replaceFrom]），
+     * 仍失败则抛出并清理 .part。internal 供单测直测。
      */
     /** 同一把锁串行化所有原子写：并发写同一目标时后写完整覆盖前写，杜绝删除窗口。 */
     private val writeLock = Any()
 
-    internal fun atomicWriteBytes(target: File, bytes: ByteArray) {
+    internal fun atomicWriteBytes(
+        target: File,
+        bytes: ByteArray,
+        replace: (File, File) -> Boolean = ::replaceByMove,
+    ) {
         synchronized(writeLock) {
             val part = File(target.parentFile, target.name + ".part")
             try {
                 part.writeBytes(bytes)
-                if (!part.renameTo(target)) {
-                    // 某些环境 rename 不能覆盖已存在文件：先删再改名（与 AudioCache 同模式）
-                    target.delete()
-                    if (!part.renameTo(target)) {
-                        throw IllegalStateException("rename 失败：${part.name} -> ${target.name}")
-                    }
-                }
+                replaceFrom(part, target, replace)
             } catch (t: Throwable) {
                 runCatching { part.delete() }
                 throw t
@@ -127,22 +124,44 @@ internal object NativeLibExtractor {
      * 文本原子写（N24）：同 [atomicWriteBytes]，用于 sha256 指纹等小文件，
      * 避免半截指纹恰好被读出当成有效值。internal 供单测直测。
      */
-    internal fun atomicWriteText(target: File, text: String) {
+    internal fun atomicWriteText(
+        target: File,
+        text: String,
+        replace: (File, File) -> Boolean = ::replaceByMove,
+    ) {
         synchronized(writeLock) {
             val part = File(target.parentFile, target.name + ".part")
             try {
                 part.writeText(text, Charsets.UTF_8)
-                if (!part.renameTo(target)) {
-                    target.delete()
-                    if (!part.renameTo(target)) {
-                        throw IllegalStateException("rename 失败：${part.name} -> ${target.name}")
-                    }
-                }
+                replaceFrom(part, target, replace)
             } catch (t: Throwable) {
                 runCatching { part.delete() }
                 throw t
             }
         }
+    }
+
+    /**
+     * 把写好的 [part] 落到 [target] —— 两份原子写的公共收尾。
+     *
+     * ## 为什么不再「改名失败就删目标再改名」（2026-12-12，交接文档遗留缺陷）
+     *
+     * 本机 JDK 25 上 `File.renameTo` 覆盖**已存在**的目标一律失败
+     * （FlacTagWriter.replaceByMove 处 2026-12-05 实测），旧的回退于是每次覆盖
+     * 都走「删目标 → 改名」：目标先从磁盘上消失、再以新名字出现。中间进程被杀、
+     * 或第二次改名也失败（文件正被杀毒软件扫描 / 被宿主打开）时，旧的健康文件
+     * 就没了，只剩一个 .part。
+     *
+     * [replace] 是真正的原子覆盖。它失败说明目标此刻不可替换，这时
+     * **原样保留目标**并报错：dll 的场景下次启动指纹对不上会重写，
+     * 比「先删掉再说」安全。目标不存在时的普通改名只作最后兜底。
+     *
+     * @param replace 「用改名覆盖目标」的策略；单测注入一个恒失败的实现
+     */
+    private fun replaceFrom(part: File, target: File, replace: (File, File) -> Boolean) {
+        if (replace(part, target)) return
+        if (!target.exists() && part.renameTo(target)) return
+        throw IllegalStateException("改名失败：${part.name} -> ${target.name}（原文件保持不动）")
     }
 
     private fun sha256(bytes: ByteArray): String =

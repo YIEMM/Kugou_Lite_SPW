@@ -1,11 +1,15 @@
 package cn.spw.kugou.lite.sidecar
 
 import cn.spw.kugou.lite.diag.Diag
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * ID3v2.3 标签写入器 —— 给缓存的 mp3 补上**内嵌封面**。
+ * ID3v2 标签写入器 —— 给缓存的 mp3 补上**内嵌封面**（APIC）与歌词（USLT）。
  *
  * ## 为什么必须写进音频文件
  *
@@ -27,19 +31,35 @@ import java.io.RandomAccessFile
  * 我们比他们有利：**音频本来就是本地文件**（见 [AudioCache]），
  * 所以只要把封面写进 ID3 的 APIC 帧，播放条就会自动显示 —— 不需要反射投递位图。
  *
- * ## 为什么写 ID3v2.3 而不是 2.4
+ * ## 为什么新写的标签用 ID3v2.3 而不是 2.4
  *
  * 2.3 兼容性最好（Windows 资源管理器、各类播放器、JAudioTagger 都稳定支持）。
  * 宿主用的是 JAudioTagger（`TagParser` 内部有 `JAudioTagFileKey`），
  * 它对 2.3 的 APIC 支持最成熟。
  *
- * ## 结构
+ * **但文件里原有什么版本，重写后就还是什么版本**（2026-12-12 起，见 [walk]）：
+ * v2.4 的帧长、标志位语义与 v2.3 不同，拿 v2.3 的格式把 v2.4 的帧原样抄过去，
+ * 抄过去的就是一堆错位的字节。保持版本不变，原帧只需要原样保留。
  *
- * ```
- * ID3v2.3 header (10 字节) + 原有帧（保留）+ APIC 帧（新增）
- * ```
+ * ## 只**追加**，不动已有帧
  *
- * 只**追加** APIC，不动已有帧（TIT2/TPE1 等由酷狗自带，要保留）。
+ * 已有的 TIT2 / TPE1 等由酷狗自带，要保留。流程是：
+ * 1. 按原标签的版本把帧逐个解析出来（还原 unsync、跳过扩展头、页脚不算音频）；
+ * 2. 能解析的帧 + 新帧，按同一版本重新编码成一个干净的标签；
+ * 3. 标签之后的音频原样接回去。
+ *
+ * 解析不了的版本（v2.2 及未知的 v2.x）**整个跳过、一个字节都不改**：
+ * v2.2 的帧头是 3 字符帧名 + 3 字节帧长，拿 4 + 4 的格式去读只能得到乱码帧，
+ * 重写等于把用户的标签抹掉。没有内嵌封面只是少一张图，标签没了是丢数据。
+ *
+ * ## 写入方式：临时文件 + 整体替换（2026-12-13）
+ *
+ * 2026-12-13 之前是就地重写：整首歌读进内存 → 把原文件截成 0 → 顺序写回。这几步中间进程被杀
+ * （用户关播放器、崩溃）或者磁盘写满，留下的是半截 mp3 —— 它以 `ID3` 开头、已写部分够 8KB
+ * 就能过 `isPlausibleAudio`，从此是一份永久的坏缓存。现在原文件只以只读方式打开，新内容写进
+ * 同目录的临时文件，写完再整体替换（[replaceByMove]）；任何一步失败，原文件都是原来那一份。
+ * 与 [FlacTagWriter] 同一套做法。代价：宿主正开着这个文件时替换会被拒（Windows 的覆盖改名
+ * 要求对方允许共享删除），这时如实报失败，下次缓存命中再补。音频按 64KB 分段拷贝，不再整首进内存。
  */
 object Id3CoverWriter {
 
@@ -48,18 +68,53 @@ object Id3CoverWriter {
     /** 封面图过大时跳过：播放条只需要缩略图，几十 KB 足够。 */
     private const val MAX_COVER_BYTES = 2 * 1024 * 1024
 
+    /** 临时文件的后缀（`<文件名>.<线程号>-<纳秒戳>.id3tmp`）。AudioCache 启动清扫按它回收写到一半的残留。 */
+    internal const val TMP_SUFFIX = ".id3tmp"
+
+    /** 仅供测试：换掉「整体替换」这一步（模拟宿主正开着文件、改名被拒）。 */
+    @Volatile
+    internal var replaceForTest: ((File, File) -> Boolean)? = null
+
+    /** 仅供测试：临时文件的标签写完、开始拷音频之前调用（模拟拷到一半磁盘满）。 */
+    @Volatile
+    internal var beforeAudioCopyForTest: (() -> Unit)? = null
+
+    // 标签头标志位。0x80 / 0x40 三个版本里含义相同；0x10（页脚）只有 v2.4 有，
+    // 在 v2.2 里 0x40 是「整标签压缩」—— 所以读扩展头时要先排除 v2.2。
+    private const val FLAG_UNSYNC = 0x80
+    private const val FLAG_EXTENDED = 0x40
+    private const val FLAG_FOOTER = 0x10
+
+    /** v2.4 帧标志（第 2 个标志字节）。 */
+    private const val V24_FRAME_UNSYNC = 0x02
+    private const val V24_FRAME_ENCRYPTED = 0x04
+    private const val V24_FRAME_COMPRESSED = 0x08
+
+    /** v2.3 帧标志（第 2 个标志字节）。 */
+    private const val V23_FRAME_ENCRYPTED = 0x40
+    private const val V23_FRAME_COMPRESSED = 0x80
+
+    private const val FF = 0xFF.toByte()
+
+    /** 「这个版本不支持写入」每个文件只记一次日志：同一首歌会被多个线程反复触达。 */
+    private val unsupportedLogged = ConcurrentHashMap.newKeySet<String>()
+
     /**
-     * 文件里是否已有 APIC（封面）帧。
+     * 文件里是否已有可读的 APIC（封面）帧。
      *
      * 供调用方在写之前判断，避免每次播放都重写整个音频文件 ——
      * 那是「播放到 1 秒卡一下」的直接原因。
+     *
+     * v2.2 的封面帧叫 `PIC`，同样算「已有」；版本认不出来、帧被压缩 / 加密
+     * （宿主读不出）都返回 false。
      */
     fun hasApicFrame(audioFile: File): Boolean {
         if (!audioFile.isFile || audioFile.length() < 10) return false
         return try {
             RandomAccessFile(audioFile, "r").use { raf ->
                 val header = readHeader(raf) ?: return false
-                hasApic(raf, header)
+                if (!readable(header)) return false
+                hasFrame(parse(raf, header), "APIC")
             }
         } catch (e: Exception) {
             false
@@ -67,14 +122,15 @@ object Id3CoverWriter {
     }
 
     /**
-     * 把封面写入 mp3 的 ID3v2.3 APIC 帧。
+     * 把封面写入 mp3 的 APIC 帧。
      *
      * 幂等：文件里已有 APIC 帧时直接返回 true，不重复写。
      *
      * @param audioFile 本地 mp3（或其他支持 ID3 的格式）
      * @param coverBytes 封面图片字节（JPEG / PNG）
      * @param mimeType 图片 MIME，如 `image/jpeg`
-     * @return 成功写入或已存在返回 true
+     * @return 成功写入或已存在返回 true；标签版本不支持写入（v2.2 等）返回 false，
+     *         此时文件原样不动
      */
     fun writeCover(audioFile: File, coverBytes: ByteArray, mimeType: String): Boolean {
         if (!audioFile.isFile || audioFile.length() == 0L) return false
@@ -84,18 +140,13 @@ object Id3CoverWriter {
         }
 
         return try {
-            // 每文件一把锁：就地重写是「读出全部音频 → 截断 → 写回」，两个线程同时做
-            // 会互相截断（见 MetadataFileLock）。
+            // 每文件一把锁：读原文件、写临时文件、整体替换是三步，两个线程同时做会互相覆盖
+            // （见 MetadataFileLock）。原文件只以只读方式打开，任何一步失败它都还是原来那一份。
             MetadataFileLock.withLock(audioFile) {
-            RandomAccessFile(audioFile, "rw").use { raf ->
-                val header = readHeader(raf) ?: return writeFresh(raf, coverBytes, mimeType)
-
-                // 已有 APIC 就不重复写（避免每次播放都重写文件）
-                if (hasApic(raf, header)) return true
-
-                appendApic(raf, header, coverBytes, mimeType)
-                true
-            }
+                when (val plan = coverPlan(audioFile, coverBytes, mimeType)) {
+                    is Plan.Done -> plan.result
+                    is Plan.Write -> commit(audioFile, plan)
+                }
             }
         } catch (e: Exception) {
             Diag.warn(TAG, "写入封面失败：${e.javaClass.simpleName}: ${e.message}")
@@ -105,14 +156,81 @@ object Id3CoverWriter {
 
     // ---------------------------------------------------------------- 内部
 
+    /**
+     * 读完原文件之后的打算：要么不用改文件（[Plan.Done]），要么要写一个新标签（[Plan.Write]）。
+     *
+     * 分成「读」和「写」两步、中间**把原文件的句柄关掉**是必须的：替换之前只要还留着句柄，
+     * Windows 上的覆盖改名就会被拒（2026-12-13 第一版就是这么红的）。
+     */
+    private sealed class Plan private constructor() {
+        class Done(val result: Boolean) : Plan()
+
+        /** [tag] 是新标签；[audioStart] 是音频在原文件里的起点；[log] 是写成之后才记的那句话。 */
+        class Write(val tag: ByteArray, val audioStart: Long, val log: String) : Plan()
+    }
+
+    /** 只读打开 [audioFile] 读一遍，算出要写什么；返回时句柄已经关了。 */
+    private fun coverPlan(audioFile: File, cover: ByteArray, mime: String): Plan =
+        RandomAccessFile(audioFile, "r").use { raf ->
+            val header = readHeader(raf)
+            if (header == null) {
+                // 文件没有 ID3 标签：新建一个只含 APIC 的标签，原文件整个都是音频
+                Plan.Write(freshTag(cover, mime), 0L, "已新建 ID3 标签并写入封面（${cover.size} 字节）")
+            } else if (!writable(header)) {
+                logUnsupported(audioFile, header, "封面")
+                Plan.Done(false)
+            } else {
+                val parsed = parse(raf, header)
+                // 已有 APIC 就不重复写（避免每次播放都重写文件）
+                if (hasFrame(parsed, "APIC")) {
+                    Plan.Done(true)
+                } else {
+                    val tag = buildTag(parsed, parsed.frames + parseFrame(buildApicFrame(cover, mime)))
+                    Plan.Write(
+                        tag,
+                        parsed.audioStart,
+                        "已写入封面帧（${cover.size} 字节，v2.${parsed.header.majorVersion}，保留原帧 ${parsed.frames.size} 个）",
+                    )
+                }
+            }
+        }
+
+    /** 把打算落地：临时文件 + 整体替换，成功才记日志。 */
+    private fun commit(audioFile: File, plan: Plan.Write): Boolean {
+        val ok = replaceAtomically(audioFile, plan.tag, plan.audioStart)
+        if (ok) Diag.info(TAG, plan.log)
+        return ok
+    }
+
     /** 已解析的 ID3v2 头信息。 */
     private data class Header(
         val majorVersion: Int,
-        /** 标签区总大小（不含 10 字节头）。 */
+        /** 标签区总大小（不含 10 字节头，也不含 v2.4 的页脚）。 */
         val tagSize: Int,
         /** 原标签的 flags。 */
         val flags: Int,
     )
+
+    /**
+     * 一个帧：帧名、两个标志字节、**还原 unsync 之后**的帧体。
+     *
+     * 帧体对写入器是不透明的：压缩 / 加密 / 带数据长度指示的帧原样保留，
+     * 不解压也不解密 —— 只要边界与标志对得上，重新编码后宿主读到的就是原样。
+     */
+    private class Frame(val id: String, val flag0: Int, val flag1: Int, val body: ByteArray)
+
+    /** 一次解析的结果。 */
+    private class Parsed(
+        val header: Header,
+        val frames: List<Frame>,
+        /** 音频数据的起点：标签区之后，v2.4 带页脚时还要再跳过 10 字节。 */
+        val audioStart: Long,
+    )
+
+    private fun readable(header: Header): Boolean = header.majorVersion in 2..4
+
+    private fun writable(header: Header): Boolean =
+        header.majorVersion == 3 || header.majorVersion == 4
 
     private fun readHeader(raf: RandomAccessFile): Header? {
         if (raf.length() < 10) return null
@@ -124,25 +242,174 @@ object Id3CoverWriter {
         }
         val major = head[3].toInt() and 0xFF
         // syncsafe integer：每字节只用低 7 位
-        val size = ((head[6].toInt() and 0x7F) shl 21) or
-            ((head[7].toInt() and 0x7F) shl 14) or
-            ((head[8].toInt() and 0x7F) shl 7) or
-            (head[9].toInt() and 0x7F)
+        val size = syncsafe(head, 6)
         val flags = head[5].toInt() and 0xFF
         return Header(major, size, flags)
     }
 
     /**
-     * 标签区里是否已有 APIC 帧。
+     * 解析标签：帧区起点（跳过扩展头）、帧列表、音频起点。
      *
-     * 与 [hasFrame] 同样按帧遍历，避免把「填充后不可读的 APIC」
-     * 误判成「已有封面」而跳过重写。
+     * 声明的标签长度可能大于文件（截断）：以文件为准。
      */
-    private fun hasApic(raf: RandomAccessFile, header: Header): Boolean =
-        hasFrame(raf, header, "APIC")
+    private fun parse(raf: RandomAccessFile, header: Header): Parsed {
+        val major = header.majorVersion
+        val tagEnd = minOf(10L + header.tagSize, raf.length())
+        var start = 10L
+        if (major != 2 && header.flags and FLAG_EXTENDED != 0) {
+            // 扩展头长度 4 字节：v2.3 的数值**不含自身**且是大端，v2.4 的**含自身**且是
+            // syncsafe（与 AudioTags.readId3 同一口径）。读不到就当没有，交给帧遍历去停。
+            val ext = ByteArray(4)
+            raf.seek(10)
+            if (raf.read(ext) == 4) {
+                start += if (major == 3) 4L + be32(ext, 0) else syncsafe(ext, 0).toLong()
+            }
+        }
+        start = start.coerceAtMost(tagEnd)
+        val region = ByteArray((tagEnd - start).toInt())
+        if (region.isNotEmpty()) {
+            raf.seek(start)
+            raf.readFully(region)
+        }
+        val audioStart = 10L + header.tagSize +
+            if (major == 4 && header.flags and FLAG_FOOTER != 0) 10L else 0L
+        return Parsed(header, walk(region, major, header.flags), audioStart)
+    }
 
-    /** 文件没有 ID3 标签时，新建一个只含 APIC 的标签。 */
-    private fun writeFresh(raf: RandomAccessFile, cover: ByteArray, mime: String): Boolean {
+    /**
+     * 逐帧遍历帧区。
+     *
+     * ## v2.4 的帧长有两种写法，都认
+     *
+     * 规范写法是 syncsafe（每字节只用低 7 位），但有的工具写 v2.4 头、帧长却按
+     * v2.3 的大端写。长度 ≥ 128 时两种读法不同，读错了后面的帧全部错位。
+     *
+     * 所以两种读法各走一遍，取**能正常走到帧区结尾**（停在填充或末尾）的那一种；
+     * 都走不通（原标签本身错位，见 [buildTag] 里的真机案例）就按规范读 ——
+     * 规范读法至少保证不越过声明长度。
+     *
+     * 遇到以下情况立即停止（与宿主解析器行为一致）：
+     * - 填充字节（全 0）
+     * - 越界
+     * - 帧名不是可打印 ASCII
+     */
+    private fun walk(region: ByteArray, major: Int, tagFlags: Int): List<Frame> {
+        // v2.3 的 unsync 是标签级标志，作用于整个帧区 —— **连帧头和帧长字段一起做**，
+        // 帧长记录的是还原之后的长度。所以必须先把整段还原，再按帧长切；
+        // 逐帧还原会错位（帧体里有 FF 00 时原样字节比帧长多）。
+        val data = if (major == 3 && tagFlags and FLAG_UNSYNC != 0) deUnsync(region) else region
+        if (major != 4) return walkWith(data, major, tagFlags, syncsafeSizes = false).frames
+        val bySpec = walkWith(data, major, tagFlags, syncsafeSizes = true)
+        if (bySpec.clean) return bySpec.frames
+        val plain = walkWith(data, major, tagFlags, syncsafeSizes = false)
+        return if (plain.clean) plain.frames else bySpec.frames
+    }
+
+    private class Walk(
+        val frames: List<Frame>,
+        /** 是否正常走到帧区结尾（填充或末尾），而不是被一个读不通的帧打断。 */
+        val clean: Boolean,
+    )
+
+    private fun walkWith(region: ByteArray, major: Int, tagFlags: Int, syncsafeSizes: Boolean): Walk {
+        val hdr = if (major == 2) 6 else 10
+        // v2.2 的帧头是「3 字符帧名 + 3 字节帧长」，v2.3 起才是「4 字符帧名 + 4 字节帧长 + 2 字节标志」
+        val idLen = if (major == 2) 3 else 4
+        // v2.4：unsync 标志在帧上，标签级标志只是「所有帧都做了」的简写，帧长字段不参与。
+        // v2.3 的标签级 unsync 在 walk() 里已经整段还原过了，这里按普通帧切。
+        val allFramesUnsynced = major == 4 && tagFlags and FLAG_UNSYNC != 0
+        val out = ArrayList<Frame>()
+        var pos = 0
+        while (pos + hdr <= region.size) {
+            // 填充字节表示帧区结束
+            if (region[pos] == 0.toByte()) return Walk(out, clean = true)
+
+            // 帧名必须全是可打印 ASCII
+            if (!validId(region, pos, idLen)) break
+            val id = String(region, pos, idLen, Charsets.ISO_8859_1)
+
+            var flag0 = 0
+            var flag1 = 0
+            val size: Int
+            if (major == 2) {
+                size = be24(region, pos + idLen)
+            } else {
+                size = if (syncsafeSizes) {
+                    val allSevenBit = (0 until 4).all { region[pos + idLen + it].toInt() and 0x80 == 0 }
+                    if (allSevenBit) syncsafe(region, pos + idLen) else -1
+                } else {
+                    be32(region, pos + idLen)
+                }
+                if (size < 0) break
+                flag0 = region[pos + idLen + 4].toInt() and 0xFF
+                flag1 = region[pos + idLen + 5].toInt() and 0xFF
+            }
+
+            val bodyEnd = pos + hdr + size
+            if (bodyEnd > region.size) break
+
+            var body = region.copyOfRange(pos + hdr, bodyEnd)
+            if (allFramesUnsynced || (major == 4 && flag1 and V24_FRAME_UNSYNC != 0)) {
+                body = deUnsync(body)
+                flag1 = flag1 and V24_FRAME_UNSYNC.inv()
+            }
+            out.add(Frame(id, flag0, flag1, body))
+            pos = bodyEnd
+            if (pos == region.size) return Walk(out, clean = true)
+        }
+        return Walk(out, clean = false)
+    }
+
+    /** unsynchronisation 的逆变换：把每个 `FF 00` 还原成 `FF`。 */
+    private fun deUnsync(src: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(src.size)
+        var i = 0
+        while (i < src.size) {
+            val b = src[i]
+            out.write(b.toInt())
+            i += if (b == FF && i + 1 < src.size && src[i + 1] == 0.toByte()) 2 else 1
+        }
+        return out.toByteArray()
+    }
+
+    /** 帧名必须全是可打印 ASCII（与宿主解析器的容错口径一致，不卡死在 A-Z0-9）。 */
+    private fun validId(b: ByteArray, pos: Int, len: Int): Boolean {
+        for (i in 0 until len) {
+            val c = b[pos + i].toInt() and 0xFF
+            if (c < 0x20 || c > 0x7E) return false
+        }
+        return true
+    }
+
+    /**
+     * 标签里是否已有可读的 [frameId] 帧。
+     *
+     * ## 必须逐帧遍历，不能整个标签区搜字节
+     *
+     * 早期实现直接 `buf.find(id)`，会在两种情况下误判：
+     * 1. **填充之后的帧**：旧实现把新帧写到了尾部填充后面，
+     *    宿主的 jaudiotagger 扫到填充就停，读不到 —— 但我们自己
+     *    整区搜索却「找到」了，于是误以为已存在，跳过重写。
+     * 2. 帧内容里恰好出现相同四字节。
+     *
+     * 被压缩 / 加密的帧宿主解不开，不算「已有」（封面会再写一个可读的）。
+     * v2.2 的封面帧叫 `PIC`，查 APIC 时一并认。
+     */
+    private fun hasFrame(parsed: Parsed, frameId: String): Boolean {
+        val major = parsed.header.majorVersion
+        return parsed.frames.any { frame ->
+            val sameName = frame.id == frameId || (frameId == "APIC" && major == 2 && frame.id == "PIC")
+            val readable = when (major) {
+                4 -> frame.flag1 and (V24_FRAME_COMPRESSED or V24_FRAME_ENCRYPTED) == 0
+                2 -> true
+                else -> frame.flag1 and (V23_FRAME_COMPRESSED or V23_FRAME_ENCRYPTED) == 0
+            }
+            sameName && readable
+        }
+    }
+
+    /** 文件没有 ID3 标签时新建的标签：v2.3，只含 APIC。原文件整个都是音频，由 [replaceAtomically] 原样接在后面。 */
+    private fun freshTag(cover: ByteArray, mime: String): ByteArray {
         val apic = buildApicFrame(cover, mime)
         val total = apic.size
         val out = ByteArray(10 + total)
@@ -154,18 +421,7 @@ object Id3CoverWriter {
         out[8] = ((total shr 7) and 0x7F).toByte()
         out[9] = (total and 0x7F).toByte()
         System.arraycopy(apic, 0, out, 10, apic.size)
-
-        // 读原文件全部内容（没有标签时整个就是音频），拼到新标签后面
-        val audio = ByteArray(raf.length().toInt())
-        raf.seek(0)
-        raf.readFully(audio)
-
-        raf.seek(0)
-        raf.setLength(0)
-        raf.write(out)
-        raf.write(audio)
-        Diag.info(TAG, "已新建 ID3 标签并写入封面（${cover.size} 字节）")
-        return true
+        return out
     }
 
     /**
@@ -191,89 +447,100 @@ object Id3CoverWriter {
      * 3. 追加新帧
      *
      * 这样无论原标签是否损坏，输出都是合法的。
+     *
+     * ## 标志位要与内容一致
+     *
+     * 扩展头、页脚不保留，unsync 已经还原 —— 对应的标签标志位必须清掉，
+     * 否则读取方会去找不存在的东西。其余标志（v2.3 的实验位等）原样保留。
+     *
+     * 只产出标签本身，不碰文件；音频由 [replaceAtomically] 原样接在后面。
      */
-    private fun appendApic(raf: RandomAccessFile, header: Header, cover: ByteArray, mime: String) {
-        val apic = buildApicFrame(cover, mime)
-        val oldFrames = readFrames(raf, header)
-        rewriteWithFrames(raf, header, oldFrames + apic)
-        Diag.info(
-            TAG,
-            "已写入封面帧（${cover.size} 字节，保留原帧 ${oldFrames.size} 个）",
-        )
+    private fun buildTag(parsed: Parsed, frames: List<Frame>): ByteArray {
+        val header = parsed.header
+        val major = header.majorVersion
+        val encoded = frames.map { encodeFrame(it, major) }
+        val tagSize = encoded.sumOf { it.size }
+
+        var clear = FLAG_UNSYNC or FLAG_EXTENDED
+        if (major == 4) clear = clear or FLAG_FOOTER
+        val flags = header.flags and clear.inv()
+
+        val tag = ByteArray(10 + tagSize)
+        tag[0] = 'I'.code.toByte(); tag[1] = 'D'.code.toByte(); tag[2] = '3'.code.toByte()
+        tag[3] = major.toByte(); tag[4] = 0
+        tag[5] = flags.toByte()
+        tag[6] = ((tagSize shr 21) and 0x7F).toByte()
+        tag[7] = ((tagSize shr 14) and 0x7F).toByte()
+        tag[8] = ((tagSize shr 7) and 0x7F).toByte()
+        tag[9] = (tagSize and 0x7F).toByte()
+        var at = 10
+        for (f in encoded) {
+            System.arraycopy(f, 0, tag, at, f.size)
+            at += f.size
+        }
+        return tag
     }
 
     /**
-     * 逐个解析标签里的帧。
+     * 把「新标签 + 从 [audioStart] 起的原音频」写进同目录的临时文件，写完再整体替换 [audioFile]。
      *
-     * 遇到以下情况立即停止（与宿主解析器行为一致）：
-     * - 填充字节（全 0）
-     * - 越界
-     * - 帧名不是 ASCII 字母/数字
-     *
-     * 返回的是**帧的完整字节**（10 字节头 + body）。
+     * 原文件从头到尾只读。返回 false 表示没换成 —— 此刻磁盘上仍是原来那一份：
+     * 替换被拒（宿主正开着这个文件，见 [replaceByMove]）或者中途出错。任何路径都不留临时文件。
      */
-    private fun readFrames(raf: RandomAccessFile, header: Header): List<ByteArray> {
-        raf.seek(10)
-        val tag = ByteArray(header.tagSize.coerceAtMost(Int.MAX_VALUE))
-        val read = raf.read(tag)
-        if (read < 10) return emptyList()
-
-        val out = ArrayList<ByteArray>()
-        var pos = 0
-        while (pos + 10 <= read) {
-            // 填充字节表示帧区结束
-            if (tag[pos] == 0.toByte()) break
-
-            // 帧名必须全是可打印 ASCII
-            var validName = true
-            for (i in 0 until 4) {
-                val c = tag[pos + i].toInt() and 0xFF
-                if (c < 0x20 || c > 0x7E) { validName = false; break }
+    private fun replaceAtomically(audioFile: File, tag: ByteArray, audioStart: Long): Boolean {
+        // 临时文件名每次唯一：同一个目录里可能还有别的文件正在写标签
+        val tmp = File(
+            audioFile.parentFile,
+            audioFile.name + "." + Thread.currentThread().id + "-" + System.nanoTime() + TMP_SUFFIX,
+        )
+        try {
+            BufferedOutputStream(FileOutputStream(tmp)).use { out ->
+                out.write(tag)
+                beforeAudioCopyForTest?.invoke()
+                // 音频数据原样复制（按 64KB 分段，不把整首歌读进内存）
+                RandomAccessFile(audioFile, "r").use { src ->
+                    src.seek(audioStart)
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
             }
-            if (!validName) break
-
-            val size = ((tag[pos + 4].toInt() and 0xFF) shl 24) or
-                ((tag[pos + 5].toInt() and 0xFF) shl 16) or
-                ((tag[pos + 6].toInt() and 0xFF) shl 8) or
-                (tag[pos + 7].toInt() and 0xFF)
-            if (size < 0 || pos + 10 + size > read) break
-
-            out.add(tag.copyOfRange(pos, pos + 10 + size))
-            pos += 10 + size
+            val moved = replaceForTest?.invoke(tmp, audioFile) ?: replaceByMove(tmp, audioFile)
+            if (!moved) {
+                // 这里**不删目标**：它可能正被宿主读着（见 replaceByMove）。如实报失败，
+                // 文件原封不动 —— 下次缓存命中时 ensureMetadata 会再补。
+                Diag.warn(TAG, "写回失败（改名被拒，文件保持原样；宿主可能正开着它）：${audioFile.name}")
+            }
+            return moved
+        } finally {
+            // 成功时临时文件已经改名成了目标；失败 / 异常时把它清掉
+            if (tmp.exists()) tmp.delete()
         }
+    }
+
+    /** 一个帧按 [major] 版本的帧头格式编码（10 字节头 + 帧体）。 */
+    private fun encodeFrame(frame: Frame, major: Int): ByteArray {
+        val size = if (major == 4) syncsafeBytes(frame.body.size) else be32Bytes(frame.body.size)
+        val out = ByteArray(10 + frame.body.size)
+        frame.id.toByteArray(Charsets.ISO_8859_1).copyInto(out, 0)
+        size.copyInto(out, 4)
+        out[8] = frame.flag0.toByte()
+        out[9] = frame.flag1.toByte()
+        frame.body.copyInto(out, 10)
         return out
     }
 
-    /**
-     * 用给定的帧列表重写整个文件（新标签 + 原音频）。
-     *
-     * 帧列表里的每一项都是「10 字节头 + body」的完整帧。
-     */
-    private fun rewriteWithFrames(raf: RandomAccessFile, header: Header, frames: List<ByteArray>) {
-        val tagSize = frames.sumOf { it.size }
-        val audioStart = 10L + header.tagSize
-        val audioLen = (raf.length() - audioStart).coerceAtLeast(0).toInt()
-        val audio = ByteArray(audioLen)
-        if (audioLen > 0) {
-            raf.seek(audioStart)
-            raf.readFully(audio)
-        }
-
-        val newHeader = ByteArray(10)
-        newHeader[0] = 'I'.code.toByte(); newHeader[1] = 'D'.code.toByte(); newHeader[2] = '3'.code.toByte()
-        newHeader[3] = 3; newHeader[4] = 0
-        newHeader[5] = 0 // flags 清零：原标签的 flags 可能引用了已丢弃的扩展头
-        newHeader[6] = ((tagSize shr 21) and 0x7F).toByte()
-        newHeader[7] = ((tagSize shr 14) and 0x7F).toByte()
-        newHeader[8] = ((tagSize shr 7) and 0x7F).toByte()
-        newHeader[9] = (tagSize and 0x7F).toByte()
-
-        raf.seek(0)
-        raf.setLength(0)
-        raf.write(newHeader)
-        for (f in frames) raf.write(f)
-        if (audio.isNotEmpty()) raf.write(audio)
-    }
+    /** 把一段「10 字节头 + 帧体」的新建帧字节拆成 [Frame]（v2.3 格式，无标志）。 */
+    private fun parseFrame(raw: ByteArray): Frame =
+        Frame(
+            id = String(raw, 0, 4, Charsets.ISO_8859_1),
+            flag0 = raw[8].toInt() and 0xFF,
+            flag1 = raw[9].toInt() and 0xFF,
+            body = raw.copyOfRange(10, raw.size),
+        )
 
     /**
      * 构造 ID3v2.3 APIC 帧。
@@ -284,6 +551,7 @@ object Id3CoverWriter {
      *   + MIME(ASCII, 0 结尾) + pictureType(1) + description(0 结尾)
      *   + pictureData
      * ```
+     * APIC 的帧体格式在 v2.3 与 v2.4 里完全一样，所以 v2.4 标签里可以直接复用。
      */
     private fun buildApicFrame(cover: ByteArray, mime: String): ByteArray {
         val mimeBytes = mime.toByteArray(Charsets.ISO_8859_1)
@@ -295,11 +563,7 @@ object Id3CoverWriter {
         frame[1] = 'P'.code.toByte()
         frame[2] = 'I'.code.toByte()
         frame[3] = 'C'.code.toByte()
-        // 帧大小：ID3v2.3 用普通大端 32 位（不是 syncsafe）
-        frame[4] = ((bodySize shr 24) and 0xFF).toByte()
-        frame[5] = ((bodySize shr 16) and 0xFF).toByte()
-        frame[6] = ((bodySize shr 8) and 0xFF).toByte()
-        frame[7] = (bodySize and 0xFF).toByte()
+        putBe32(frame, 4, bodySize)
         // flags
         frame[8] = 0; frame[9] = 0
 
@@ -321,10 +585,43 @@ object Id3CoverWriter {
         else -> "image/jpeg"
     }
 
+    private fun logUnsupported(file: File, header: Header, what: String) {
+        if (unsupportedLogged.add(file.absolutePath)) {
+            Diag.info(TAG, "ID3v2.${header.majorVersion} 标签暂不支持写入${what}，原标签保持不动：${file.name}")
+        }
+    }
+
+    // ---------------------------------------------------------------- 字节工具
+
+    private fun syncsafe(b: ByteArray, i: Int): Int =
+        ((b[i].toInt() and 0x7F) shl 21) or ((b[i + 1].toInt() and 0x7F) shl 14) or
+            ((b[i + 2].toInt() and 0x7F) shl 7) or (b[i + 3].toInt() and 0x7F)
+
+    private fun syncsafeBytes(n: Int): ByteArray = byteArrayOf(
+        ((n shr 21) and 0x7F).toByte(), ((n shr 14) and 0x7F).toByte(),
+        ((n shr 7) and 0x7F).toByte(), (n and 0x7F).toByte(),
+    )
+
+    private fun be32(b: ByteArray, i: Int): Int =
+        ((b[i].toInt() and 0xFF) shl 24) or ((b[i + 1].toInt() and 0xFF) shl 16) or
+            ((b[i + 2].toInt() and 0xFF) shl 8) or (b[i + 3].toInt() and 0xFF)
+
+    private fun be24(b: ByteArray, i: Int): Int =
+        ((b[i].toInt() and 0xFF) shl 16) or ((b[i + 1].toInt() and 0xFF) shl 8) or (b[i + 2].toInt() and 0xFF)
+
+    private fun putBe32(target: ByteArray, at: Int, n: Int) {
+        be32Bytes(n).copyInto(target, at)
+    }
+
+    private fun be32Bytes(n: Int): ByteArray = byteArrayOf(
+        ((n ushr 24) and 0xFF).toByte(), ((n ushr 16) and 0xFF).toByte(),
+        ((n ushr 8) and 0xFF).toByte(), (n and 0xFF).toByte(),
+    )
+
     // ================================================================ 歌词
 
     /**
-     * 把歌词写入 ID3v2.3 的 **USLT**（Unsynchronised lyrics）帧。
+     * 把歌词写入 ID3v2 的 **USLT**（Unsynchronised lyrics）帧。
      *
      * ## 为什么要写进音频文件
      *
@@ -334,23 +631,26 @@ object Id3CoverWriter {
      *
      * 这也符合用户的要求「歌词内嵌元数据」。
      *
-     * ## USLT 帧结构（ID3v2.3）
+     * ## USLT 帧结构（ID3v2.3 / 2.4 相同）
      *
      * ```
-     * 'USLT' + size(4, 大端) + flags(2)
+     * 'USLT' + size(4) + flags(2)
      *   + encoding(1) + language(3, 如 "chi"/"eng") + descriptor(0 结尾) + lyrics
      * ```
      *
      * 用 UTF-16（encoding=1）存歌词：中文歌词用 ISO-8859-1 会乱码。
+     * 帧长按目标标签的版本编码（v2.3 大端、v2.4 syncsafe）。
+     *
+     * 与 [writeCover] 共用每文件一把锁：两者都在重写同一个文件。
      */
     fun writeLyrics(audioFile: File, lyrics: String, language: String = "chi"): Boolean {
         if (!audioFile.isFile || lyrics.isBlank()) return false
         return try {
-            RandomAccessFile(audioFile, "rw").use { raf ->
-                val header = readHeader(raf) ?: return false
-                if (hasFrame(raf, header, "USLT")) return true
-                appendFrame(raf, header, buildUsltFrame(lyrics, language))
-                true
+            MetadataFileLock.withLock(audioFile) {
+                when (val plan = lyricsPlan(audioFile, lyrics, language)) {
+                    is Plan.Done -> plan.result
+                    is Plan.Write -> commit(audioFile, plan)
+                }
             }
         } catch (e: Exception) {
             Diag.warn(TAG, "写入歌词失败：${e.javaClass.simpleName}: ${e.message}")
@@ -358,48 +658,32 @@ object Id3CoverWriter {
         }
     }
 
-    /**
-     * 标签区里是否已有 `frameId` 帧。
-     *
-     * ## 必须逐帧遍历，不能整个标签区搜字节
-     *
-     * 早期实现直接 `buf.find(id)`，会在两种情况下误判：
-     * 1. **填充之后的帧**：旧实现把新帧写到了尾部填充后面，
-     *    宿主的 jaudiotagger 扫到填充就停，读不到 —— 但我们自己
-     *    整区搜索却「找到」了，于是误以为已存在，跳过重写。
-     * 2. 帧内容里恰好出现相同四字节。
-     *
-     * 现在按「帧头 + 大小」逐帧前进，遇到填充字节立即认为帧区结束，
-     * 与宿主解析器的行为保持一致。
-     */
-    private fun hasFrame(raf: RandomAccessFile, header: Header, frameId: String): Boolean {
-        val want = frameId.toByteArray(Charsets.ISO_8859_1)
-        raf.seek(10)
-        val tag = ByteArray(header.tagSize.coerceAtMost(Int.MAX_VALUE))
-        val read = raf.read(tag)
-        if (read < 10) return false
-
-        var pos = 0
-        while (pos + 10 <= read) {
-            // 填充字节（全 0）表示帧区结束
-            if (tag[pos] == 0.toByte()) return false
-
-            val size = ((tag[pos + 4].toInt() and 0xFF) shl 24) or
-                ((tag[pos + 5].toInt() and 0xFF) shl 16) or
-                ((tag[pos + 6].toInt() and 0xFF) shl 8) or
-                (tag[pos + 7].toInt() and 0xFF)
-            if (size < 0 || pos + 10 + size > read) return false
-
-            var match = true
-            for (i in 0 until 4) {
-                if (tag[pos + i] != want[i]) { match = false; break }
+    /** 只读打开 [audioFile] 读一遍，算出歌词帧要怎么写；返回时句柄已经关了。 */
+    private fun lyricsPlan(audioFile: File, lyrics: String, language: String): Plan =
+        RandomAccessFile(audioFile, "r").use { raf ->
+            val header = readHeader(raf)
+            when {
+                header == null -> Plan.Done(false)
+                !writable(header) -> {
+                    logUnsupported(audioFile, header, "歌词")
+                    Plan.Done(false)
+                }
+                else -> {
+                    val parsed = parse(raf, header)
+                    // 已有歌词就不重复写
+                    if (hasFrame(parsed, "USLT")) {
+                        Plan.Done(true)
+                    } else {
+                        val tag = buildTag(parsed, parsed.frames + parseFrame(buildUsltFrame(lyrics, language)))
+                        Plan.Write(
+                            tag,
+                            parsed.audioStart,
+                            "已写入歌词帧（v2.${header.majorVersion}，保留原帧 ${parsed.frames.size} 个）",
+                        )
+                    }
+                }
             }
-            if (match) return true
-
-            pos += 10 + size
         }
-        return false
-    }
 
     private fun buildUsltFrame(lyrics: String, language: String): ByteArray {
         // UTF-16 带 BOM（encoding=1）
@@ -412,10 +696,7 @@ object Id3CoverWriter {
         frame[1] = 'S'.code.toByte()
         frame[2] = 'L'.code.toByte()
         frame[3] = 'T'.code.toByte()
-        frame[4] = ((bodySize shr 24) and 0xFF).toByte()
-        frame[5] = ((bodySize shr 16) and 0xFF).toByte()
-        frame[6] = ((bodySize shr 8) and 0xFF).toByte()
-        frame[7] = (bodySize and 0xFF).toByte()
+        putBe32(frame, 4, bodySize)
         frame[8] = 0; frame[9] = 0
 
         var pos = 10
@@ -424,17 +705,5 @@ object Id3CoverWriter {
         frame[pos++] = 0; frame[pos++] = 0  // descriptor 空串（UTF-16 的 \0\0）
         System.arraycopy(text, 0, frame, pos, text.size)
         return frame
-    }
-
-    /**
-     * 往已有标签追加一个帧（重建方式）。
-     *
-     * 与 [appendApic] 走同一条「解析旧帧 → 规范重建」的通路，
-     * 因此同样能修复酷狗原始标签里的 1 字节错位问题。
-     */
-    private fun appendFrame(raf: RandomAccessFile, header: Header, frame: ByteArray) {
-        val oldFrames = readFrames(raf, header)
-        rewriteWithFrames(raf, header, oldFrames + frame)
-        Diag.info(TAG, "已写入帧（${frame.size} 字节，保留原帧 ${oldFrames.size} 个）")
     }
 }

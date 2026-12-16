@@ -73,7 +73,10 @@ internal fun takenOnDisk(dir: File, index: CacheIndex): (String, String?) -> Boo
  * 清掉（歌词例外：旧的那份版本更新就替换，见 [needsLrcRewrite]）。
  *
  * @param lock 与并发收编、新下载起名共用的锁（[AudioCache] 持有）
- * @return 改名后的音频；改名失败（正被宿主占用等）返回 null —— 索引不留痕，旧文件原样可用
+ * @param protectedPaths 宿主队列正在引用的文件（[normalizeCachePath] 口径）；在名单里的不改名。
+ *   播放时收编原先假定「播到它的时候队列正在被重建」，但接管宿主恢复的队列之后，
+ *   队列里**其余**的项还指着旧文件名，改了名它们就指向不存在的文件。
+ * @return 改名后的音频；改名失败（正被宿主占用等）或在保护名单里返回 null —— 索引不留痕，旧文件原样可用
  */
 internal fun adoptLegacyCache(
     dir: File,
@@ -84,6 +87,7 @@ internal fun adoptLegacyCache(
     ext: String,
     title: String,
     artist: String,
+    protectedPaths: Set<String> = emptySet(),
 ): File? = synchronized(lock) {
     // 别的线程可能刚收编过同一份
     index.find(key, quality)?.let { e ->
@@ -92,6 +96,10 @@ internal fun adoptLegacyCache(
     }
     val legacy = File(dir, legacyAudioName(key, quality, ext))
     if (!AudioCache.isPlausibleAudio(legacy)) return null
+    if (normalizeCachePath(legacy) in protectedPaths) {
+        Diag.info(AudioCache.TAG, "旧缓存被宿主队列引用，暂不改名：${legacy.name}")
+        return null
+    }
     val entry = index.allocate(key, quality, ext, displayBase(title, artist, key), takenOnDisk(dir, index))
     val target = File(dir, entry.fileName)
     if (!legacy.renameTo(target)) {

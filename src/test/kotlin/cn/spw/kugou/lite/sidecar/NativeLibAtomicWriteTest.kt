@@ -10,6 +10,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /**
@@ -64,8 +65,55 @@ class NativeLibAtomicWriteTest {
         val fresh = ByteArray(2048) { (it * 7).toByte() }
         NativeLibExtractor.atomicWriteBytes(target, fresh)
         assertTrue(target.readBytes().contentEquals(fresh), "重写后必须是新内容")
+        assertNoPartLeftovers()
+    }
+
+    /**
+     * 2026-12-12：替换不了目标时**不许删掉旧目标**（交接文档遗留缺陷）。
+     *
+     * 旧实现是「改名失败 → target.delete() → 再改名」。这里把覆盖式改名注入成恒失败
+     * （模拟目标正被杀毒软件扫描 / 被宿主打开）：旧逻辑随后删掉目标、再改名成功，
+     * 旧内容就这么没了；修复后原样保留并报错，.part 也清掉。
+     */
+    @Test
+    fun `替换失败时保留原目标且不残留 part（字节）`() {
+        val target = File(dir, "lib.dll")
+        val old = ByteArray(64) { 1 }
+        target.writeBytes(old)
+        assertFailsWith<IllegalStateException> {
+            NativeLibExtractor.atomicWriteBytes(target, ByteArray(128) { 2 }) { _, _ -> false }
+        }
+        assertTrue(target.readBytes().contentEquals(old), "替换失败时原目标必须原样保留")
+        assertNoPartLeftovers()
+    }
+
+    @Test
+    fun `替换失败时保留原目标且不残留 part（文本）`() {
+        val target = File(dir, "lib.dll.sha256")
+        target.writeText("old-digest", Charsets.UTF_8)
+        assertFailsWith<IllegalStateException> {
+            NativeLibExtractor.atomicWriteText(target, "new-digest") { _, _ -> false }
+        }
+        assertEquals("old-digest", target.readText(Charsets.UTF_8), "替换失败时原目标必须原样保留")
+        assertNoPartLeftovers()
+    }
+
+    /**
+     * 目标还不存在、覆盖式改名又失败：退回普通改名也要把文件落下去
+     * （首次解压时不能因为「覆盖失败」就没有 dll 可加载）。
+     */
+    @Test
+    fun `目标不存在时覆盖失败退回普通改名`() {
+        val target = File(dir, "lib.dll")
+        NativeLibExtractor.atomicWriteBytes(target, ByteArray(32) { 3 }) { _, _ -> false }
+        assertTrue(target.isFile)
+        assertEquals(32L, target.length())
+        assertNoPartLeftovers()
+    }
+
+    private fun assertNoPartLeftovers() {
         val leftovers = dir.listFiles().orEmpty().filter { it.name.endsWith(".part") }
-        assertTrue(leftovers.isEmpty(), "不得残留 .part")
+        assertTrue(leftovers.isEmpty(), "不得残留 .part，实际：${leftovers.map { it.name }}")
     }
 
     @Test

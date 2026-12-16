@@ -43,4 +43,16 @@ class DownloadResidueSweepTest {
         assertFalse(flacTmp.exists(), "*.flactmp 必须被清扫")
         assertTrue(keep.exists(), "正常缓存文件不得误删")
     }
+
+    @Test
+    fun `configure 清扫 id3tmp 残留`() {
+        // 2026-12-13：ID3 写入改成「临时文件 + 整体替换」之后，写到一半被杀也会留下临时文件，同样要有人回收
+        val cache = File(base, "audio-cache")
+        cache.mkdirs()
+        val id3Tmp = File(cache, "abc-128.mp3.42-123456789.id3tmp").apply { writeBytes(ByteArray(100)) }
+
+        AudioCache.configure(base)
+
+        assertFalse(id3Tmp.exists(), "*.id3tmp 必须被清扫")
+    }
 }
