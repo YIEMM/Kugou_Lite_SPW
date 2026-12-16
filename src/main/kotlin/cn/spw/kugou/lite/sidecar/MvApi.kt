@@ -75,12 +75,17 @@ object MvApi {
             }
         }
 
-        val fetched = runCatching { fetchInfo(song) }.getOrElse { e ->
+        // 请求失败不进缓存（2026-12-13）：`null` 既可能是「确实没有 MV」，也可能是「请求失败」。
+        // 早期一律缓存 10 分钟 —— 边车空闲后第一个请求立刻 502 时，这首歌在 10 分钟内都被
+        // 当成没有 MV，「播放 MV」菜单出不来。只有请求成功（哪怕结果是「没有」）才缓存。
+        val (succeeded, fetched) = runCatching { fetchInfo(song) }.getOrElse { e ->
             lastError = "查询 MV 失败：${e.javaClass.simpleName}"
             Diag.warn(TAG, "查询 MV 失败：${e.message}")
-            null
+            false to null
         }
-        synchronized(cache) { cache[key] = System.currentTimeMillis() to fetched }
+        if (succeeded) {
+            synchronized(cache) { cache[key] = System.currentTimeMillis() to fetched }
+        }
         return fetched
     }
 
@@ -113,8 +118,12 @@ object MvApi {
 
     // ------------------------------------------------------------ 网络（经 sidecar）
 
-    private fun fetchInfo(song: Song): MvInfo? {
-        val albumAudioId = song.albumAudioId.ifBlank { return null }
+    /**
+     * @return 「请求是否成功」与查到的 MV 信息。请求失败时第一项为 false（第二项为 null），
+     *   由 [info] 决定不缓存；没有 album_audio_id 可查也算成功（结果就是「没有」）。
+     */
+    private fun fetchInfo(song: Song): Pair<Boolean, MvInfo?> {
+        val albumAudioId = song.albumAudioId.ifBlank { return true to null }
         val body = KugouApi.getJsonForMv(
             path = "/kmr/audio/mv",
             params = mapOf(
@@ -122,10 +131,10 @@ object MvApi {
                 // fields 必须带 h264/h265，否则响应里没有片源 hash，等于查不到 MV
                 "fields" to "mkv,tags,h264,h265,authors",
             ),
-        ) ?: return null
+        ) ?: return false to null
         val picked = MvCatalog.pick(body)
         Diag.info(TAG, "「${song.title}」MV 查询：albumAudioId=$albumAudioId → ${if (picked == null) "无" else "${picked.sources.size} 档片源"}")
-        return picked
+        return true to picked
     }
 
     private fun fetchDetail(videoId: String): MvDetail {

@@ -184,16 +184,17 @@ object AudioCache {
     }
 
     /**
-     * R-2（审查）：清扫下载中断残留（`*.part` / `*.flactmp`）。
+     * R-2（审查）：清扫下载中断残留（`*.part` / `*.flactmp` / `*.id3tmp`）。
      *
      * listAudioFiles 已排除这些扩展名（不进缓存表、不参与 LRU），所以它们只是
      * **白白占盘**：进程被杀/断电时 ensureLocal 正在写的 part、FlacTagWriter
-     * 正在写的 flactmp 都会残留，且没有任何清理面回收。装机后首次启动
-     * configure 时扫一次即可——那时绝无并发下载（播放器尚未开播），删除安全。
+     * 正在写的 flactmp、Id3CoverWriter 正在写的 id3tmp 都会残留，且没有任何清理面回收。
+     * 装机后首次启动 configure 时扫一次即可——那时绝无并发下载（播放器尚未开播），删除安全。
      */
     private fun sweepDownloadResidue(cacheDir: File) {
         val swept = cacheDir.listFiles { f ->
             f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".flactmp") ||
+                f.name.endsWith(Id3CoverWriter.TMP_SUFFIX) ||
                 f.name == CacheIndex.FILE_NAME + ".tmp")
         }?.onEach { runCatching { it.delete() } }?.count { !it.exists() } ?: 0
         if (swept > 0) Diag.info(TAG, "启动清扫下载残留：$swept 个文件")
@@ -245,8 +246,23 @@ object AudioCache {
         for (ext in CACHE_AUDIO_EXTS) {
             val legacy = File(cacheDir, cacheName(key, quality, ext))
             if (!isPlausibleAudio(legacy)) continue
+            // 宿主队列还在引用这个文件时不能改名（2026-12-12）。原先这里假定「播到它的时候
+            // 队列正在被重建，新路径会一起写进去」；接管宿主重启后恢复的队列之后这个假定
+            // 不成立：队列里其余的项还指着旧文件名，改了名它们就指向不存在的文件。
+            // 读不到宿主队列时同样不动（与后台扫描 runLegacySweep 同一口径）。
+            // 来源未装配（单元测试）时保持原行为。
+            val provider = hostQueuePaths
+            val protectedPaths: Set<String>? = if (provider == null) {
+                emptySet()
+            } else {
+                runCatching { provider() }.getOrNull()
+            }
+            if (protectedPaths == null) {
+                Diag.info(TAG, "读不到宿主队列，旧缓存暂不改名：${legacy.name}")
+                return legacy
+            }
             val moved = runCatching {
-                adoptLegacyCache(cacheDir, idx, migrateLock, key, quality, ext, song.title, song.singer)
+                adoptLegacyCache(cacheDir, idx, migrateLock, key, quality, ext, song.title, song.singer, protectedPaths)
             }.onFailure {
                 Diag.warn(TAG, "收编旧缓存失败（照常用旧文件）：${it.javaClass.simpleName}: ${it.message}")
             }.getOrNull()
@@ -963,6 +979,16 @@ object AudioCache {
         }
     }
 
+    /**
+     * 下载地址进日志时的摘要：只留主机名。
+     *
+     * 排障要知道的只是「哪台 CDN 回了什么状态码」。地址的其余部分不能进日志：取流地址带签名，
+     * 查询串里的 key / signature 是凭证，路径里也可能是一段带有效期的签名。
+     * 解析不了的地址（没有协议头之类）记「未知主机」，不抛。
+     */
+    internal fun urlHostForLog(url: String): String =
+        runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "未知主机"
+
     /** [download] 的 part 名 `<目标名>.<线程 id>.part` 对应的目标名。 */
     private fun progressKeyOf(part: File): String = part.name.replace(Regex("""\.\d+\.part$"""), "")
 
@@ -982,7 +1008,9 @@ object AudioCache {
                 setRequestProperty("User-Agent", "KugouLite-SPW")
             }
             if (conn.responseCode !in 200..299) {
-                Diag.warn(TAG, "下载 HTTP ${conn.responseCode}：${url.take(60)}…")
+                // 只记主机名：取流地址带签名（查询串里的 key / signature，有的 CDN 把签名放在路径里），
+                // 以前照抄前 60 个字符，地址短一点签名就整个进了日志（2026-12-13）。
+                Diag.warn(TAG, "下载 HTTP ${conn.responseCode}：${urlHostForLog(url)}")
                 return false
             }
             // 进度回调：总长度取响应头声明的；服务端没声明（chunked / 部分 CDN）时退回取流接口
@@ -1120,6 +1148,116 @@ object AudioCache {
     /** 已经排着一轮扫描（同一个时刻一轮足够）。 */
     private val sweepPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /**
+     * 启动后那一轮扫描，见到「读得到队列状态、但队列是空的」时隔多久再看一次，
+     * 以及最多再看几次（之后照常扫）。见 [startupSweepDecision]。
+     *
+     * 真机日志里宿主在启动后十几秒内就恢复了队列（01:37:12 插件启动 → 01:37:26 读到 30 首）；
+     * 10 次 × 3 秒留出三倍以上的余量。没有队列的用户最多晚 30 秒改名，不会永远不改。
+     */
+    internal const val STARTUP_SWEEP_MAX_EMPTY_CHECKS = 10
+    internal const val STARTUP_SWEEP_RECHECK_MS = 3_000L
+
+    /**
+     * 本进程一次队列都没登记过时最多空看几次，以及过了上面那 10 次之后隔多久再看一次。
+     *
+     * ## 为什么不再信一个猜出来的 30 秒（2026-12-13）
+     *
+     * 30 秒是照一次真机日志定的，宿主恢复得比它晚（启动慢、机器卡）就又回到老问题：
+     * 旧文件先被改名，恢复出来的当前曲目「文件已不在」，重新下载。
+     * 从插件这边分不出「用户没有队列」和「宿主还没恢复」，但分得出「本进程登记过队列没有」：
+     * 登记过之后宿主队列就是插件自己建的，恢复不恢复都无所谓；一次都没登记过，宿主就
+     * 随时可能把上次的队列恢复出来，这期间不该改名。所以没登记过就看久一点、看稀一点
+     * （10 次 × 3 秒，之后 30 秒一次，合计约 10 分钟）：给一个宽得多的上限，而不是猜一个点。
+     *
+     * 上限还是要留：真没有队列的用户、只读模式（监听没起来）下登记永远不会发生，
+     * 不能因此永远不改名。用户第一次建队列时 TrackWatcher 另外会排一轮不等队列的扫描。
+     */
+    internal const val STARTUP_SWEEP_MAX_IDLE_CHECKS = 30
+    internal const val STARTUP_SWEEP_IDLE_RECHECK_MS = 30_000L
+
+    /** 仅测试：截住「稍后再看一轮」的重排请求，参数是已经空等的次数。null = 走真实排程。 */
+    @Volatile
+    internal var sweepRescheduleForTest: ((Int) -> Unit)? = null
+
+    /** 仅测试：最近一次「稍后再看一轮」要求的间隔（毫秒）。null = 还没要求过重排。 */
+    @Volatile
+    internal var sweepRescheduleDelayForTest: Long? = null
+
+    /** 仅测试：替换「本进程有没有登记过队列」的来源。null = 用生产的那一个。 */
+    @Volatile
+    internal var hostQueueRegisteredForTest: (() -> Boolean?)? = null
+
+    /**
+     * 本进程有没有登记过队列：true / false；null = 读不到。
+     *
+     * 读的是 TrackWatcher 手里的登记队列：登记过至少有一首，插件停止时会清空、下次启动重新算。
+     * 读的时候抛异常按「不知道」处理（退回原来的上限）。
+     */
+    internal fun hostQueueRegisteredHere(): Boolean? {
+        hostQueueRegisteredForTest?.let { return runCatching(it).getOrNull() }
+        return runCatching { cn.spw.kugou.lite.host.TrackWatcher.snapshot().isNotEmpty() }.getOrNull()
+    }
+
+    /**
+     * 启动那一轮见到空队列最多空看几次（纯函数，供单测锁定）。
+     *
+     * @param registeredHere 本进程有没有登记过队列（[hostQueueRegisteredHere]）；null = 读不到
+     * @return 没登记过时是宽上限 [STARTUP_SWEEP_MAX_IDLE_CHECKS]；登记过、或不知道时
+     *   是原来的 [STARTUP_SWEEP_MAX_EMPTY_CHECKS]
+     */
+    internal fun startupSweepMaxEmptyChecks(registeredHere: Boolean?): Int =
+        if (registeredHere == false) STARTUP_SWEEP_MAX_IDLE_CHECKS else STARTUP_SWEEP_MAX_EMPTY_CHECKS
+
+    /**
+     * 已经空看了 [emptyChecks] 次，隔多久再看一次（毫秒）。
+     * 前面几次看得勤（宿主通常十几秒就恢复），过了原来的次数还没等到就放慢，
+     * 免得没有队列的用户每 3 秒记一行日志。
+     */
+    internal fun startupSweepRecheckDelayMs(emptyChecks: Int): Long =
+        if (emptyChecks < STARTUP_SWEEP_MAX_EMPTY_CHECKS) STARTUP_SWEEP_RECHECK_MS else STARTUP_SWEEP_IDLE_RECHECK_MS
+
+    /** 启动后那一轮扫描此刻怎么办，见 [startupSweepDecision]。 */
+    internal enum class StartupSweepDecision {
+        /** 照常扫。 */
+        SWEEP,
+
+        /** 队列还是空的：这轮不动，隔一会儿再看。 */
+        WAIT_FOR_QUEUE,
+
+        /** 连队列状态都读不到：这轮不动（与以前一样），由下一次换队列再排。 */
+        SKIP_UNREADABLE,
+    }
+
+    /**
+     * 启动后那一轮旧缓存扫描此刻要不要跑（纯函数，供单测锁定）。
+     *
+     * ## 为什么「队列是空的」不能直接扫
+     *
+     * 扫描靠宿主队列里各项的本地路径做豁免：宿主重启后恢复的队列记着旧的哈希文件名，
+     * 改了名那些队列项就指向不存在的文件。豁免名单读自宿主的队列状态，而
+     * **读得到状态、队列却是空的**有两种可能：用户本来就没有队列，或者宿主还没把上次的队列
+     * 恢复出来 —— 从插件这边分不出来。以前只对「读不到状态」才推迟，队列是空的就照常扫，
+     * 宿主恢复得比扫描晚（启动慢、机器卡）的话，被引用的旧文件全被改了名
+     * （交接文档 HANDOFF-bugfix §3.6 列的残余问题）。
+     *
+     * 所以启动那一轮见到空队列先不动，隔一会儿再看；看满 [maxEmptyChecks] 次还是空的
+     * （用户本来就没有队列）才照常扫。换队列后排的扫描不等：那时宿主队列是已知的。
+     *
+     * @param queuePaths 此刻读到的宿主队列本地路径；null = 读不到队列状态
+     * @param emptyChecks 已经因为「队列是空的」空等了几次
+     * @param maxEmptyChecks 最多空等几次；0 = 不等
+     */
+    internal fun startupSweepDecision(
+        queuePaths: Set<String>?,
+        emptyChecks: Int,
+        maxEmptyChecks: Int,
+    ): StartupSweepDecision = when {
+        queuePaths == null -> StartupSweepDecision.SKIP_UNREADABLE
+        queuePaths.isEmpty() && emptyChecks < maxEmptyChecks -> StartupSweepDecision.WAIT_FOR_QUEUE
+        else -> StartupSweepDecision.SWEEP
+    }
+
     /** 扫描线程：首个任务排进来时才会真正起线程；停掉之后再排会重新建。 */
     @Volatile
     private var sweeper: java.util.concurrent.ScheduledExecutorService? = null
@@ -1142,15 +1280,18 @@ object AudioCache {
      * 单元测试直接调 [runLegacySweep]。
      *
      * @param delayMs 延后多久：启动后要等宿主把上次的队列恢复出来，才知道哪些文件不能动
+     * @param waitForHostQueue 启动后那一轮传 true：见到空队列先不动、隔一会儿再看
+     *   （见 [startupSweepDecision]）。换队列后排的扫描传 false
+     * @param emptyChecks 已经空等了几次（重排时自己带上）
      */
-    fun scheduleLegacySweep(delayMs: Long = 0L) {
+    fun scheduleLegacySweep(delayMs: Long = 0L, waitForHostQueue: Boolean = false, emptyChecks: Int = 0) {
         if (dir == null || hostQueuePaths == null) return
         if (!sweepPending.compareAndSet(false, true)) return
         runCatching {
             sweeper().schedule(
                 {
                     sweepPending.set(false)
-                    runCatching { runLegacySweep() }.onFailure {
+                    runCatching { runLegacySweep(waitForHostQueue, emptyChecks) }.onFailure {
                         Diag.warn(TAG, "旧缓存扫描异常（下次再试）：${it.javaClass.simpleName}: ${it.message}")
                     }
                 },
@@ -1169,22 +1310,39 @@ object AudioCache {
     }
 
     /**
-     * 立刻跑一轮扫描；读不到宿主队列时返回 null（不知道哪些文件正被引用，这轮不动）。
+     * 立刻跑一轮扫描；这一轮没有扫（读不到宿主队列，或者启动那一轮还在等队列出现）时返回 null。
      * 仅供测试与 [scheduleLegacySweep] 调用。
+     *
+     * @param waitForHostQueue 见 [scheduleLegacySweep]
+     * @param emptyChecks 见 [scheduleLegacySweep]
      */
-    internal fun runLegacySweep(): LegacySweepResult? {
+    internal fun runLegacySweep(waitForHostQueue: Boolean = false, emptyChecks: Int = 0): LegacySweepResult? {
         val cacheDir = dir ?: return null
         val idx = index ?: return null
         val provider = hostQueuePaths
-        val protectedPaths: Set<String> = if (provider == null) {
+        val protectedPaths: Set<String>? = if (provider == null) {
             emptySet()
         } else {
-            runCatching { provider() }.getOrElse { null } ?: run {
+            runCatching { provider() }.getOrElse { null }
+        }
+        // 没登记过队列时上限放宽（见 STARTUP_SWEEP_MAX_IDLE_CHECKS）；换队列后排的扫描照旧不等。
+        val maxEmptyChecks = if (waitForHostQueue) startupSweepMaxEmptyChecks(hostQueueRegisteredHere()) else 0
+        when (startupSweepDecision(protectedPaths, emptyChecks, maxEmptyChecks)) {
+            StartupSweepDecision.SKIP_UNREADABLE -> {
                 Diag.info(TAG, "读不到宿主播放队列，旧缓存改名推迟到下次")
                 return null
             }
+            StartupSweepDecision.WAIT_FOR_QUEUE -> {
+                val delayMs = startupSweepRecheckDelayMs(emptyChecks)
+                Diag.info(TAG, "宿主队列还是空的（可能还没恢复），旧缓存改名 ${delayMs / 1000} 秒后再看（第 ${emptyChecks + 1} 次）")
+                sweepRescheduleDelayForTest = delayMs
+                sweepRescheduleForTest?.invoke(emptyChecks + 1)
+                    ?: scheduleLegacySweep(delayMs, waitForHostQueue = true, emptyChecks + 1)
+                return null
+            }
+            StartupSweepDecision.SWEEP -> Unit
         }
-        val result = sweepLegacyCache(cacheDir, idx, migrateLock, protectedPaths, AudioTags::readTitleArtist)
+        val result = sweepLegacyCache(cacheDir, idx, migrateLock, protectedPaths.orEmpty(), AudioTags::readTitleArtist)
         if (result.touched) {
             Diag.info(
                 TAG,

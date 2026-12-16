@@ -248,6 +248,13 @@ object WelfareApi {
             ),
             noCache = true,
         ) ?: return false
+        // 2026-12-13：这个入口连非 2xx 的回包也返回。边车 transport_error（HTTP 502 +
+        // `{"status":0,"msg":{}}`）里根本没有 error_code，缺省值 0 会被下一行当成「验证通过」——
+        // 滑块票据根本没送到上游，界面却按通过处理。非 2xx 一律算失败。
+        if (raw.httpStatus !in 200..299) {
+            Diag.warn(TAG, "提交验证码失败：HTTP ${raw.httpStatus}")
+            return false
+        }
         val resp = parseYouthResp(raw.body)
         // MD3：result['status'] == 1 || result['error_code'] == 0 视为验证通过
         return resp.status == 1 || resp.errorCode == 0
@@ -294,8 +301,12 @@ object WelfareApi {
         val f = file ?: return
         runCatching {
             f.parentFile?.mkdirs()
-            f.outputStream().use { p.store(it, "Kugou Lite welfare settings") }
-        }.onFailure { Diag.warn(TAG, "保存福利配置失败：${it.message}") }
+        }
+        // 2026-12-13 起经 NAtomicProps 落盘（先写临时文件再整体替换），写失败时旧文件原样还在。
+        // 内存里的值（cache）在上面已经更新：写不进磁盘时本次会话内仍然生效。
+        if (!NAtomicProps.store(f, p, "Kugou Lite welfare settings")) {
+            Diag.warn(TAG, "保存福利配置失败，磁盘上仍是之前的那一份")
+        }
     }
 
     /**
@@ -325,6 +336,13 @@ internal class YouthResp(
     val errorCode: Int,
     val errorMsg: String,
     val ssaCode: String,
+    /**
+     * 回包里**有没有** `error_code` 这个字段（2026-12-13）。
+     * [errorCode] 对缺失的字段缺省成 0，而成功判定里有一支是「error_code==0」—— 不区分的话，
+     * 边车没把请求送到上游的回包（HTTP 502 + `{"status":0,"msg":{}}`，没有 error_code）就成了「成功」。
+     * 参照实现（MD3 脚本）里字段缺失并不等于 0。
+     */
+    val hasErrorCode: Boolean = true,
 )
 
 /** 解析 youth 响应（error_msg 缺失时回退 msg，与 MD3 `error_msg ?? msg` 同序）。 */
@@ -334,6 +352,7 @@ internal fun parseYouthResp(body: Any?): YouthResp = YouthResp(
     errorMsg = (JsonLite.asString(JsonLite.dig(body, "error_msg"))
         ?: JsonLite.asString(JsonLite.dig(body, "msg"))).orEmpty(),
     ssaCode = JsonLite.asString(JsonLite.dig(body, "ssaCode")).orEmpty(),
+    hasErrorCode = JsonLite.dig(body, "error_code") != null,
 )
 
 /**
@@ -351,11 +370,11 @@ internal data class StepResult(val ok: Boolean, val msg: String, val ssaCode: St
  * upgrade 用：UPGRADE_OK / UPGRADE_ALREADY / NEED_VERIFY / FAILURE。
  */
 internal enum class ClaimVerdict {
-    /** claim 成功：status==1 或 error_code==0（MD3 claimOk） */
+    /** claim 成功：status==1，或 error_code **明确**为 0（MD3 claimOk；字段缺失不算，见 [YouthResp.hasErrorCode]） */
     SUCCESS,
     /** 今日已领取（131001）——MD3 claimAlreadyDone，不阻断 upgrade */
     ALREADY,
-    /** upgrade 成功：status==1 或 error_code==0（MD3 upgradeOk） */
+    /** upgrade 成功：status==1，或 error_code 明确为 0（MD3 upgradeOk） */
     UPGRADE_OK,
     /** 已升级过概念版（20030/131001/上游中文提示）——MD3 upgradeAlreadyDone */
     UPGRADE_ALREADY,
@@ -376,7 +395,7 @@ internal enum class ClaimVerdict {
  * 一致，用户无感；此处修正为与上游完全一致）。
  */
 internal fun classifyClaim(resp: YouthResp): ClaimVerdict = when {
-    resp.status == 1 || resp.errorCode == 0 -> ClaimVerdict.SUCCESS
+    resp.status == 1 || (resp.hasErrorCode && resp.errorCode == 0) -> ClaimVerdict.SUCCESS
     resp.errorCode == 131001 -> ClaimVerdict.ALREADY
     resp.errorCode == 20028 && resp.ssaCode.isNotEmpty() -> ClaimVerdict.NEED_VERIFY
     else -> ClaimVerdict.FAILURE
@@ -384,7 +403,7 @@ internal fun classifyClaim(resp: YouthResp): ClaimVerdict = when {
 
 /** upgrade（升级概念版）判定。msg 提示兜底是 MD3 `_containsUpgradeDoneHint` 的移植。 */
 internal fun classifyUpgrade(resp: YouthResp): ClaimVerdict = when {
-    resp.status == 1 || resp.errorCode == 0 -> ClaimVerdict.UPGRADE_OK
+    resp.status == 1 || (resp.hasErrorCode && resp.errorCode == 0) -> ClaimVerdict.UPGRADE_OK
     resp.errorCode == 20030 || resp.errorCode == 131001 || containsUpgradeDoneHint(resp.errorMsg) ->
         ClaimVerdict.UPGRADE_ALREADY
     resp.errorCode == 20028 && resp.ssaCode.isNotEmpty() -> ClaimVerdict.NEED_VERIFY

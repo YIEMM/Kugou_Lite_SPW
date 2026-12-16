@@ -115,8 +115,14 @@ object AuthStore {
             val enc = cryptor?.encrypt(plain) ?: return
             props.remove(KEY_TOKEN)
             props.setProperty(KEY_TOKEN_ENC, enc)
-            f.outputStream().use { props.store(it, "Kugou Lite login state") }
-            Diag.info(TAG, "登录 token 已从明文迁移为加密存储")
+            // 2026-12-13 起经 NAtomicProps 落盘（先写临时文件再整体替换）。此前直接写目标文件：
+            // `FileOutputStream` 一打开就把明文 token 那份截成 0，写到一半失败时
+            // 「迁移失败保留明文」这句话并不成立 —— 用户下次启动登录态直接没了。
+            if (NAtomicProps.store(f, props, "Kugou Lite login state")) {
+                Diag.info(TAG, "登录 token 已从明文迁移为加密存储")
+            } else {
+                Diag.warn(TAG, "登录 token 迁移为加密存储失败，保留明文（下次启动再试）")
+            }
         }
     }
 
@@ -154,8 +160,13 @@ object AuthStore {
                     cryptor?.encrypt(v)?.let { setProperty(KEY_VIP_TOKEN_ENC, it) }
                 }
             }
-            f.outputStream().use { props.store(it, "Kugou Lite login state") }
-            Diag.info(TAG, "登录态已保存（token 加密）：用户 ${nickname ?: userId}")
+            // 2026-12-13：经 NAtomicProps 落盘。写失败时磁盘上仍是之前那一份（不再是空文件或半截文件），
+            // 本次会话内内存里的登录态照常生效。
+            if (NAtomicProps.store(f, props, "Kugou Lite login state")) {
+                Diag.info(TAG, "登录态已保存（token 加密）：用户 ${nickname ?: userId}")
+            } else {
+                Diag.warn(TAG, "登录态写入磁盘失败（本次会话内仍然有效，磁盘上是之前的那一份）")
+            }
         } catch (e: Exception) {
             Diag.warn(TAG, "保存登录态失败：${e.message}")
         }
@@ -166,7 +177,13 @@ object AuthStore {
         userId = null
         nickname = null
         vipToken = null
-        runCatching { file?.delete() }
+        val f = file
+        // 2026-12-13：删不掉时（杀软 / 索引服务正占着文件）此前是静默吞掉 —— 用户点了退出登录，
+        // 磁盘上那份加密 token 原样留着，下次启动又被读回来、又成了已登录。退一步把内容清空。
+        if (f != null && f.exists() && !runCatching { f.delete() }.getOrDefault(false)) {
+            Diag.warn(TAG, "登录态文件删不掉（可能被其它程序占用），改为清空内容")
+            NAtomicProps.store(f, Properties(), "Kugou Lite login state")
+        }
         Diag.info(TAG, "登录态已清除")
     }
 }

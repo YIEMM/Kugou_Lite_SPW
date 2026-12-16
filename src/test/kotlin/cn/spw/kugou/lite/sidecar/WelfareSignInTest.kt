@@ -7,6 +7,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -31,7 +32,8 @@ import kotlin.test.assertTrue
  *
  * ## 契约
  * - 非 2xx 的 JSON body 必须保留（MD3 `_post` 的 DioException catch 语义）
- * - claim 判定：status==1 ‖ error_code==0 成功；131001=今日已领取（继续 upgrade）；
+ * - claim 判定：status==1 ‖ **明确写了**的 error_code==0 成功（字段缺失不算，2026-12-13，见「三之二」）；
+ *   131001=今日已领取（继续 upgrade）；
  *   20028+ssaCode=需二次验证；**20033 不算已领取**（MD3 口径里 claimAlreadyDone 只有 131001）
  * - upgrade 判定：status==1 ‖ error_code==0；20030/131001/上游中文提示（已升级/已领取/…）
  *   算已升级过（MD3 `_containsUpgradeDoneHint`）
@@ -297,6 +299,48 @@ class WelfareSignInTest {
         val (ok, msg) = WelfareApi.signIn("2026-11-28")
         assertTrue(ok, msg)
         assertEquals("签到成功（概念版会员）", msg)
+    }
+
+    // ------------------------------------------------------------------
+    // 三之二、没送到上游的回包不能算成功（2026-12-13）
+    //
+    // 边车自己没把请求送达上游时，回的是 HTTP 502 + `{"status":0,"msg":{}}`，里面**没有 error_code**
+    // （request.rs `transport_error`；「边车空闲后第一个请求立刻 502」就是这一种，见 NServerErrorRetryTest）。
+    // 而 parseYouthResp 对缺失的 error_code 缺省成 0，判定又是「status==1 或 error_code==0」——
+    // 于是签到被判成成功、当天打了勾，实际什么都没领。参照实现（MD3 脚本）里「字段缺失」并不等于 0。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `请求没送到上游时签到算失败，不打勾`() {
+        serve(
+            "/youth/day/vip" to (502 to """{"status":0,"msg":{}}"""),
+            "/youth/day/vip/upgrade" to (502 to """{"status":0,"msg":{}}"""),
+        )
+        val (ok, msg) = WelfareApi.signIn("2026-11-28")
+        assertFalse(ok, "边车没把请求送到上游，不能算签到成功：$msg")
+        assertFalse(WelfareApi.signedDays("10086").contains("2026-11-28"), "没领到就不得写入打卡日历")
+    }
+
+    @Test
+    fun `回包不是 JSON 时签到也算失败`() {
+        serve(
+            "/youth/day/vip" to (502 to "<html>busy</html>"),
+            "/youth/day/vip/upgrade" to (502 to "<html>busy</html>"),
+        )
+        val (ok, msg) = WelfareApi.signIn("2026-11-28")
+        assertFalse(ok, "回包不是 JSON，不能算签到成功：$msg")
+        assertFalse(WelfareApi.signedDays("10086").contains("2026-11-28"), "没领到就不得写入打卡日历")
+    }
+
+    @Test
+    fun `升级那一步没送到上游时签到算失败，不打勾`() {
+        serve(
+            "/youth/day/vip" to (200 to """{"status":1,"error_code":0}"""),
+            "/youth/day/vip/upgrade" to (502 to """{"status":0,"msg":{}}"""),
+        )
+        val (ok, msg) = WelfareApi.signIn("2026-11-28")
+        assertFalse(ok, "升级没送到上游，不能算签到成功：$msg")
+        assertFalse(WelfareApi.signedDays("10086").contains("2026-11-28"), "没升成就不得写入打卡日历")
     }
 
     // ------------------------------------------------------------------

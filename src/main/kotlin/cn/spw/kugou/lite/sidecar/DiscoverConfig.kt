@@ -163,7 +163,10 @@ object DiscoverConfig {
             f.parentFile?.mkdirs()
             val props = Properties()
             c.toProperties().forEach { (k, v) -> props.setProperty(k, v) }
-            f.outputStream().use { props.store(it, "Kugou Lite discover config") }
+            // 2026-12-13 起经 NAtomicProps 落盘（先写临时文件再整体替换），写失败时旧文件原样还在
+            if (!NAtomicProps.store(f, props, "Kugou Lite discover config")) {
+                Diag.warn(TAG, "保存配置失败，磁盘上仍是之前的那一份")
+            }
         } catch (e: Exception) {
             Diag.warn(TAG, "保存配置失败：${e.message}")
         }

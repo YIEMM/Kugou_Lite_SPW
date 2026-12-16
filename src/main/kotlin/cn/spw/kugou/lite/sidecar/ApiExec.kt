@@ -1,7 +1,6 @@
 package cn.spw.kugou.lite.sidecar
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -174,16 +173,5 @@ class MutableAsyncState<T> {
         // 让在飞的请求全部作废，避免 reset 之后又被旧结果填满（BUG-53 的同类问题）。
         generation.incrementAndGet()
         value = Async.Idle
-    }
-}
-
-/** 边车随页面卸载而停止。 */
-@Composable
-fun SidecarLifecycle() {
-    DisposableEffect(Unit) {
-        onDispose {
-            Diag.info("sidecar", "页面卸载，停止边车")
-            SidecarManager.stop()
-        }
     }
 }

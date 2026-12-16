@@ -431,7 +431,11 @@ object Settings {
                 setProperty(KEY_LISTEN_REPORT_ENABLED, listenReportEnabled.toString())
                 setProperty(KEY_LISTEN_REPORT_THRESHOLD, listenReportThresholdSec.toString())
             }
-            f.outputStream().use { props.store(it, "Kugou Lite settings") }
+            // 2026-12-13 起经 NAtomicProps 落盘（先写临时文件再整体替换）：直接写目标文件的话，
+            // 写到一半被打断，磁盘上就是个空文件或半截文件，下次启动设置全丢或读到一半。
+            if (!NAtomicProps.store(f, props, "Kugou Lite settings")) {
+                Diag.warn(TAG, "保存设置失败，磁盘上仍是之前的那一份")
+            }
         } catch (e: Exception) {
             Diag.warn(TAG, "保存设置失败：${e.message}")
         }

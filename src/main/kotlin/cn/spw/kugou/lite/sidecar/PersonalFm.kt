@@ -138,7 +138,10 @@ object PersonalFm {
             if (playtimeSec != null) put("playtime", playtimeSec.toString())
         }
         try {
-            KugouApi.getRaw("/personal/fm", params)
+            // 反馈是写请求，必须绕过边车缓存（2026-12-13）：边车对任何 200 响应按
+            // `host + url` 缓存 120 秒、不分读写。同一首歌 2 分钟内的第二次反馈
+            // 根本到不了上游，拿回的是上一次的回包。
+            KugouApi.getRaw("/personal/fm", params, noCache = true)
             Diag.info(TAG, "反馈 action=$action hash=${song.hash.take(8)} 已上报")
         } catch (e: Exception) {
             Diag.warn(TAG, "反馈上报失败（不影响播放）：${e.message}")

@@ -5,6 +5,8 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 酷狗边车的 HTTP 客户端。
@@ -36,7 +38,8 @@ object KugouApi {
 
     private const val TAG = "api"
     private const val CONNECT_TIMEOUT_MS = 6_000
-    private const val READ_TIMEOUT_MS = 12_000
+
+    // 读超时见 DEFAULT_READ_TIMEOUT_MS / REPORT_READ_TIMEOUT_MS（2026-12-13 起按请求类型区分）。
 
     /**
      * 收藏页 page_id —— 解锁「已收藏但无版权」曲目用。
@@ -56,19 +59,43 @@ object KugouApi {
      */
     const val PROBE_INTERVAL_MS = 3000L
 
-    /** 最近一次调用是否因未登录被拒（20028）。UI 据此提示去登录。 */
+    /** 最近一次调用是否因登录态被拒（未登录撞上 20028，或 token 过期 20017 / 20018）。UI 据此提示去登录。 */
     @Volatile
     var lastNeedsLogin: Boolean = false
         private set
 
     /**
+     * 最近一次调用是否撞上酷狗风控（2026-12-12，交接文档第九节第 14 项）。
+     *
+     * 已登录却被要求验证（errcode 20028 / 「本次请求需要验证」）不是登录失效：
+     * 重新登录解决不了，要去**酷狗官方客户端**过一次验证码，过完即恢复。
+     * 早期把它归进 [lastNeedsLogin]，界面于是显示「登录已失效，请重新扫码登录」，
+     * 用户照做也没用。UI 看到本标记时应提示 [RISK_CONTROL_MESSAGE]。
+     *
+     * 与 [lastNeedsLogin] 一样只描述**最近一次**调用，下一次成功即清零。
+     */
+    @Volatile
+    var lastRiskControl: Boolean = false
+        private set
+
+    /** 风控时的统一文案（也是 [lastError] 的值）。 */
+    const val RISK_CONTROL_MESSAGE = "酷狗要求安全验证：请在酷狗官方客户端完成验证后重试"
+
+    /**
+     * 边车没起来时写进 [lastError] 的文案。`TrackWatcher` 认这个开头，把这类失败当成
+     * 「等边车」而不是曲目自己的问题（见 `StreamRetryPolicy.onFailure` 的 waitForSidecar）。
+     */
+    internal const val SIDECAR_DOWN_ERROR = "在线服务未启动"
+
+    /**
      * 供兄弟 API 对象（SearchApi/SquareApi/…）在**未登录短路**时统一标记。
      * 只在「本该登录却没登录、连请求都没发」的场景使用；
-     * 网络层自身的登录失效判定走 [get] 内部（20017/20018/20028）。
+     * 网络层自身的登录态判定走 [get] 内部（见 [classifyAuthBody]）。
      */
     internal fun markNeedsLogin() {
         lastNeedsLogin = true
-        lastError = "登录已失效，请重新扫码登录"
+        lastRiskControl = false
+        lastError = if (AuthStore.isLoggedIn) "登录已失效，请重新扫码登录" else "需要登录酷狗账号"
     }
 
     @Volatile
@@ -128,6 +155,8 @@ object KugouApi {
                 Diag.info(TAG, "取流成功「${song.title}」请求=${quality} 实际=${it.qualityText}")
                 return it
             }
+            // 登录失效 / 风控：换音质档位、换入口都是白打，还可能在风控期间多挨几刀
+            if (lastNeedsLogin || lastRiskControl) return null
 
             // 第二轮：收藏页解锁（针对受限曲目）
             streamUrlByQuery(query, quality, pageId = COLLECT_PAGE_ID)?.let {
@@ -135,7 +164,7 @@ object KugouApi {
                 return it
             }
 
-            if (lastNeedsLogin) return null // 登录问题，降级也没用
+            if (lastNeedsLogin || lastRiskControl) return null
         }
 
         // 两轮（常规 + 收藏页解锁）都失败：可能是云歌单里用户自己上传的
@@ -218,12 +247,19 @@ object KugouApi {
             return null
         }
         streamUrlByQuery(query, quality, pageId = null)?.let { return it }
+        // 2026-12-13：与 [streamUrl]（allowFallback 重载）同口径。此前第一轮因登录失效 / 风控失败后
+        // 仍接着打「收藏页解锁」那一轮：那一轮又带着 allowRefresh=true 再判一次登录失效，
+        // 于是同一个已死的 token 被刷新两次；刷新在途时用户退出登录 / 换了账号的，
+        // 这一轮还会以「已退出」或「新账号」的身份把歌取出来。
+        if (lastNeedsLogin || lastRiskControl) return null
         return streamUrlByQuery(query, quality, pageId = COLLECT_PAGE_ID)
     }
 
     /** 按 hash 取流（保留给只有 hash 的调用方）。 */
     fun streamUrl(hash: String, quality: String = "128"): StreamInfo? {
         streamUrlByQuery("hash=$hash", quality, pageId = null)?.let { return it }
+        // 2026-12-13：同上，登录失效 / 风控后不再打「收藏页解锁」那一轮。
+        if (lastNeedsLogin || lastRiskControl) return null
         return streamUrlByQuery("hash=$hash", quality, pageId = COLLECT_PAGE_ID)
     }
 
@@ -499,6 +535,94 @@ object KugouApi {
     private fun favoritesCollectionId(): String? = buildCollectionId(MY_FAVORITES_LIST_ID)
 
     /**
+     * 边车 apicache 的缓存时长（server.rs `CACHE_DURATION_MS` = 120 秒），外加一点余量。
+     * 写操作之后的这么长时间里，同一份数据在边车里的缓存都可能是旧的。
+     */
+    private const val SIDECAR_CACHE_TTL_MS = 120_000L + 5_000L
+
+    /** 「我的歌单」列表这份缓存的键。 */
+    private const val USER_PLAYLISTS_CACHE_KEY = "user-playlists"
+
+    /**
+     * 「刚写过，缓存里的旧值已经不可信」的截止时刻（键 → 时刻）。
+     *
+     * ## 为什么要自己记（2026-12-12）
+     *
+     * 写请求已经绕过边车缓存（[post] 与各写入口的 `noCache`），但写完之后对同一份
+     * 数据的**读**会命中写之前的旧缓存 —— 边车不知道上游数据变了：
+     *
+     * - 「加入歌单」弹层里刚把一首歌加进 A，再打开弹层，A 的勾选是旧的（没勾）；
+     *   再勾一次就重复加；
+     * - 歌单详情页移除一首歌后刷新，被移除的歌还在；
+     * - 弹层里新建了歌单，下次打开弹层列表里没有它。
+     *
+     * 简单做法是这些读一律 `noCache`，但读歌单曲目是整张拉全，每次都打上游太贵。
+     * 所以只对**刚写过的那一份**绕过缓存，其余照常吃缓存。
+     */
+    private val dirtyUntil = ConcurrentHashMap<String, Long>()
+
+    private fun tracksCacheKey(listId: String): String = "tracks:$listId"
+
+    private fun markDirty(key: String) {
+        dirtyUntil[key] = System.currentTimeMillis() + SIDECAR_CACHE_TTL_MS
+    }
+
+    private fun isDirty(key: String): Boolean = (dirtyUntil[key] ?: 0L) > System.currentTimeMillis()
+
+    /**
+     * 「我的歌单」整份结果的内存缓存（2026-12-13，主控证据 N-G2）。
+     *
+     * 真机 2026-12-12 03:18:54、03:23:57 两次出现「已达翻页上限 20 页（已加载 600 个 / 声明 0）」：
+     * 每次调用 [userPlaylistsResult] 都从第 1 页循环拉满 20 页，两次调用之间没有任何缓存 ——
+     * 歌单页每次打开、长按弹层每次打开都重来一遍；写操作之后 125 秒的「脏」窗口里每一页都
+     * 带 `noCache` 直打上游，而仓库注释自证「4 秒 20+ 次即触发酷狗频控」。
+     *
+     * 所以把拉全的结果在内存里短时复用（[userPlaylistsCacheTtlMs]，与「我喜欢」缓存同口径）。
+     * 失效条件逐条有用例：被写过、换了账号或边车端口、调用方显式要最新数据、
+     * 第 1 页失败或后面某页失败只拿到一部分。拉取全程持锁，同时到达的调用只拉一次。
+     */
+    private val playlistsCacheLock = Any()
+
+    private var playlistsCache: PlaylistsCacheEntry? = null
+
+    /** 「我的歌单」被写过的次数：缓存条目记住自己是在第几次之前拉的，之后任何一次写都让它过期。 */
+    private val playlistsWriteVersion = AtomicLong(0)
+
+    private class PlaylistsCacheEntry(
+        val key: String,
+        val version: Long,
+        val savedAtMs: Long,
+        val result: UserPlaylistsResult,
+    )
+
+    /** 缓存键：边车地址 + 账号。换了账号绝不能沿用；边车换端口（重启）后它自己的 apicache 也是空的。 */
+    private fun playlistsCacheKey(): String = "${SidecarManager.baseUrl}|${AuthStore.userId}|${AuthStore.token}"
+
+    /** 歌单 [listId] 的曲目刚被别的写入口（如 [PlaylistManage]）改过：之后一段时间读它要绕过缓存。 */
+    internal fun markPlaylistTracksDirty(listId: String) {
+        if (listId.isNotBlank()) {
+            markDirty(tracksCacheKey(listId))
+            // 加减歌会改列表里的曲目数，整份列表的缓存也跟着过期
+            playlistsWriteVersion.incrementAndGet()
+        }
+    }
+
+    /** 「我的歌单」列表刚被改过（新建 / 删除）：之后一段时间读列表要绕过缓存。 */
+    internal fun markUserPlaylistsDirty() {
+        markDirty(USER_PLAYLISTS_CACHE_KEY)
+        playlistsWriteVersion.incrementAndGet()
+    }
+
+    /** 「我的歌单」列表此刻是否该绕过缓存读（见 [dirtyUntil]）。 */
+    internal fun userPlaylistsDirty(): Boolean = isDirty(USER_PLAYLISTS_CACHE_KEY)
+
+    /** 单测隔离用：脏标记是进程级状态，前一个用例写过的歌单不该影响后一个用例。 */
+    internal fun resetDirtyMarksForTest() {
+        dirtyUntil.clear()
+        synchronized(playlistsCacheLock) { playlistsCache = null }
+    }
+
+    /**
      * 把歌曲加入「我喜欢」。
      *
      * ## 接口与参数
@@ -560,6 +684,8 @@ object KugouApi {
         val status = JsonLite.asInt(JsonLite.dig(json, "status"), -1)
         return if (status == 1) {
             Diag.info(TAG, "已收藏「${song.title}」到歌单 $listId")
+            // 之后读这个歌单的曲目要绕过边车缓存（见 dirtyUntil）
+            markPlaylistTracksDirty(listId)
             true
         } else {
             val err = JsonLite.asString(JsonLite.dig(json, "error"))
@@ -621,6 +747,8 @@ object KugouApi {
 
         return if (status == 1) {
             Diag.info(TAG, "已取消收藏「${song.title}」（fileid=$fileId）")
+            // 之后读这个歌单的曲目要绕过边车缓存（见 dirtyUntil）
+            markPlaylistTracksDirty(listId)
             true
         } else {
             lastError = "取消收藏失败：status=$status"
@@ -744,7 +872,14 @@ object KugouApi {
             val songPage = runCatching {
                 // 同 lookupFileId：不传 listId，统一走 gid，避开 ownList 的
                 // total 页内兜底（songs.size < rawCount → 提前判底）。
-                playlistSongPage(cid, page = page, pageSize = FavoritePaging.PAGE_SIZE)
+                // noCache 只认「这个歌单曲目刚被改过」（见 dirtyUntil）：
+                // 刚加进歌单的歌，不能拿缓存里改之前的曲目判成「未含」。
+                playlistSongPage(
+                    cid,
+                    page = page,
+                    pageSize = FavoritePaging.PAGE_SIZE,
+                    noCache = isDirty(tracksCacheKey(listId)),
+                )
             }.getOrElse {
                 // 读失败 → false（宁可漏判一次 add，也不要误判「已含」）。
                 Diag.warn(TAG, "判定歌单 $listId 第 $page 页失败：${it.message}")
@@ -973,7 +1108,19 @@ object KugouApi {
     // ---------------------------------------------------------------- 歌单 / 榜单 / 推荐
 
     /**
-     * 我的歌单列表。
+     * 「我的歌单」（只要列表；要区分失败请用 [userPlaylistsResult]）。
+     *
+     * @param fresh 是否绕过边车缓存。缺省按「列表刚被改过没有」自动判断
+     *   （见 [userPlaylistsDirty]）；写操作之后想立刻看到结果时显式传 true。
+     */
+    fun userPlaylists(fresh: Boolean = userPlaylistsDirty()): List<Playlist> = userPlaylistsResult(fresh).playlists
+
+    /**
+     * 我的歌单列表的整体结果：**失败与空分开**（字段名与翻页的说明也在这里）。
+     *
+     * [userPlaylists] 的返回值只有列表，首页失败时只能给空列表，调用方分不清
+     * 「这个账号没有歌单」和「没拿到」（网络抖动 / 登录失效 / 服务端 500）——
+     * 「我的音乐」页曾因此把加载失败显示成「暂无歌单」。
      *
      * ## 字段名（实测 `/user/playlist` 的 `data.info[]`）
      *
@@ -996,16 +1143,58 @@ object KugouApi {
      * 接口一页只给 30 条，这里循环拉全。解析与排序在 [parseUserPlaylists]（纯函数，
      * 字段探测也在那边），续拉判定在 [userPlaylistsShouldFetchNext]，跨页去重在
      * [mergeUserPlaylists]；单页请求见 [userPlaylistPage]。
+     *
+     * 失败与空分开：第 1 页没拿到时 [UserPlaylistsResult.failed] 为真。只要列表的调用方用
+     * [userPlaylists]；要给用户区分「没有歌单」和「没拿到」的调用方用本方法。
+     *
+     * @param fresh 写操作（新建 / 删除歌单）之后的重拉传 true：绕过边车缓存，
+     *   否则 2 分钟内读到的还是操作之前的列表。缺省按「列表刚被改过没有」自动判断
+     *   （见 [userPlaylistsDirty]）；平时进页面吃缓存。
+     *
+     * 拉全的结果会在内存里短时复用（2026-12-13，见 [playlistsCacheLock] 上方的说明）：
+     * 被写过、换了账号、显式 `fresh`、失败或只拿到一部分时不复用。
      */
-    fun userPlaylists(): List<Playlist> {
+    fun userPlaylistsResult(fresh: Boolean = userPlaylistsDirty()): UserPlaylistsResult {
+        val version = playlistsWriteVersion.get()
+        val key = playlistsCacheKey()
+        // 调用方显式要最新数据（此刻并没有「刚写过」）：它自己知道数据变了，缓存里那份不能用。
+        // 脏窗口里的缺省 fresh 例外 —— 写之后已经重拉过一次的话，窗口内复用那一次的结果。
+        val explicitFresh = fresh && !userPlaylistsDirty()
+        synchronized(playlistsCacheLock) {
+            if (!explicitFresh) {
+                playlistsCache?.let { entry ->
+                    if (entry.key == key && entry.version == version &&
+                        System.currentTimeMillis() - entry.savedAtMs < userPlaylistsCacheTtlMs
+                    ) {
+                        return entry.result
+                    }
+                }
+            }
+            val fetched = fetchUserPlaylists(fresh)
+            // 第 1 页失败、或者后面某页失败只拿到一部分：不缓存，下一次调用要能重试 / 补齐
+            if (fetched.complete) {
+                playlistsCache = PlaylistsCacheEntry(key, version, System.currentTimeMillis(), fetched.result)
+            }
+            return fetched.result
+        }
+    }
+
+    /** [fetchUserPlaylists] 的结果：[complete] 为假表示后面某页失败、只拿到一部分。 */
+    private class FetchedPlaylists(val result: UserPlaylistsResult, val complete: Boolean)
+
+    /** 真正去拉「我的歌单」的全部页；调用方是 [userPlaylistsResult]（缓存逻辑在那边）。 */
+    private fun fetchUserPlaylists(fresh: Boolean): FetchedPlaylists {
         // 首页一个参数都不传：URL 必须与旧实现完全一致，边车 apicache 按 URL 回放 2 分钟，
         // 多带任何参数都会让第一屏丢掉缓存命中。后续页只多传 page，见 [userPlaylistPage]。
-        var page = userPlaylistPage(1)
-        // 首页失败：维持现状返回空列表。lastNeedsLogin / lastError 已由 get 写好，这里不碰。
-        // （调用方以非空 List 消费本返回值，不能改成 null。）
+        //
+        // fresh=true（2026-12-12）：新建 / 删除歌单之后的重拉必须绕过缓存。缓存不认
+        // 「上游数据已经变了」—— 刚删的歌单会从缓存里原样冒回来，刚建的反而看不到。
+        var complete = true
+        var page = userPlaylistPage(1, noCache = fresh)
+        // 首页失败：返回空列表并标记失败。lastNeedsLogin / lastError 已由 get 写好，这里不碰。
         if (page.failed) {
-            Diag.warn(TAG, "我的歌单第 1 页加载失败，按空列表返回：${lastError.orEmpty()}")
-            return emptyList()
+            Diag.warn(TAG, "我的歌单第 1 页加载失败：${lastError.orEmpty()}")
+            return FetchedPlaylists(UserPlaylistsResult(emptyList(), failed = true), complete = false)
         }
         // 续拉判定只认原始条数（含解析失败的条目），与 FavoritePaging 的口径一致：
         // 用解析后的条数会把「一页里有坏条目」误判成不满一页而提前停。
@@ -1026,13 +1215,15 @@ object KugouApi {
             )
         ) {
             pages += 1
-            val next = userPlaylistPage(pages)
+            val next = userPlaylistPage(pages, noCache = fresh)
             if (next.failed) {
                 // 失败不是空页：不能当「到底了」的正常结束。已拉到的歌单原样返回（R22 不丢
                 // 数据），失败原因由 get 写在 lastError。上一批 isFavorite 就栽在把失败当空批。
                 Diag.warn(TAG, "我的歌单第 $pages 页加载失败，保留已加载的 ${merged.size} 个：${lastError.orEmpty()}")
                 // 失败的页不算「已拉到的页」：否则第 20 页失败时，触顶判定会把它误当成拉满上限
                 pages -= 1
+                // 只拿到一部分，这份结果不能进缓存（见 userPlaylistsResult）
+                complete = false
                 break
             }
             val before = merged.size
@@ -1064,7 +1255,8 @@ object KugouApi {
             "我的歌单 → ${sorted.size} 个（自建 ${sorted.count { it.isOwn }}，" +
                 "收藏 ${sorted.count { !it.isOwn }}）",
         )
-        return sorted
+        // 首页成功即不算失败：后面某页失败时已拉到的部分照常给出去（见循环内的处理）
+        return FetchedPlaylists(UserPlaylistsResult(sorted, failed = false), complete)
     }
 
     /**
@@ -1076,10 +1268,12 @@ object KugouApi {
      *
      * [get] 返回 null（网络 / 登录态 / 非 2xx）时 [UserPlaylistPage.failed] 置真：
      * 失败不是空页，调用方必须区别对待。
+     *
+     * @param noCache 绕过边车 apicache（写操作之后需要最新数据时置真）
      */
-    internal fun userPlaylistPage(page: Int): UserPlaylistPage {
+    internal fun userPlaylistPage(page: Int, noCache: Boolean = false): UserPlaylistPage {
         val params = if (page <= 1) emptyMap() else mapOf("page" to page.toString())
-        val json = get("/user/playlist", params)
+        val json = get("/user/playlist", params, noCache)
             ?: return UserPlaylistPage(emptyList(), 0, 0, failed = true)
         return UserPlaylistPage(
             items = parseUserPlaylists(json),
@@ -1087,6 +1281,26 @@ object KugouApi {
             declaredTotal = userPlaylistTotal(json),
             failed = false,
         )
+    }
+
+    /**
+     * 「我的歌单」连同成败（见 [userPlaylistsResult]）。
+     *
+     * @property failed 第 1 页就没拿到：此时 [playlists] 必为空，**不代表用户没有歌单**。
+     *   后续页失败不算（已拉到的部分照常返回），原因见 [userPlaylistsResult] 的循环。
+     */
+    class UserPlaylistsResult(val playlists: List<Playlist>, val failed: Boolean) {
+
+        /**
+         * 取出歌单列表；第 1 页失败时抛异常，让调用方的 Async 状态进入 Failure。
+         *
+         * 供「失败必须和空区分」的调用方（如「加入歌单」弹层）使用：直接读 [playlists]
+         * 会把失败当成「没有自建歌单」。
+         */
+        fun playlistsOrFailure(): List<Playlist> {
+            if (failed) throw IllegalStateException(lastError ?: "歌单列表加载失败")
+            return playlists
+        }
     }
 
     /**
@@ -1150,6 +1364,8 @@ object KugouApi {
             return null
         }
         lastError = null
+        // 之后读「我的歌单」列表要绕过边车缓存（见 dirtyUntil）
+        markUserPlaylistsDirty()
         Diag.info(TAG, "新建歌单「$trimmed」listid=$listid private=$private")
         return listid
     }
@@ -1230,20 +1446,26 @@ object KugouApi {
     fun playlistSongs(globalCollectionId: String, page: Int = 1, pageSize: Int = 50): List<Song> =
         playlistSongPage(globalCollectionId, page, pageSize).songs
 
-    /** 同 [playlistSongs]，但额外返回总数与原始条数（供分页判定）。 */
+    /**
+     * 同 [playlistSongs]，但额外返回总数与原始条数（供分页判定）。
+     *
+     * @param noCache 绕过边车 apicache。缺省按 [listId] 判断：这个歌单的曲目刚被改过
+     *   （加歌 / 删歌，见 [dirtyUntil]）就绕过，否则照常吃缓存。
+     */
     fun playlistSongPage(
         globalCollectionId: String,
         page: Int = 1,
         pageSize: Int = 50,
         listId: String = "",
+        noCache: Boolean = listId.isNotBlank() && isDirty(tracksCacheKey(listId)),
     ): SongPage {
         // 有自己的数字 listid → 优先走 track/all/new（能拿到被版权屏蔽的曲目）。
         // 实测该歌单：gid 接口 118 首、/new 接口 122 首。
         if (pickPlaylistSource(listId, globalCollectionId) == PlaylistSource.OwnList) {
-            ownListSongPage(listId, page, pageSize)?.let { return it }
+            ownListSongPage(listId, page, pageSize, noCache)?.let { return it }
             // /new 失败就静默回退 gid 接口，保证不空列表
         }
-        return byGidSongPage(globalCollectionId, page, pageSize)
+        return byGidSongPage(globalCollectionId, page, pageSize, noCache)
     }
 
     /**
@@ -1254,7 +1476,7 @@ object KugouApi {
      * - `timelen` 是**毫秒**
      * - `singername` 空，歌手在 `singerinfo` 里
      */
-    private fun ownListSongPage(listId: String, page: Int, pageSize: Int): SongPage? {
+    private fun ownListSongPage(listId: String, page: Int, pageSize: Int, noCache: Boolean = false): SongPage? {
         val json = get(
             "/playlist/track/all/new",
             mapOf(
@@ -1262,6 +1484,7 @@ object KugouApi {
                 "page" to page.toString(),
                 "pagesize" to pageSize.toString(),
             ),
+            noCache = noCache,
         ) ?: return null
         if (JsonLite.asInt(JsonLite.dig(json, "status")) != 1) return null
 
@@ -1276,7 +1499,11 @@ object KugouApi {
         // 补封面：/new 接口对部分歌返回空 cover（实测 122 首里 6 首）。
         // 用 hash 精确匹配搜索补图，限制次数避免拖慢首屏。
         songs = backfillCovers(songs, maxLookups = 12)
-        val total = JsonLite.asInt(data["count"]).takeIf { it > 0 } ?: songs.size
+        // 2026-12-13：count 缺失或为占位 0 时按「未知」（0）处理，不再兜底成解析后的 songs.size。
+        // 屏蔽占位解析后被丢掉，songs.size 小于本页原始条数；调用方按「已加载 >= total」判底，
+        // 兜底成它就会在第 1 页之后提前停 —— 交接文档点名的旧缺陷，gid 接口与收藏分页都改了，
+        // 只剩这一处。约定与同文件其它接口一致：total <= 0 表示未知，由满页 / 短页判断。
+        val total = JsonLite.asInt(data["count"]).takeIf { it > 0 } ?: 0
         Diag.info(
             TAG,
             "歌单(listid=$listId) 第 $page 页 [own] → 解析 ${songs.size} 首（原始 $rawCount 条），总数 $total",
@@ -1316,7 +1543,8 @@ object KugouApi {
      * 与 [parseSong] 的区别：条目没有 `songname` / `singername`，
      * 只有复合 `name` + `timelen`(ms) + `singerinfo[]`。
      */
-    private fun parseOwnListSong(item: Any?): Song? {
+    // internal 而不是 private：BugProbeTest.probe02 要直接锁定 timelen 的单位
+    internal fun parseOwnListSong(item: Any?): Song? {
         val obj = JsonLite.asObject(item) ?: return null
         val hash = firstString(obj, "hash", "Hash").orEmpty()
         val mixSongId = firstString(obj, "mixsongid", "MixSongID").orEmpty()
@@ -1336,17 +1564,17 @@ object KugouApi {
         val singer = if (singers.isNotEmpty()) singers.joinToString("、") { it.name }
         else singerFromName.ifBlank { "未知歌手" }
 
-        // 时长：timelen 是毫秒，time_length 是秒（N20）。
+        // 时长：/playlist/track/all/new 的 timelen 是**毫秒**（同 /playlist/track/all，
+        // 见 parseDurationSec 的单位表），一律按毫秒换算；time_length 是秒。
         //
-        // 早期用 firstLong(obj, "timelen", "time_length") 取第一个**非 null**，
-        // 而上游经常给 time_length:"" （空串比缺字段更常见）—— asLong("")==0，
-        // 于是 durationMs<=0 直接返回 0，后面的毫秒回退永远走不到，
-        // 播放历史整页时长变 --:--。
-        // 改成：取第一个**正数**，0/空串视为不可用继续尝试下一个字段。
+        // 2026-12-12 之前这里写的是 `if (ms > 100_000) ms / 1000 else ms` —— 量级
+        // 猜单位。100 秒以下的曲目（片段、间奏、短音效）timelen 不到 10 万，
+        // 被原样当成秒：36 秒片段显示成 601:41，再被 Models.durationText 的
+        // 24 小时防线兜成 --:--。这个接口的单位是确定的，不猜。
         val durationSec = run {
             val ms = firstPositiveLong(obj, "timelen")
             if (ms > 0) {
-                return@run if (ms > 100_000) (ms / 1000).toInt() else ms.toInt()
+                return@run (ms / 1000L).toInt()
             }
             val sec = firstPositiveLong(obj, "time_length")
             if (sec > 0) return@run sec.toInt()
@@ -1453,7 +1681,12 @@ object KugouApi {
     }
 
     /** `/playlist/track/all` —— 任意歌单（用 gid）；屏蔽曲目只回占位。 */
-    private fun byGidSongPage(globalCollectionId: String, page: Int, pageSize: Int): SongPage {
+    private fun byGidSongPage(
+        globalCollectionId: String,
+        page: Int,
+        pageSize: Int,
+        noCache: Boolean = false,
+    ): SongPage {
         if (globalCollectionId.isBlank()) return SongPage(emptyList(), 0, 0)
         val json = get(
             "/playlist/track/all",
@@ -1462,6 +1695,7 @@ object KugouApi {
                 "page" to page.toString(),
                 "pagesize" to pageSize.toString(),
             ),
+            noCache = noCache,
         ) ?: return SongPage(emptyList(), 0, 0, failed = true)
 
         val list = JsonLite.asArray(JsonLite.dig(json, "data", "songs"))
@@ -1673,17 +1907,184 @@ object KugouApi {
         return RefreshedLogin(token, userId, vipToken, nickname = null)
     }
 
+    /** 登录态相关的响应类别（见 [classifyAuthBody]）。 */
+    internal enum class AuthFailure {
+        /** 与登录态无关（正常响应，或别的业务错误）。 */
+        None,
+
+        /** 登录态失效：token 过期或被踢（error_code 20017 / 20018），重新登录可解。 */
+        LoginExpired,
+
+        /**
+         * 风控：errcode 20028 / 「本次请求需要验证」。账号已登录时要的是验证码，
+         * 不是重新登录（见 [lastRiskControl]）。
+         */
+        RiskControl,
+    }
+
+    /** 判定登录态相关的错误码。容忍冒号两侧的空白；`200280` 之类更长的码不算。 */
+    private val LOGIN_EXPIRED_RE = Regex("\"error_code\"\\s*:\\s*2001[78](?![0-9])")
+    private val RISK_CODE_RE = Regex("\"errcode\"\\s*:\\s*20028(?![0-9])")
+
     /**
-     * 响应体是否为「登录态失效」。纯函数，供 [get] 与单测共用。
+     * 响应体属于哪一类登录态问题。纯函数，供 [get] / [post] 与单测共用。
      *
-     * - `20028`：本次请求需要验证（行为指纹反爬，未登录时取流就是它）
-     * - `20017` / `20018`：登录态失效（token 过期或被踢）
+     * - `errcode 20028` / 「本次请求需要验证」→ [AuthFailure.RiskControl]
+     * - `error_code 20017` / `20018` → [AuthFailure.LoginExpired]
+     */
+    internal fun classifyAuthBody(body: String): AuthFailure = when {
+        RISK_CODE_RE.containsMatchIn(body) || body.contains("本次请求需要验证") -> AuthFailure.RiskControl
+        LOGIN_EXPIRED_RE.containsMatchIn(body) -> AuthFailure.LoginExpired
+        else -> AuthFailure.None
+    }
+
+    /**
+     * 响应体是否为「登录态有问题」（风控或失效都算）。纯函数，供单测共用。
+     *
+     * 历史上这个判定不区分风控与失效，一律按「需要重新登录」处理；
+     * 现在内部走 [classifyAuthBody]，本函数保留给只关心「要不要拦下」的调用方。
      */
     internal fun needsLoginBody(body: String): Boolean =
-        body.contains("\"errcode\":20028") ||
-            body.contains("本次请求需要验证") ||
-            body.contains("\"error_code\":20017") ||
-            body.contains("\"error_code\":20018")
+        classifyAuthBody(body) != AuthFailure.None
+
+    /**
+     * 凭证类字段的键名（不区分大小写，子串匹配）：写日志前要把它们的值抹掉。
+     *
+     * 2026-12-13 补了后半截（N，日志脱敏复核）：歌词的 `accesskey`、二次验证的 `verifycode`、
+     * 扫码登录的 `qrcode`（就是轮询用的 key，拿到它的人可以在用户确认后领走 token）、
+     * `password` / `pwd`。匹配是子串匹配，多抹无害。
+     */
+    private val SENSITIVE_KEY_RE = Regex(
+        "(?i)token|cookie|secret|userid|user_id|session|sign|dfid|passw|pwd|access_?key|verify_?code|qrcode",
+    )
+
+    /**
+     * 以内联参数形式出现的凭证：地址里的 `?token=…`、`&signature=…`，Cookie 里的 `; userid=…`
+     * （2026-12-13）。键名匹配管不到它们 —— **带签名的取流地址是作为 `url` 这类普通字段的值**
+     * 出现的，键名一点都不可疑。
+     */
+    private val SENSITIVE_PARAM_RE =
+        Regex("(?i)([?&;][ \\t]*(?:[\\w.-]*token|signature|sig|access_?key|dfid|userid|user_id)=)[^&;\"\\s\\\\]+")
+
+    /** `"键":"值"` 或 `"键":数字`，捕获「到值之前」与「值之后」两段。 */
+    private val JSON_FIELD_RE = Regex("(\"[^\"]*\"\\s*:\\s*)(\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+-]*)")
+
+    /** 日志里上游回复的最大长度：够看清错误码与文案，又不会把整个列表灌进日志。 */
+    private const val LOG_BODY_LIMIT = 300
+
+    /**
+     * 把上游回复整理成可以写进日志的样子：凭证字段的值换成 `***`，超长截断。
+     *
+     * 酷狗的回包里通常没有 token，但「通常」不是保证 —— 交接文档对风控提示那条
+     * 特别叮嘱「需确认日志里不含 token」。宁可多抹，不可漏一个。
+     *
+     * 先抹字段、再抹地址里的参数、最后才截断：截断之后再抹，半个凭证就漏出去了。
+     */
+    internal fun redactForLog(body: String): String {
+        val redacted = JSON_FIELD_RE.replace(body) { m ->
+            val key = m.groupValues[1]
+            if (SENSITIVE_KEY_RE.containsMatchIn(key)) "${key}\"***\"" else m.value
+        }
+        val scrubbed = SENSITIVE_PARAM_RE.replace(redacted) { m -> m.groupValues[1] + "***" }
+        return if (scrubbed.length > LOG_BODY_LIMIT) scrubbed.take(LOG_BODY_LIMIT) + "…" else scrubbed
+    }
+
+    /** [checkAuth] 的结论。 */
+    private sealed class AuthCheck {
+        /** 与登录态无关：照常处理这条响应。 */
+        object Pass : AuthCheck()
+
+        /** 登录态有问题且没能自动恢复：[lastError] / [lastNeedsLogin] / [lastRiskControl] 已写好，调用方返回失败。 */
+        object Blocked : AuthCheck()
+
+        /** 登录态已自动刷新，[retried] 是用新凭证重发原请求的结果。 */
+        class Refreshed(val retried: Any?) : AuthCheck()
+    }
+
+    /**
+     * 检查一条响应是不是登录态问题，并按类别处置（[get] 与 [post] 共用）。
+     *
+     * - 风控且已登录：标记 [lastRiskControl]，**不刷新 token**（同样会被拦下，白发两次请求）；
+     * - 风控且未登录：就是「没登录」，标记 [lastNeedsLogin]；
+     * - 登录态失效：先自动刷新一次，成功则用 [retry] 重发原请求并返回其结果；
+     *   刷新失败标记 [lastNeedsLogin]。
+     *
+     * @param retry token 自动刷新成功后调用（实现里必须关掉 allowRefresh，防递归）
+     * @param staleToken 这条请求**发出去时**带的 token：刷新逻辑靠它认出「之后已被别人换过」
+     */
+    private fun checkAuth(
+        body: String,
+        code: Int,
+        path: String,
+        allowRefresh: Boolean,
+        staleToken: String?,
+        retry: () -> Any?,
+    ): AuthCheck {
+        when (classifyAuthBody(body)) {
+            AuthFailure.RiskControl -> {
+                if (AuthStore.isLoggedIn) {
+                    lastRiskControl = true
+                    lastNeedsLogin = false
+                    lastError = RISK_CONTROL_MESSAGE
+                    Diag.warn(TAG, "$path 触发酷狗风控（HTTP $code），上游回复：${redactForLog(body)}")
+                } else {
+                    Diag.warn(TAG, "$path 需要先登录（HTTP $code）")
+                    markNeedsLogin()
+                }
+                return AuthCheck.Blocked
+            }
+            AuthFailure.LoginExpired -> {
+                // P0 token 自动刷新：失效时先用现有 token 换新一次。成功 → 重写
+                // AuthStore 并重试原请求；失败 → 保持「需要登录」，由 UI 引导重新扫码。
+                if (allowRefresh && tryRefreshLogin(staleToken)) {
+                    Diag.info(TAG, "$path 登录态已自动刷新，重试原请求")
+                    return AuthCheck.Refreshed(retry())
+                }
+                lastNeedsLogin = true
+                lastRiskControl = false
+                lastError = "登录已失效，请重新扫码登录"
+                Diag.warn(TAG, "$path 登录态已失效（HTTP $code），自动刷新未成功")
+                return AuthCheck.Blocked
+            }
+            AuthFailure.None -> {
+                lastNeedsLogin = false
+                lastRiskControl = false
+                return AuthCheck.Pass
+            }
+        }
+    }
+
+    /**
+     * 拼请求地址。参数顺序固定：业务参数 → token / userid → 绕缓存的时间戳。
+     *
+     * 没有任何参数时返回不带 `?` 的地址。
+     */
+    private fun buildUrl(base: String, path: String, params: Map<String, String>, noCache: Boolean): String {
+        val parts = ArrayList<String>(params.size + 3)
+        params.entries.forEach { (k, v) -> parts.add("${enc(k)}=${enc(v)}") }
+        AuthStore.token?.let { if (it.isNotBlank()) parts.add("token=${enc(it)}") }
+        AuthStore.userId?.let { if (it.isNotBlank()) parts.add("userid=${enc(it)}") }
+        // noCache：追加时间戳让 URL 必然不同，配合 x-apicache-bypass 头
+        // 绕过 rust apicache 的 2 分钟回放（对齐 MD3 的 noCache 语义）
+        if (noCache) parts.add("t=${System.currentTimeMillis()}")
+        return base + path + if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+    }
+
+    /**
+     * 带上 User-Agent 与登录态 cookie。
+     *
+     * 登录态同时走 cookie：部分接口只认 cookie 不认 query。
+     * vip_token：VIP 账号取流音质依赖它（上游 md3 同款，kugou_api_client.dart:227）。
+     */
+    private fun HttpURLConnection.applyAuth() {
+        setRequestProperty("User-Agent", "KugouLite-SPW")
+        val cookie = buildString {
+            AuthStore.token?.let { append("token=$it; ") }
+            AuthStore.userId?.let { append("userid=$it; ") }
+            AuthStore.vipToken?.let { append("vip_token=$it; ") }
+        }
+        if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+    }
 
     /**
      * 用现有 token 换新 token（P0 自动刷新 / P1 手动导入共用）。
@@ -1705,19 +2106,191 @@ object KugouApi {
     /** 刷新防并发重入：多个线程同时撞上 20017 时只发一次刷新请求。 */
     private val refreshLock = Any()
 
+    // ---------------------------------------------------------------- 行为开关与单测注入点（2026-12-13）
+
+    /**
+     * 自动刷新退避用的时钟（毫秒）。生产是系统时钟；单测注入固定时钟，退避用例不必真等。
+     */
+    @Volatile
+    internal var refreshClockForTest: () -> Long = { System.currentTimeMillis() }
+
+    /** 刷新失败退避的上限（毫秒）。 */
+    private const val REFRESH_BACKOFF_MAX_MS = 60_000L
+
+    /** 自动刷新连续失败 [failures] 次之后，下一次尝试至少要隔多久：2 秒起每次翻倍，60 秒封顶。 */
+    internal fun refreshBackoffMs(failures: Int): Long =
+        (2_000L shl (failures - 1).coerceIn(0, 5)).coerceAtMost(REFRESH_BACKOFF_MAX_MS)
+
+    /** 单测隔离用：清掉自动刷新的退避状态，并把注入的时钟换回系统时钟。 */
+    internal fun resetRefreshStateForTest() {
+        synchronized(refreshLock) {
+            refreshFailedKey = null
+            refreshFailures = 0
+            refreshFailedAtMs = 0L
+        }
+        refreshClockForTest = { System.currentTimeMillis() }
+    }
+
+    /** 「快速失败」判定窗口的默认值（毫秒），见 [fastFailRetryWindowMs]。 */
+    const val DEFAULT_FAST_FAIL_RETRY_MS = 3_000L
+
+    /** [fastFailRetryWindowMs]：请求从发出到拿到 5xx 不超过这个时长才算「快速失败」。 */
+    @Volatile
+    internal var fastFailRetryWindowMs: Long = DEFAULT_FAST_FAIL_RETRY_MS
+
+    /** 幂等读白名单（5xx 时允许原样重发一次的端点），见 [retriesOnServerError]。 */
+    private val RETRYABLE_READ_PATHS = setOf(
+        "/search", "/song/url", "/search/lyric", "/lyric", "/album/detail", "/album/songs",
+        "/artist/audios", "/artist/detail", "/artist/albums", "/user/playlist",
+        "/playlist/track/all", "/playlist/track/all/new", "/playlist/tags", "/top/playlist",
+        "/rank/list", "/rank/audio", "/everyday/recommend", "/recommend/songs", "/home/discover",
+        "/top/song", "/top/album", "/user/history", "/everyday/history", "/everyday/style/recommend",
+        "/search/hot", "/search/suggest", "/search/special", "/search/album", "/search/artist",
+        "/song/ranking", "/server/now", "/user/vip/detail", "/kmr/audio/mv", "/video/detail", "/video/url",
+        "/personal/fm",
+    )
+
+    /**
+     * 这个请求是不是「幂等读」：只有白名单里的端点才算，且 `/personal/fm` 带 `action`（反馈上报）是写。
+     * 写请求即使走 GET 也一律不算 —— 原样重发一次可能建两个歌单、关注两次。
+     */
+    internal fun retriesOnServerError(path: String, params: Map<String, String>): Boolean =
+        path in RETRYABLE_READ_PATHS && "action" !in params
+
+    /**
+     * 这条 5xx 回包是不是「边车自己没把请求送达上游」：request.rs 的 `transport_error` /
+     * `transport_error_with`，HTTP 502 + `{"status":0,"msg":…}`，不带 error_code。
+     *
+     * 2026-12-13 把「快速失败的 5xx」收窄到这一种。此前只看状态码，幂等读的任何 5xx 都原样再发一遍 ——
+     * 可上游给的错误是**确定的结论**（带 error_code，即使 HTTP 是 500），既有契约一直是「失败即停、不再多打」
+     * （「我的歌单」后续页失败立即停，UserPlaylistPagingTest 逐条数着请求数）。按状态码重试，
+     * 那些用例里每次失败都多出一次请求，全部变红。
+     */
+    internal fun isTransportErrorBody(code: Int, body: String): Boolean {
+        if (code != 502) return false
+        val root = runCatching { JsonLite.asObject(JsonLite.parse(body)) }.getOrNull() ?: return false
+        return (root["status"] as? Number)?.toLong() == 0L &&
+            root.containsKey("msg") &&
+            !root.containsKey("error_code") &&
+            !root.containsKey("errcode")
+    }
+
+    /**
+     * 「快速失败的 5xx」：幂等读、状态码 5xx、而且从发出到拿到回包没超过 [fastFailRetryWindowMs]。
+     * 只重试一次，且只对这类失败重试（2026-12-13，主控证据 N-G1）。
+     *
+     * 边车空闲后第一个上游请求会**立刻**失败：连接池里那条连接早被对端悄悄关掉，请求写进去
+     * 当场报错（request.rs `do_send` 出错 → `transport_error` → 502），下一个请求换到新连接就好。
+     * 真机 2026-12-12 22:52:31，空闲 27 分钟后的第一个请求 `/search/lyric` 立刻 502，用户这一首
+     * 就没有歌词。根因在边车，Kotlin 侧能做的就是把这一下原样补发一次。
+     *
+     * 为什么要卡时长：慢失败（上游超时，边车 20 秒才回 502）再等一轮，只会让切歌取词这种
+     * 同步路径多卡十几秒 —— 那种交给调用方自己的退避重试。
+     */
+    private fun isFastServerError(path: String, params: Map<String, String>, code: Int, body: String, sentAtNanos: Long): Boolean =
+        code in 500..599 &&
+            retriesOnServerError(path, params) &&
+            isTransportErrorBody(code, body) &&
+            (System.nanoTime() - sentAtNanos) / 1_000_000L < fastFailRetryWindowMs
+
+    /** 「我的歌单」整份结果在内存里复用的默认时长（毫秒），见 [userPlaylistsCacheTtlMs]。 */
+    const val DEFAULT_USER_PLAYLISTS_CACHE_MS = 30_000L
+
+    /** [userPlaylistsCacheTtlMs]：「我的歌单」结果复用多久；单测可调（调成 0 即每次都重拉）。 */
+    @Volatile
+    internal var userPlaylistsCacheTtlMs: Long = DEFAULT_USER_PLAYLISTS_CACHE_MS
+
+    /** 读超时的默认值（毫秒），见 [readTimeoutMs]。 */
+    const val DEFAULT_READ_TIMEOUT_MS = 12_000L
+
+    /** 上报类请求（听歌上报 / 播放历史上传）专用的读超时，见 [reportReadTimeoutMs]。 */
+    const val REPORT_READ_TIMEOUT_MS = 22_000L
+
+    /** [readTimeoutMs]：普通请求的读超时（毫秒）；单测调小以验证慢回包分支，不必真等十几秒。 */
+    @Volatile
+    internal var readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS
+
+    /** [reportReadTimeoutMs]：上报类请求的读超时（毫秒）；单测可调。 */
+    @Volatile
+    internal var reportReadTimeoutMs: Long = REPORT_READ_TIMEOUT_MS
+
+    /**
+     * 这条请求该用多长的读超时（毫秒）。
+     *
+     * 上报类请求单独给（2026-12-13，CSCC）：边车处理 `/user/listen/report` 要先建会话，
+     * 两段各用全局 20 秒超时，`/v2/post` 是 10 秒；`/playhistory/upload` 是 20 秒。
+     * 普通的 12 秒读超时比边车建会话一段的最长等待还短 —— 边车空闲后第一个上游请求卡住时，
+     * Kotlin 12 秒就报 `Read timed out` 走人，边车还在替它等到 20 秒，调用方 2 秒后的重试
+     * 于是和上一发重叠在同一把会话上。这两条上报跑在专用单线程上，等久一点不会卡到任何人，
+     * 所以让它们等到边车自己给出结论。根因（空闲连接不探活、失败即丢会话）在边车，这里不改。
+     */
+    private val REPORT_PATHS = setOf("/user/listen/report", "/playhistory/upload")
+
+    internal fun readTimeoutMsFor(path: String): Long =
+        if (path in REPORT_PATHS) reportReadTimeoutMs else readTimeoutMs
+
+    /**
+     * 最近一次自动刷新失败（2026-12-13，主控证据 N-G3「登录失效风暴」）：失败时的登录态键、
+     * 连续失败次数、失败时刻（毫秒）。三者只在 [refreshLock] 内读写。
+     *
+     * 早期刷新失败没有任何退避：`/login/token` 回了一小时 HTML，期间 68 次刷新失败 ——
+     * 每个撞上失效的请求都原样再打一次，并发时逐线程各打一次。
+     */
+    private var refreshFailedKey: String? = null
+    private var refreshFailures = 0
+    private var refreshFailedAtMs = 0L
+
+    /**
+     * 退避状态按「边车地址 + 旧 token」记：换了 token（重新登录 / 手动导入）立刻不受影响。
+     * 带上边车地址是为了单测隔离（每个用例一个假边车端口）；生产里边车换端口只发生在重启之后。
+     */
+    private fun refreshStateKey(): String = "${SidecarManager.baseUrl}|${AuthStore.token}"
+
     /**
      * 自动刷新当前登录态：成功则重写 [AuthStore]（保留昵称）并返回 true。
-     * synchronized + 双检查：另一线程刚刷新过（token 已变）时直接视为成功。
+     *
+     * [staleToken] 是**这条失效请求发出去时**带的 token（见 [get] / [post] 里的 `tokenSent`）。
+     *
+     * 2026-12-13 之前这里写的是「synchronized + 双检查」，但双检查比的是锁里现读的
+     * `AuthStore.token` 和两行之前由它算出的 `oldToken` —— 永远相等，是死代码。
+     * 于是三个请求同时撞上 20017 时会刷新三次：第一个线程刷完，后两个各拿「刚刷新出来的
+     * token」再刷一次；第一个线程还在用旧结果重试，token 已经被换了两轮。
      */
-    private fun tryRefreshLogin(): Boolean = synchronized(refreshLock) {
-        val oldToken = AuthStore.token?.takeIf { it.isNotBlank() } ?: return false
-        val oldUserId = AuthStore.userId?.takeIf { it.isNotBlank() } ?: return false
-        if (AuthStore.token != oldToken) return true // 别的线程刚刷完
-        val refreshed = refreshLogin(oldToken, oldUserId)
-        if (refreshed == null) {
-            Diag.info(TAG, "token 自动刷新失败（上游拒绝或边车无响应），保持需要登录状态")
+    private fun tryRefreshLogin(staleToken: String?): Boolean = synchronized(refreshLock) {
+        // ① 这条请求发出之后登录态已经被别人换过（另一个线程刷新过、用户重新登录或退出）：
+        //    不再刷新，调用方直接用当前登录态重试。
+        if (AuthStore.token != staleToken) return true
+        // ② 同一个旧 token 刚刷新失败、还在退避期内：不再对它逐请求重发 /login/token
+        val key = refreshStateKey()
+        if (key == refreshFailedKey &&
+            refreshClockForTest() - refreshFailedAtMs < refreshBackoffMs(refreshFailures)
+        ) {
+            Diag.info(TAG, "token 自动刷新处于退避期（已连续失败 $refreshFailures 次），本次不再刷新")
             return false
         }
+        val oldToken = AuthStore.token?.takeIf { it.isNotBlank() } ?: return false
+        val oldUserId = AuthStore.userId?.takeIf { it.isNotBlank() } ?: return false
+        val refreshed = refreshLogin(oldToken, oldUserId)
+        if (refreshed == null) {
+            // 上游拒绝、边车无响应、回了非 JSON（N-G3）都算失败：记下来，按退避再来
+            refreshFailedKey = key
+            refreshFailures += 1
+            refreshFailedAtMs = refreshClockForTest()
+            Diag.info(
+                TAG,
+                "token 自动刷新失败（上游拒绝或边车无响应），保持需要登录状态" +
+                    "（连续第 $refreshFailures 次，${refreshBackoffMs(refreshFailures) / 1000} 秒后才再试）",
+            )
+            return false
+        }
+        // ③ 刷新请求在途期间登录态被别人动过（退出登录 / 重新扫码 / 手动导入）：这次的结果属于
+        //    **旧**登录态。存回去会把用户刚退出的账号又救活，或把新登录的账号覆盖成旧的。丢弃。
+        if (AuthStore.token != oldToken) {
+            Diag.info(TAG, "token 自动刷新完成，但登录态在刷新期间已被更改，丢弃这次刷新结果")
+            return false
+        }
+        refreshFailedKey = null
+        refreshFailures = 0
         AuthStore.save(refreshed.token, refreshed.userId, AuthStore.nickname, refreshed.vipToken)
         Diag.info(TAG, "token 自动刷新成功：用户 ${AuthStore.nickname ?: refreshed.userId}")
         return true
@@ -1746,7 +2319,11 @@ object KugouApi {
             Diag.warn(TAG, "手动导入校验失败，不落盘")
             return null
         }
-        AuthStore.save(refreshed.token, userId.trim(), AuthStore.nickname, refreshed.vipToken)
+        // 昵称只在同一个账号内沿用（2026-12-13）：手动导入走的是 login_by_token，回包不带昵称。
+        // 早期一律抄 AuthStore.nickname —— 导入的是另一个账号时，新账号顶着旧账号的名字显示，
+        // 日志里的「用户 X」也跟着错。
+        val keptNickname = AuthStore.nickname.takeIf { AuthStore.userId == userId.trim() }
+        AuthStore.save(refreshed.token, userId.trim(), keptNickname, refreshed.vipToken)
         lastNeedsLogin = false
         lastError = null
         Diag.info(TAG, "手动导入 token 已通过校验并保存：用户 ${AuthStore.nickname ?: userId}")
@@ -1886,8 +2463,13 @@ object KugouApi {
                 }
             }
             if (isEmpty() && singer != "未知歌手") {
-                // 只有拼接字符串可用：拆开后都不带 id
-                singer.split('、', '/', '&', ',', '，')
+                // 只有拼接字符串可用：拆开后都不带 id。
+                //
+                // 分隔符只有酷狗自己拼接多歌手用的「、」「/」「,」「，」。
+                // 「&」**不是**分隔符（2026-12-12，交接文档遗留缺陷）：Simon & Garfunkel、
+                // Mumford & Sons 这类组合名里它就是名字的一部分，拆开就成了两位
+                // 查无此人、也不可点的「歌手」。宁可整串当一个歌手显示。
+                singer.split('、', '/', ',', '，')
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
                     .forEach { add(ArtistRef(name = it)) }
@@ -2093,7 +2675,7 @@ object KugouApi {
     ): UpstreamBody? {
         val http = SidecarManager.baseUrl
         if (http == null) {
-            lastError = "在线服务未启动"
+            lastError = SIDECAR_DOWN_ERROR
             Diag.warn(TAG, "边车未就绪，跳过 $path")
             return null
         }
@@ -2101,6 +2683,10 @@ object KugouApi {
             append(params.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" })
             AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
             AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
+            // 写请求固定带时间戳（2026-12-13，N）：边车 apicache 的键是 host + url、不分方法，
+            // 而这个入口是福利模块四个写 POST 的唯一通道。同一天同一账号的两次签到 URL 完全
+            // 相同，不带戳的话 2 分钟内的第二次根本到不了上游。
+            append("&t=${System.currentTimeMillis()}")
         }
         val full = "$http$path" + if (query.isBlank()) "" else "?$query"
 
@@ -2108,10 +2694,12 @@ object KugouApi {
         return try {
             conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMsFor(path).toInt()
                 requestMethod = "POST"
                 doOutput = true
                 setRequestProperty("User-Agent", "KugouLite-SPW")
+                // 与 [post] 同一条纪律：写请求既不读缓存也不写缓存（2026-12-13 补，此前漏了）
+                setRequestProperty("x-apicache-bypass", "1")
                 setRequestProperty("Content-Length", "0")
                 val cookie = buildString {
                     AuthStore.token?.let { append("token=$it; ") }
@@ -2146,7 +2734,7 @@ object KugouApi {
     ): UpstreamBody? {
         val http = SidecarManager.baseUrl
         if (http == null) {
-            lastError = "在线服务未启动"
+            lastError = SIDECAR_DOWN_ERROR
             Diag.warn(TAG, "边车未就绪，跳过 $path")
             return null
         }
@@ -2162,7 +2750,7 @@ object KugouApi {
         return try {
             conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMsFor(path).toInt()
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "KugouLite-SPW")
                 if (noCache) {
@@ -2214,75 +2802,59 @@ object KugouApi {
         params: Map<String, String>,
         noCache: Boolean = false,
         allowRefresh: Boolean = true,
+        canRetry: Boolean = true,
     ): Any? {
         val http = SidecarManager.baseUrl
         if (http == null) {
-            lastError = "在线服务未启动"
+            lastError = SIDECAR_DOWN_ERROR
             Diag.warn(TAG, "边车未就绪，跳过 $path")
             return null
         }
-
-        val query = buildString {
-            append(params.entries.joinToString("&") { (k, v) ->
-                "${enc(k)}=${enc(v)}"
-            })
-            AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
-            AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
-            // noCache：追加时间戳让 URL 必然不同 + 绕过 rust apicache 的 2 分钟回放
-            //（对齐 getJsonAllowBizError 的 noCache 先例与 MD3 的 noCache 语义）
-            if (noCache) append("&t=${System.currentTimeMillis()}")
-        }
-        val full = "$http$path" + if (query.isBlank()) "" else "?$query"
+        // 这条请求发出去时带的 token：回来若报登录失效，刷新逻辑据此认出「之后已被别人换过」
+        val tokenSent = AuthStore.token
+        val full = buildUrl(http, path, params, noCache)
 
         var conn: HttpURLConnection? = null
         return try {
+            val sentAtNanos = System.nanoTime()
             conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMsFor(path).toInt()
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "KugouLite-SPW")
                 // 绕过 rust apicache（server.rs 按此头跳过缓存命中），配合 query 里的 t= 戳
                 if (noCache) setRequestProperty("x-apicache-bypass", "1")
-                // 登录态同时走 cookie：部分接口只认 cookie 不认 query。
-                val cookie = buildString {
-                    AuthStore.token?.let { append("token=$it; ") }
-                    AuthStore.userId?.let { append("userid=$it; ") }
-                    // vip_token：VIP 账号取流音质依赖它（上游 md3 同款，kugou_api_client.dart:227）
-                    AuthStore.vipToken?.let { append("vip_token=$it; ") }
-                }
-                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+                applyAuth()
             }
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.use { it.readText() } ?: ""
 
-            // 登录/验证失败的判定。
+            // 登录 / 验证失败的判定（分类与处置见 checkAuth）。
             //
-            // - `20028`：本次请求需要验证（行为指纹反爬，未登录时取流就是它）
+            // - `20028`：本次请求需要验证。未登录时取流就是它；**已登录**时是风控
             // - `20017` / `20018`：**登录态失效**（token 过期或被踢）。
             //   实测 `/user/playlist` 与 `/user/detail` 在 token 过期时返回
             //   `{"status":0,"error_code":20017}` 且 HTTP 502。
             //
             // 早期只判 20028，导致 token 过期时 UI 显示「暂无歌单」，
-            // 用户会以为账号里真的没有歌单。现在三种错误码都归为「需要登录」。
-            if (needsLoginBody(body)) {
-                // P0 token 自动刷新：失效时先用现有 token 换新一次。成功 → 重写
-                // AuthStore 并重试原请求（allowRefresh=false 防递归）；失败 → 保持
-                // 原「需要登录」行为，由 UI 引导重新扫码。
-                if (allowRefresh && tryRefreshLogin()) {
-                    Diag.info(TAG, "$path 登录态已自动刷新，重试原请求")
-                    return get(path, params, noCache, allowRefresh = false)
-                }
-                lastNeedsLogin = true
-                lastError = "登录已失效，请重新扫码登录"
-                Diag.warn(TAG, "$path 需要重新登录（HTTP $code）")
-                return null
+            // 用户会以为账号里真的没有歌单。
+            when (val auth = checkAuth(body, code, path, allowRefresh, tokenSent) {
+                get(path, params, noCache, allowRefresh = false)
+            }) {
+                AuthCheck.Blocked -> return null
+                is AuthCheck.Refreshed -> return auth.retried
+                AuthCheck.Pass -> {}
             }
-            lastNeedsLogin = false
 
             if (code !in 200..299) {
                 lastError = "服务返回 $code"
-                Diag.warn(TAG, "$path 返回 $code")
+                // 上游回复脱敏后再记（2026-12-13）：读请求的非 2xx 此前只记状态码，
+                // 排查「边车空闲后第一个请求 502」时看不到边车到底回了什么。
+                Diag.warn(TAG, "$path 返回 $code：${redactForLog(body)}")
+                if (canRetry && isFastServerError(path, params, code, body, sentAtNanos)) {
+                    Diag.info(TAG, "$path 返回 $code（快速失败），原样重试一次")
+                    return get(path, params, noCache, allowRefresh, canRetry = false)
+                }
                 return null
             }
 
@@ -2351,36 +2923,43 @@ object KugouApi {
      * 不是从 body。所以这里仍然拼 query，只是把方法换成 POST。
      *
      * 这与参考实现 `playlist_tracks_add.js` 的行为一致。
+     *
+     * ## 写请求一律绕过边车缓存（2026-12-12）
+     *
+     * rust 边车的 apicache 只认 `host + url`，**不分 GET / POST**：200 的响应一律
+     * 缓存 120 秒。写请求一旦被缓存，2 分钟内「同一个 URL」的第二次提交根本不会
+     * 发出去，拿到的是上一次的回包（加歌 → 删歌 → 再加同一首，第三次就是空操作）。
+     * 所以这里固定带 `x-apicache-bypass`，不给调用方「忘了传」的机会。
+     *
+     * 登录态处置与 [get] 同一套（[checkAuth]）：早期这里是手抄的一份判定，
+     * 没有自动刷新 token，风控与失效也混在一起。
      */
-    private fun post(path: String, body: Map<String, String>): Any? {
+    private fun post(
+        path: String,
+        body: Map<String, String>,
+        allowRefresh: Boolean = true,
+    ): Any? {
         val http = SidecarManager.baseUrl
         if (http == null) {
-            lastError = "在线服务未启动"
+            lastError = SIDECAR_DOWN_ERROR
             Diag.warn(TAG, "边车未就绪，跳过 $path")
             return null
         }
-
-        val query = buildString {
-            append(body.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" })
-            AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
-            AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
-        }
-        val full = "$http$path" + if (query.isBlank()) "" else "?$query"
+        val full = buildUrl(http, path, body, noCache = true)
+        // 与 get() 同理：记下发出时的 token，供登录失效时的刷新逻辑比对
+        val tokenSent = AuthStore.token
 
         var conn: HttpURLConnection? = null
         return try {
             conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMsFor(path).toInt()
                 requestMethod = "POST"
                 doOutput = true
-                setRequestProperty("User-Agent", "KugouLite-SPW")
+                // 绕过 rust apicache：写请求既不读缓存，也不写缓存
+                setRequestProperty("x-apicache-bypass", "1")
                 setRequestProperty("Content-Length", "0")
-                val cookie = buildString {
-                    AuthStore.token?.let { append("token=$it; ") }
-                    AuthStore.userId?.let { append("userid=$it; ") }
-                }
-                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+                applyAuth()
             }
             // 显式写空 body，避免部分服务端拒绝无 body 的 POST
             conn.outputStream.use { }
@@ -2389,21 +2968,18 @@ object KugouApi {
             val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.use { it.readText() } ?: ""
 
-            val needsLogin = text.contains("\"errcode\":20028") ||
-                text.contains("本次请求需要验证") ||
-                text.contains("\"error_code\":20017") ||
-                text.contains("\"error_code\":20018")
-            if (needsLogin) {
-                lastNeedsLogin = true
-                lastError = "登录已失效，请重新扫码登录"
-                Diag.warn(TAG, "$path 需要重新登录（HTTP $code）")
-                return null
+            when (val auth = checkAuth(text, code, path, allowRefresh, tokenSent) {
+                post(path, body, allowRefresh = false)
+            }) {
+                AuthCheck.Blocked -> return null
+                is AuthCheck.Refreshed -> return auth.retried
+                AuthCheck.Pass -> {}
             }
-            lastNeedsLogin = false
 
             if (code !in 200..299) {
                 lastError = "服务返回 $code"
-                Diag.warn(TAG, "$path 返回 $code：${text.take(200)}")
+                // 上游的失败原因要留痕，但先抹掉可能出现的凭证
+                Diag.warn(TAG, "$path 返回 $code：${redactForLog(text)}")
                 return null
             }
             if (text.isBlank()) {

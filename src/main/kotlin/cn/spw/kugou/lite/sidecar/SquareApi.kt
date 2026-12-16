@@ -34,12 +34,36 @@ object SquareApi {
     private const val TAG = "square"
 
     /** 分页结果：条目 + 是否还有下一页。 */
-    data class SquarePage(val items: List<SquarePlaylist>, val hasNext: Boolean)
+    data class SquarePage(
+        val items: List<SquarePlaylist>,
+        val hasNext: Boolean,
+        /**
+         * 请求没成功或响应结构不对，**不是「这个分类没有歌单」**（2026-12-12）。
+         *
+         * 早期 [parsePlaylists] 对「无响应」和「成功但为空」返回同样的空页，
+         * 界面把网络失败显示成「这个分类暂时没有歌单」，也没有重试入口；
+         * 「加载更多」失败时还会把 [hasNext] 一起清掉，按钮直接消失。
+         */
+        val failed: Boolean = false,
+    )
+
+    /** 父分组标签连同成败：[tags] 的返回值只有列表，失败时也是空的，分不清「没有标签」。 */
+    data class TagsPage(val groups: List<SquareTagGroup>, val failed: Boolean)
 
     // ------------------------------------------------------------ 网络
 
-    /** 父分组标签。 */
-    fun tags(): List<SquareTagGroup> = parseTags(KugouApi.getRaw("/playlist/tags"))
+    /** 父分组标签（只要列表；要区分失败请用 [tagsPage]）。 */
+    fun tags(): List<SquareTagGroup> = tagsPage().groups
+
+    /** 父分组标签连同成败：无响应或响应里没有 `data[]` 都算失败。 */
+    fun tagsPage(): TagsPage = parseTagsPage(KugouApi.getRaw("/playlist/tags"))
+
+    /** [tagsPage] 的纯解析部分（供单测）。 */
+    internal fun parseTagsPage(root: Any?): TagsPage {
+        if (root == null) return TagsPage(emptyList(), failed = true)
+        val groups = parseTags(root)
+        return TagsPage(groups, failed = JsonLite.asArray(JsonLite.dig(root, "data")) == null)
+    }
 
     /** 广场歌单（分页）。 */
     fun playlists(moduleId: String = "2", categoryId: String, page: Int, pageSize: Int = 30): SquarePage =
@@ -73,7 +97,9 @@ object SquareApi {
     }
 
     internal fun parsePlaylists(root: Any?): SquarePage {
-        val data = JsonLite.asObject(JsonLite.dig(root, "data")) ?: return SquarePage(emptyList(), false)
+        // 无响应（网络 / 边车）→ 失败；有响应却没有 data 对象（上游业务错误）同样是失败
+        val data = JsonLite.asObject(JsonLite.dig(root, "data"))
+            ?: return SquarePage(emptyList(), hasNext = false, failed = true)
         val items = JsonLite.asArray(data["special_list"]).orEmpty().mapNotNull { item ->
             val obj = JsonLite.asObject(item) ?: return@mapNotNull null
             val name = stripEm(JsonLite.asString(obj["specialname"]) ?: return@mapNotNull null)
@@ -120,6 +146,14 @@ object SquareApi {
  * - 加歌/删歌：`/playlist/tracks/add|del`（此前已真机验证）
  * - 所有写操作：未登录直接返回 false 不发请求
  *
+ * ## 写操作一律绕过边车缓存（2026-12-12）
+ *
+ * 边车 apicache 按 `host + url` 缓存 120 秒、**不分读写**。写请求的 URL 每次都一样
+ * （`/playlist/del?listid=9&type=0`），第二次起会被缓存直接回放，根本到不了上游：
+ * 「加歌 → 删歌 → 再加同一首」的第三次就是空操作；新建同名歌单会拿回上一次的
+ * listid。删除回读 [checkStillPresent] 更明显 —— 页面刚加载过的 `/user/playlist`
+ * 就在缓存里，回读永远「还在」。所以下面每个请求都带 `noCache = true`。
+ *
  * @return 各写操作 true = 上游受理成功（status=1）；**受理 ≠ 已生效**，
  *         删除类操作务必配 [verifyGone]。
  */
@@ -134,7 +168,8 @@ object PlaylistManage {
             return null
         }
         if (name.isBlank()) return null
-        val root = KugouApi.getRaw("/playlist/add", mapOf("name" to name, "type" to "0")) ?: return null
+        val root = KugouApi.getRaw("/playlist/add", mapOf("name" to name, "type" to "0"), noCache = true)
+            ?: return null
         if (JsonLite.asInt(JsonLite.dig(root, "status")) != 1) {
             Diag.warn(TAG, "新建歌单失败：${JsonLite.asString(JsonLite.dig(root, "error_msg"))}")
             return null
@@ -142,6 +177,7 @@ object PlaylistManage {
         val listid = JsonLite.asString(JsonLite.dig(root, "data", "info", "listid")) ?: return null
         val gid = JsonLite.asString(JsonLite.dig(root, "data", "info", "global_collection_id")) ?: ""
         val ver = JsonLite.asString(JsonLite.dig(root, "data", "total_ver")) ?: ""
+        KugouApi.markUserPlaylistsDirty()
         Diag.info(TAG, "新建歌单「$name」listid=$listid gid=$gid")
         return Triple(listid, gid, ver)
     }
@@ -163,8 +199,9 @@ object PlaylistManage {
             return false
         }
         if (listId.isBlank()) return false
-        val root = KugouApi.getRaw("/playlist/del", deleteParams(listId, type)) ?: return false
+        val root = KugouApi.getRaw("/playlist/del", deleteParams(listId, type), noCache = true) ?: return false
         val ok = JsonLite.asInt(JsonLite.dig(root, "status")) == 1
+        if (ok) KugouApi.markUserPlaylistsDirty()
         Diag.info(TAG, "删除歌单 listId=$listId type=$type 受理=$ok")
         return ok
     }
@@ -192,8 +229,10 @@ object PlaylistManage {
         val root = KugouApi.getRaw(
             "/playlist/tracks/add",
             mapOf("listid" to listId, "data" to data),
+            noCache = true,
         ) ?: return false
         val ok = JsonLite.asInt(JsonLite.dig(root, "status")) == 1
+        if (ok) KugouApi.markPlaylistTracksDirty(listId)
         Diag.info(TAG, "加歌「${song.title}」→ listid=$listId 受理=$ok")
         return ok
     }
@@ -218,8 +257,10 @@ object PlaylistManage {
         val root = KugouApi.getRaw(
             "/playlist/tracks/del",
             mapOf("listid" to listId, "fileids" to fileIds),
+            noCache = true,
         ) ?: return false
         val ok = JsonLite.asInt(JsonLite.dig(root, "status")) == 1
+        if (ok) KugouApi.markPlaylistTracksDirty(listId)
         Diag.info(TAG, "删歌「${song.title}」← listid=$listId 受理=$ok")
         return ok
     }
@@ -242,9 +283,10 @@ object PlaylistManage {
         return false
     }
 
-    /** 歌单是否仍存在（读用户歌单列表查 listid）。 */
+    /** 歌单是否仍存在（读用户歌单列表查 listid）。必须绕过缓存，见类注释。 */
     private fun checkStillPresent(listId: String): Boolean {
-        val root = KugouApi.getRaw("/user/playlist") ?: return true // 拉不到当「还在」处理，宁误报不漏报
+        // 拉不到当「还在」处理，宁误报不漏报
+        val root = KugouApi.getRaw("/user/playlist", noCache = true) ?: return true
         val info = JsonLite.asArray(JsonLite.dig(root, "data", "info")).orEmpty()
         return info.any { JsonLite.asString(JsonLite.dig(it, "listid")) == listId }
     }
