@@ -36,8 +36,13 @@ internal object BufferIndicator {
      * 【调试开关】true = 缓冲条常驻显示（来回滑动），并把每轮判定的输入与真实结论写进日志。
      * 用户 2026-12-05 17:05：「我看不到啊，先常驻显示进度条」—— 用来在真机上看清位置和样式，
      * 并对照日志把判定调准。调完改回 false。
+     *
+     * 2026-12-12 按交接文档（HANDOFF-2026-12-migration.md「接手先看」）改回 false：
+     * 常驻模式会每 700ms 写一条判定日志，并且播放栏上永远挂着缓冲条。
+     * 样式是否已经调到位仍要用户确认；还要再看样式时临时改回 true 即可，
+     * 但不要带着 true 提交。
      */
-    internal const val ALWAYS_ON = true
+    internal const val ALWAYS_ON = false
 
     private val detector = BufferDetector()
 
@@ -152,6 +157,24 @@ internal object BufferIndicator {
         }
     }
 
+    /** 接管来的、还没开播过的曲目；null = 没有。见 [restoredIdle]。 */
+    @Volatile
+    private var restoredIdleTrackId: String? = null
+
+    /**
+     * 切歌监听线程：这首是接管宿主恢复的队列得来的，停在那儿是**等用户点播放**。
+     *
+     * 接管之后监听从插件一启动就在跑，恢复的队列还没播过 —— 这在判定里与
+     * 「想播却播不起来」长得一模一样（都没开播、都没在播）。不区分的话，
+     * 每次启动 SPW 播放栏都会挂一条「等待」的缓冲条，直到用户点播放。
+     *
+     * 标记之后：这一首在**第一次开播之前**一律不显示（下载中的百分比照常显示）；
+     * 开播过一次就撤掉标记，之后按正常判定 —— 那时再卡住就是真的卡住了。
+     */
+    fun restoredIdle(trackId: String) {
+        restoredIdleTrackId = trackId
+    }
+
     /** 切歌监听线程：每轮轮询。 */
     fun poll(trackId: String, sinceSwitchMs: Long, isPlaying: Boolean?, positionMs: Long?) {
         if (pendingTrackId != null && pendingTrackId != trackId) end(pendingTrackId!!)
@@ -169,6 +192,17 @@ internal object BufferIndicator {
             )
             if (show.value !is BufferShow.Downloading) publish(BufferShow.Waiting)
             return
+        }
+        if (restoredIdleTrackId != null && restoredIdleTrackId != trackId) {
+            restoredIdleTrackId = null // 已经不是那首了，标记作废
+        }
+        if (restoredIdleTrackId == trackId) {
+            if (isPlaying != true) {
+                // 还没开播：不算卡住。只有正在为它下载时才显示百分比
+                publish(if (real is BufferShow.Downloading) real else BufferShow.None)
+                return
+            }
+            restoredIdleTrackId = null // 开播了，往后按正常判定
         }
         publish(real)
     }
@@ -215,6 +249,7 @@ internal object BufferIndicator {
         holdUntilMs = 0L
         completionFrameTrackId = null
         downloadShownTrackId = null
+        restoredIdleTrackId = null
         detector.reset()
         publish(BufferShow.None)
     }

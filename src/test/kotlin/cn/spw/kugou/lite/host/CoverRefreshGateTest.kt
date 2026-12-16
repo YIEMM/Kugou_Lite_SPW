@@ -140,9 +140,12 @@ class CoverRefreshGateTest {
     }
 
     @Test
-    fun `常量：轮询 100 毫秒、超时 2500 毫秒`() {
-        // 值由真机验证方（lead）指定，改它要连同真机日志一起改。
+    fun `常量：轮询 100 毫秒、超时 600 毫秒`() {
+        // 轮询间隔由真机验证方（lead）指定，改它要连同真机日志一起改。
+        // 超时上限 2026-12-12 由 2500ms 翻为 600ms：线上日志 79 次等待里 77 次
+        // 不超过 171ms，原先的上限只在两次宿主卡顿时有意义，却让那两次多白等近两秒。
+        // 理由与取舍见 CoverRefreshGate.kt 里 HOST_APPLY_TIMEOUT_MS 的注释。
         assertEquals(100L, HOST_APPLY_POLL_MS)
-        assertEquals(2_500L, HOST_APPLY_TIMEOUT_MS)
+        assertEquals(600L, HOST_APPLY_TIMEOUT_MS)
     }
 }

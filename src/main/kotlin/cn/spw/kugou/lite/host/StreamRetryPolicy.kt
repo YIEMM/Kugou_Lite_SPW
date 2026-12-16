@@ -48,6 +48,9 @@ internal class StreamRetryPolicy(
                 RetryClass.DETERMINISTIC
             else -> RetryClass.TRANSIENT
         }
+
+        /** 这次失败的文案是不是「边车没起来」造成的（见 [onFailure] 的 waitForSidecar）。 */
+        fun sidecarDown(err: String): Boolean = err.startsWith(cn.spw.kugou.lite.sidecar.KugouApi.SIDECAR_DOWN_ERROR)
     }
 
     /** 补流失败类别（见 [classify]）。 */
@@ -65,12 +68,22 @@ internal class StreamRetryPolicy(
     @Volatile
     private var attempted: Int = 0
 
-    /** 补流失败时登记。同一曲目反复失败则只顺延时间、累计次数。 */
-    fun onFailure(trackId: String, nowMs: Long) {
-        if (pendingId != trackId) {
-            pendingId = trackId
-            attempted = 0
-        }
+    /** 待重试的失败是不是在等边车（边车没起来）。见 [onFailure] 的 waitForSidecar。 */
+    @Volatile
+    private var waitingForSidecar = false
+
+    /**
+     * 补流失败时登记。同一曲目反复失败则只顺延时间、累计次数。
+     *
+     * @param waitForSidecar 这次的失败是「边车没起来」造成的。它不是这首曲目的毛病：
+     *   不占用重试次数，不会被 [exhausted] 判为放弃，重试要等边车可用（[dueRetry]）。
+     *   按普通失败处理的话，三次重试全落在边车 30 秒启动冷却里（每 5 秒一次，20 秒内耗尽），
+     *   一次都没真正取到流就「用尽，放弃」，这首歌之后一直静音（2026-12-12，交接文档 HANDOFF-bugfix §2.5）。
+     */
+    fun onFailure(trackId: String, nowMs: Long, waitForSidecar: Boolean = false) {
+        if (pendingId != trackId || waitForSidecar) attempted = 0
+        pendingId = trackId
+        waitingForSidecar = waitForSidecar
         nextAtMs = nowMs + delayMs
     }
 
@@ -79,16 +92,22 @@ internal class StreamRetryPolicy(
         pendingId = null
         nextAtMs = 0L
         attempted = 0
+        waitingForSidecar = false
     }
 
     /**
      * 当前曲目此刻是否应重试。
      *
      * 只读判定（不自增次数）；调用方决定重试后须跟一次 [markAttempted]。
+     *
+     * @param sidecarAvailable 边车此刻能不能用（在跑，或上次启动失败的冷却已过）。
+     *   只对「等边车」的失败有意义：边车不可用之前重试也是白试，一可用就到点
+     *   （起停边车自有 30 秒冷却，不会因此被打爆）。
      */
-    fun dueRetry(trackId: String, nowMs: Long): Boolean {
+    fun dueRetry(trackId: String, nowMs: Long, sidecarAvailable: Boolean = true): Boolean {
         val id = pendingId ?: return false
         if (id != trackId) return false
+        if (waitingForSidecar) return sidecarAvailable && attempted < maxRetries
         if (nowMs < nextAtMs) return false
         return attempted < maxRetries
     }
@@ -98,12 +117,19 @@ internal class StreamRetryPolicy(
         attempted++
     }
 
+    /** 这首曲目的待重试失败是不是在等边车。 */
+    fun isWaitingForSidecar(trackId: String): Boolean =
+        pendingId == trackId && waitingForSidecar
+
     /**
      * 重试次数是否已用尽（且冷却已过）。调用方据此打「放弃」日志并 [onResolved]。
+     *
+     * 等边车的失败永远不算用尽：边车总会有起来的时候，起来了就该接着补。
      */
     fun exhausted(trackId: String, nowMs: Long): Boolean {
         val id = pendingId ?: return false
         if (id != trackId) return false
+        if (waitingForSidecar) return false
         if (nowMs < nextAtMs) return false
         return attempted >= maxRetries
     }

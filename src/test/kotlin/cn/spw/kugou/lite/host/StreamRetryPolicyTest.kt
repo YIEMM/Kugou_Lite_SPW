@@ -77,4 +77,89 @@ class StreamRetryPolicyTest {
         assertTrue(p.dueRetry("B", nowMs = 9_000))
         assertEquals(0, p.attemptCount("B"), "换曲目后次数从零计")
     }
+
+    // ------------------------------------------------------------ 等边车（2026-12-12，交接文档 HANDOFF-bugfix §2.5）
+    //
+    // 「边车没起来」造成的失败不是这首曲目的毛病。按普通失败处理的话，三次重试全落在
+    // 边车 30 秒启动冷却里（每 5 秒一次，20 秒内耗尽），一次都没真正取到流就被判「用尽，放弃」。
+
+    @Test
+    fun `等边车的失败：边车不可用就不算到点，一可用就到点`() {
+        val p = StreamRetryPolicy(delayMs = 5_000, maxRetries = 3)
+        p.onFailure("A", nowMs = 1_000, waitForSidecar = true)
+
+        assertFalse(p.dueRetry("A", nowMs = 999_000, sidecarAvailable = false), "边车还没起来，等多久重试都是白试")
+        assertTrue(p.dueRetry("A", nowMs = 1_001, sidecarAvailable = true), "边车一可用就到点，不必等满 5 秒冷却")
+        assertTrue(p.isWaitingForSidecar("A"))
+    }
+
+    @Test
+    fun `等边车的失败不占用重试次数，也不会被判为用尽`() {
+        val p = StreamRetryPolicy(delayMs = 5_000, maxRetries = 3)
+        p.onFailure("A", nowMs = 0)
+        repeat(3) { p.markAttempted() }
+        assertTrue(p.exhausted("A", nowMs = 99_000))
+
+        // 上面的失败其实是边车没起来造成的
+        p.onFailure("A", nowMs = 99_000, waitForSidecar = true)
+
+        assertFalse(p.exhausted("A", nowMs = 999_999), "等边车不是这首曲目的毛病，不能据此放弃")
+        assertTrue(p.dueRetry("A", nowMs = 99_000, sidecarAvailable = true), "次数也还回来")
+    }
+
+    @Test
+    fun `等边车的重试反复失败也不会耗尽次数`() {
+        val p = StreamRetryPolicy(delayMs = 5_000, maxRetries = 3)
+        repeat(10) {
+            p.onFailure("A", nowMs = it * 30_000L, waitForSidecar = true)
+            assertTrue(p.dueRetry("A", nowMs = it * 30_000L, sidecarAvailable = true), "第 ${it + 1} 轮：冷却过了就该再试着起边车")
+            p.markAttempted()
+        }
+        assertFalse(p.exhausted("A", nowMs = 999_999))
+    }
+
+    @Test
+    fun `等边车期间就算重试次数记满了，也不判用尽`() {
+        val p = StreamRetryPolicy(delayMs = 5_000, maxRetries = 3)
+        p.onFailure("A", nowMs = 0, waitForSidecar = true)
+        // 调用方每重试一次记一次；期间没有新的失败登记
+        repeat(3) { p.markAttempted() }
+
+        assertFalse(p.exhausted("A", nowMs = 999_000), "只要还在等边车，就不该打「用尽，放弃」")
+    }
+
+    @Test
+    fun `边车起来之后的真实失败恢复普通的次数限制`() {
+        val p = StreamRetryPolicy(delayMs = 5_000, maxRetries = 3)
+        p.onFailure("A", nowMs = 0, waitForSidecar = true)
+        // 重试：边车起来了，这次是取流自己失败
+        assertTrue(p.dueRetry("A", nowMs = 0, sidecarAvailable = true))
+        p.markAttempted()
+        p.onFailure("A", nowMs = 10_000)
+
+        assertFalse(p.isWaitingForSidecar("A"))
+        assertFalse(p.dueRetry("A", nowMs = 14_999), "真实失败照旧等冷却")
+        assertTrue(p.dueRetry("A", nowMs = 15_000))
+        p.markAttempted()
+        p.onFailure("A", nowMs = 15_000)
+        assertTrue(p.dueRetry("A", nowMs = 20_000))
+        p.markAttempted()
+        assertFalse(p.dueRetry("A", nowMs = 99_000), "连等边车那次在内，三次之后不再重试")
+        assertTrue(p.exhausted("A", nowMs = 99_000))
+    }
+
+    @Test
+    fun `换曲目或成功之后不再记着「等边车」`() {
+        val p = StreamRetryPolicy(delayMs = 5_000, maxRetries = 3)
+        p.onFailure("A", nowMs = 0, waitForSidecar = true)
+        p.onFailure("B", nowMs = 0)
+
+        assertFalse(p.isWaitingForSidecar("A"))
+        assertFalse(p.isWaitingForSidecar("B"), "B 的失败与边车无关")
+        assertTrue(p.dueRetry("B", nowMs = 5_000, sidecarAvailable = false), "普通失败不看边车")
+
+        p.onFailure("A", nowMs = 10_000, waitForSidecar = true)
+        p.onResolved()
+        assertFalse(p.isWaitingForSidecar("A"))
+    }
 }

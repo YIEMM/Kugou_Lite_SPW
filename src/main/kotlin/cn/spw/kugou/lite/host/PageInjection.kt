@@ -12,6 +12,7 @@ import cn.spw.kugou.lite.ui.KugouLitePage
 import cn.spw.kugou.lite.ui.KugouLiteTitleButton
 import cn.spw.kugou.lite.ui.PageState
 import cn.spw.kugou.lite.sidecar.Settings
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 注入层：**标题栏入口 + 导航内页面**。
@@ -93,7 +94,10 @@ object PageInjection {
     // 插件 stop() 可并发，旧实现幂等守卫无锁，可能双重注册 hook 或边装边卸）；
     // 句柄字段加 @Volatile —— pageHandle 曾是非 volatile，安装线程的写入对
     // 组合期线程没有可见性保证。
-    private val guard = InstallGuard(onSkip = { Diag.info("[$TAG] 已安装，跳过") })
+    private val guard = InstallGuard(
+        onSkip = { Diag.info("[$TAG] 已安装，跳过") },
+        onStale = { Diag.info("[$TAG] 安装请求已作废：发起之后插件停用过，不再注入") },
+    )
 
     @Volatile
     private var pageHandle: HookHandle? = null
@@ -119,8 +123,13 @@ object PageInjection {
      * （实测 20:57:23.2 开始扫，20:57:31.4 才扫完）。
      */
     fun installAsync() {
+        // 安装号必须在起线程**之前**领（2026-12-13）：线程跑起来才领，就检测不出
+        // 「发起之后、线程被排到之前插件被停用」这一段 —— 卸载已经清过场，迟到的安装线程
+        // 却照样把整套 hook 装回去，而停用状态下不会再有第二次 stop 来卸它
+        // （后果见 InstallGuardStaleInstallTest）。
+        val ticket = guard.ticket()
         Thread({
-            runCatching { install() }
+            runCatching { guard.install(ticket) { installLocked() } }
                 .onFailure { Diag.error("[$TAG] 异步安装异常", it) }
         }, "kugou-lite-install").apply { isDaemon = true }.start()
     }
@@ -438,27 +447,67 @@ object PageInjection {
  * - [uninstall][InstallGuard.uninstall]：与 install 互斥，动作总是执行（卸载本身
  *   幂等，句柄为 null 时 unhook 是空操作），执行后清位 —— 与旧行为一致（未安装也走一遍清理）。
  * - 锁是对象 monitor，可重入：install 动作中途失败回调 uninstall 不会自锁。
+ * - **迟到的安装作废**（2026-12-13）：异步安装带着发起时领的号（[ticket]）进来；
+ *   拿到锁时号已经被卸载改掉，说明这期间插件停用过，不执行动作（见 [install] 的带号重载）。
  */
-internal class InstallGuard(private val onSkip: () -> Unit = {}) {
+internal class InstallGuard(
+    private val onSkip: () -> Unit = {},
+    private val onStale: () -> Unit = {},
+) {
 
     private val lock = Any()
 
     @Volatile
     private var installed = false
 
+    /**
+     * 安装号：每卸载一次 +1。带号进来的安装请求，号对不上就是「发起之后停用过」。
+     *
+     * 号在**锁外**改：卸载线程一进来就先改号再去排队等锁。放进锁里改的话，
+     * 「安装进行中 → 停用（等锁）→ 紧接着重新启用」这一次新发起的安装会领到旧号，
+     * 排到锁时被误判成作废，插件明明启用了却什么都没装上。
+     */
+    private val epoch = AtomicInteger(0)
+
+    /**
+     * 领安装号，给异步安装用（[PageInjection.installAsync]）。
+     *
+     * 调用方必须在**起安装线程之前**领：线程跑起来才领，就检测不出「发起之后、
+     * 线程被排到之前」被停用的那一段，而那正是要防的情形。
+     */
+    fun ticket(): Int = epoch.get()
+
     /** 已安装快速返回 true（不执行动作）；否则锁内执行 [action]，以其返回值决定是否置位。 */
-    fun install(action: () -> Boolean): Boolean {
+    fun install(action: () -> Boolean): Boolean = install(ticket(), action)
+
+    /**
+     * 带号的安装：号与当前不一致（发起之后停用过）→ 不执行动作，返回 false。
+     * 已安装的快速返回仍在最前面：迟到的旧请求碰上「重新启用后已经装好」，直接算成功。
+     */
+    fun install(ticket: Int, action: () -> Boolean): Boolean {
         synchronized(lock) {
             if (installed) {
                 onSkip()
                 return true
             }
-            return action().also { installed = it }
+            if (ticket != epoch.get()) {
+                onStale()
+                return false
+            }
+            val ok = action()
+            // 动作执行期间发生过卸载（动作里回滚过，就是本守卫可重入的那条路）：
+            // hook 已经卸了，不能置位 —— 否则之后的 install 全走「已安装，跳过」
+            installed = ok && ticket == epoch.get()
+            return ok
         }
     }
 
-    /** 与 [install][InstallGuard.install] 互斥；[action] 总是执行（幂等卸载），执行后清位。 */
+    /**
+     * 与 [install][InstallGuard.install] 互斥；[action] 总是执行（幂等卸载），执行后清位。
+     * 同时让在途的安装请求作废（见 [epoch]）。
+     */
     fun uninstall(action: () -> Unit) {
+        epoch.incrementAndGet()
         synchronized(lock) {
             action()
             installed = false

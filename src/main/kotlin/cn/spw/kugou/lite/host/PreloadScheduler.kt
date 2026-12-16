@@ -33,6 +33,12 @@ object PreloadScheduler {
     internal var downloadForTest: ((Song) -> Boolean)? = null
     internal var workerForTest: ((Runnable) -> Unit)? = null
     internal var backfillForTest: (() -> Unit)? = null
+    /**
+     * 批末配额维护的测试缝（2026-12-16）：替换掉真实的 [CacheQuota] 淘汰。
+     * 真实维护要扫 GB 级缓存目录、受限于 Settings.cacheLimitGb 最小 1 GB，单测里没法便宜地观察到
+     * 「监听在批末之前刚停，维护到底做没做」；用它把这件事变成可断言的调用次数。
+     */
+    internal var quotaMaintenanceForTest: (() -> Unit)? = null
 
     /**
      * 把「已有缓存但队列里还是空壳」的歌的地址回填进宿主队列（见 [QueueBackfillPolicy]）。
@@ -55,6 +61,18 @@ object PreloadScheduler {
         downloadForTest = null
         workerForTest = null
         backfillForTest = null
+        quotaMaintenanceForTest = null
+    }
+
+    /**
+     * 监听停了（插件停用）：排着、跑着的预载整批作废（2026-12-13）。
+     *
+     * 预载跑在自己的单线程上，一批十几首，限速时要几分钟。以前监听停了它照跑：继续为旧队列下载，
+     * 下完还往宿主队列里回填地址，批末再按「队列为空」做一轮没有邻位豁免的配额淘汰 —— 全都发生在
+     * 插件已经被停用之后。代际号往前走一步，[preloadBatch] 在每一首之前、下载之后都会看到自己过期。
+     */
+    internal fun cancel() {
+        generation.incrementAndGet()
     }
 
     /**
@@ -117,6 +135,12 @@ object PreloadScheduler {
                     AudioCache.ensureLocal(song, stream, lrc) != null
                 }.getOrDefault(false)
             }
+            // 下载途中又切了歌、或者监听停了：这一首下完就收手，不再回填宿主队列
+            // （回填是动宿主队列，插件停用之后不能做；切歌之后也不该把旧批次的地址写进新局面）
+            if (generation.get() != gen) {
+                Diag.info(TAG, "预载代际过期（已切歌或监听已停），本批到此为止")
+                return
+            }
             if (ok) {
                 downloaded.add(song.title)
                 backfillQueuePaths()
@@ -132,7 +156,14 @@ object PreloadScheduler {
         // enforce（ApiExec 外的调度线程可接受：纯删除、有上限，且 batch 本就
         // 串行低频）。注意：正在播放的文件不在本目录豁免清单里也不会被删错——
         // 宿主播放走的是已打开的文件句柄，Windows/Linux 都允许删除已打开文件。
+        // 期间监听停了（或又切了歌）就不做：那时的豁免名单是按空队列算的，等于没有邻位豁免（见 cancel）。
+        if (generation.get() != gen) return
         runCatching {
+            val hook = quotaMaintenanceForTest
+            if (hook != null) {
+                hook()
+                return@runCatching
+            }
             val dir = cn.spw.kugou.lite.sidecar.AudioCache.audioDirForTest() ?: return@runCatching
             val limit = cn.spw.kugou.lite.sidecar.Settings.cacheLimitGb * 1024L * 1024L * 1024L
             // G7-①：邻位（当前曲 ±4 首）缓存进 keepNames——把正要听/刚听完的

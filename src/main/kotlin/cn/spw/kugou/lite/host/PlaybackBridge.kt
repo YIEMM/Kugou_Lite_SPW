@@ -247,7 +247,7 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /** 主播放器当前是否在播放；查不到时 null（宿主 < 1.20.0 或调用失败）。 */
-    fun isHostPlaying(): Boolean? = queryIsPlaying()
+    fun isHostPlaying(): Boolean? = hostPlayingForTest?.invoke() ?: queryIsPlaying()
 
     fun play(song: Song, stream: StreamInfo, localFile: File?): Boolean {
         return try {
@@ -432,6 +432,10 @@ private const val QUEUE_FILL_AHEAD = 3
             // 导致同一首歌被加载两次：宿主开始播 0.3 秒后，
             // 第二次加载把它重置回 0 秒重新开始 —— 就是用户说的「抖动」。
             setQueueList?.invoke(ctrl, items, startAt)
+            // 宿主手里的队列从这一刻起是一条新的：之前登记、还没同步的追加，以及还在路上的
+            // 补地址线程，都作废（见 onQueueReplaced 与队列代际）。登记队列（TrackWatcher.updateQueue）
+            // 是下一步才做的，这里先换掉，中间就没有空档。
+            onQueueReplaced()
 
             // 记录每项入队时的 path：切歌时用它判断宿主此前能否加载成功
             // （空占位 = 加载必然失败 → 需要重建音频源）。见 TrackStartPolicy。
@@ -457,31 +461,234 @@ private const val QUEUE_FILL_AHEAD = 3
         }
     }
 
+    /** 有追加登记了、但还没同步给宿主队列（见 [QueueSyncPolicy]）：等到下次切歌再同步。 */
+    @Volatile
+    private var pendingQueueSync = false
+
     /**
-     * 把新歌**追加**到当前播放队列末尾，不打断正在播放的曲目。
+     * 追加歌曲时首选宿主自己的「加到队尾」（`addToPlayNext(AtQueueEnd, …)`），不整条重建（2026-12-13，四轮）。
      *
-     * ## 实现方式（用户反馈 #2 / #4）
+     * ## 取舍
      *
-     * 宿主的 `setPlaybackQueue` 是**整体替换**语义，没有单独的 append。
-     * 所以做法是：
-     * 1. 读出当前正在播的曲目 id，在新列表里找到它的下标
-     * 2. 用「原队列 + 新歌」重建整条队列，起始下标 = 当前曲目下标
-     * 3. 重建后**不调 play()**（保持播放状态），只补齐新歌的 path
+     * - **开着（默认）**：追加不再让正在播的歌从头再来，也不用等到下次切歌才同步。详情页翻页、
+     *   FM 每 5 首一批的续流都受益（以前就算延后到切歌那一刻重建，新歌也已经出声约 1 秒，会在开头重来一下）。
+     *   代价：宿主每处理一次都会在自己界面弹一条「已添加到队尾」的提示 —— 它没有不弹的公开入口。
+     * - **关着**：回到上一轮的行为。播开了就登记到下次切歌再重建；刚起播、或后面没歌了就现在重建
+     *   并把进度补回去。不再弹提示，代价是开头说的那两处重来。
      *
-     * ## 为什么不直接调 setQueueList + play
+     * ## 回退办法
      *
-     * 调用 `play()` 会让宿主从头播当前曲目 —— 用户会听到正在放的歌跳回
-     * 开头。实测 `setPlaybackQueue` 只重建队列、不改变播放状态，
-     * 所以只调它（+ prepare）即可。
+     * 真机上要是不对（比如嫌提示烦），把它置为 false 就回到老行为，不用改别的。
+     * 就算开着，下面几种情况也会自动走回老路径，并留一条可诊断的日志：宿主没有这个入口（旧版本）、
+     * 模式枚举里没有 `AtQueueEnd`、调用抛异常、读不到宿主队列（挑不出该加哪几首）、
+     * 以及事后核对发现宿主没把歌收进去（见 [QueueNativeAppend]）。
+     */
+    @Volatile
+    internal var nativeAppendEnabled: Boolean = true
+
+    /**
+     * 队列代际（交接文档三轮 F3）：整条队列每换一次就往前走一步。
+     * 补地址的线程出发时领一个令牌，动宿主之前核对，见 [fillQueuePathsAsync]。
+     */
+    private val queueEpoch = QueueEpoch()
+
+    /** 仅测试：顶替「切歌时同步登记的追加」那一下，参数是新的当前曲目 id；null = 真同步。 */
+    @Volatile
+    internal var pendingSyncApplierForTest: ((String) -> Boolean)? = null
+
+    /** 仅测试：此刻有没有登记着、还没同步的追加。 */
+    internal fun hasPendingQueueSyncForTest(): Boolean = pendingQueueSync
+
+    /** 仅测试：清掉登记的追加与桩。 */
+    internal fun resetQueueSyncForTest() {
+        pendingQueueSync = false
+        pendingSyncApplierForTest = null
+    }
+
+    /**
+     * 整条队列被换掉了（新点歌、监听停止）。由 [playQueue]、`TrackWatcher.updateQueue` / `stop` 调用：
+     *
+     * - 还没同步的追加作废：新队列自己就是完整的，旧队列的追加没有意义了；
+     * - 队列代际往前走一步：之前派出去的补地址线程手里的令牌全部过期。
+     *
+     * 和登记队列的发布、补地址线程的「核对 + 落地」共用 `TrackWatcher` 的队列锁，
+     * 三者互相之间没有空档（空档里落下来的旧结果，正好会落到新队列的当前曲目上）。
+     */
+    internal fun onQueueReplaced() {
+        synchronized(TrackWatcher.queueLock) {
+            if (pendingQueueSync) Diag.info(TAG, "队列已换，之前登记、还没同步的追加作废")
+            pendingQueueSync = false
+            queueEpoch.renew()
+        }
+    }
+
+    /** 重建之后的延后复查：走补 play 的调度器（守护线程）。排不上只记日志，不影响已经做完的重建。 */
+    private fun scheduleRecheck(delayMs: Long, task: Runnable) {
+        scheduleForTest?.let { return it(delayMs, task) }
+        try {
+            delayedPlayExecutor.schedule(task, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            Diag.warn(TAG, "安排队列复查失败：${e.message}")
+        }
+    }
+
+    /** 复查时读一次现场：宿主还停在这一首上吗、播到哪了、在不在播。 */
+    private fun observeQueue(trackId: String) = QueueObservation(
+        sameTrack = TrackWatcher.currentTrackId() == trackId,
+        positionMs = TrackWatcher.sampledPositionOf(trackId),
+        hostPlaying = isHostPlaying(),
+    )
+
+    // ------------------------------------------ 仅测试：把宿主、磁盘、网络换成桩（2026-12-12，三轮）
+    //
+    // 换队列的几条路（追加、切歌时同步、剔除）最后都要落到宿主的 `PlaybackController` 上，
+    // 「发了什么命令、有没有调 prepare」只有在控制器上才看得到。真宿主的类不在单测 classpath 上，
+    // 所以留这几个口子；全部是 null = 走真实调用（见 PlaybackBridgeHostQueueTest）。
+
+    /** 仅测试：顶替宿主的播放控制器（方法形状照宿主抄，见测试里的 `FakeHostController`）。 */
+    @Volatile
+    internal var controllerForTest: Any? = null
+
+    /** 仅测试：顶替「建队列项」（参数：曲目、曲目 id、地址）。 */
+    @Volatile
+    internal var mediaItemFactoryForTest: ((Song, String, String) -> Any?)? = null
+
+    /** 仅测试：顶替「这首有没有本地缓存文件」（见 [cachedLocalPath]）；null = 真查磁盘。 */
+    @Volatile
+    internal var cachedPathForTest: ((Song) -> String?)? = null
+
+    /** 仅测试：顶替「宿主现在在不在播」；null = 真问宿主。 */
+    @Volatile
+    internal var hostPlayingForTest: (() -> Boolean?)? = null
+
+    /** 仅测试：顶替重建之后的延后复查（参数：延迟毫秒、要做的事）；null = 用补 play 的调度器。 */
+    @Volatile
+    internal var scheduleForTest: ((Long, Runnable) -> Unit)? = null
+
+    /** 仅测试：顶替整个「后台补齐队列地址」（参数：队列、当前下标）；null = 真起线程。 */
+    @Volatile
+    internal var queueFillForTest: ((List<Song>, Int) -> Unit)? = null
+
+    /** 仅测试：顶替补齐线程里「补单独一首」；null = 真取流下载（见 [QueueFillEntry.fill]）。 */
+    @Volatile
+    internal var fillEntryForTest: ((Song) -> QueueFillEntry.Result)? = null
+
+    /** 仅测试：补齐线程跑完时调用一次（参数：无）。 */
+    @Volatile
+    internal var fillFinishedForTest: (() -> Unit)? = null
+
+    /** 仅测试：补齐线程「要剔除之前」调用一次 —— 用来把剔除前的最后一次核对与换队列排成先后。 */
+    @Volatile
+    internal var beforeEvictForTest: (() -> Unit)? = null
+
+    /** 仅测试：顶替「读宿主队列里每一项的 id」（见 [readHostQueueIds]）；null = 真读宿主。 */
+    @Volatile
+    internal var hostQueueIdsForTest: (() -> List<String>?)? = null
+
+    /** 仅测试：「核对代际 + 重建宿主队列」之前调用一次 —— 用来把监听停止（或换队列）与重建排成先后。 */
+    @Volatile
+    internal var beforeRebuildForTest: (() -> Unit)? = null
+
+    /** 仅测试：把上面这些桩和登记的追加全部还原。 */
+    internal fun resetHostSeamsForTest() {
+        resetQueueSyncForTest()
+        controllerForTest = null
+        mediaItemFactoryForTest = null
+        cachedPathForTest = null
+        hostPlayingForTest = null
+        scheduleForTest = null
+        queueFillForTest = null
+        fillEntryForTest = null
+        fillFinishedForTest = null
+        beforeEvictForTest = null
+        hostQueueIdsForTest = null
+        beforeRebuildForTest = null
+        // 从假控制器上解析出来的方法句柄也清掉，别留给后面的用例
+        updateMediaItemsMethod = null
+        setAudioSourceMethod = null
+        setQueueList = null
+        pauseMethod = null
+        prepareMethod = null
+        playMethod = null
+        refreshCoverMethod = null
+    }
+
+    /**
+     * 仅测试：像真机那样把宿主控制器的方法解析出来（[ensureController]）。
+     *
+     * `removeFromQueue` 的控制器是补齐线程传进来的，这条路上不解析方法；而「回退重建不调 prepare」
+     * 只有在 [prepareMethod] 真的指向控制器的 `prepare()` 时才拦得住。2026-12-13 变异验证：
+     * 把 prepare 加回回退重建，用例一颗都没红 —— 句柄是空的，加回去也调不到假控制器上。
+     */
+    internal fun resolveControllerForTest(): Boolean = ensureController() != null
+
+    /**
+     * 把歌曲**追加**到当前播放队列末尾，不打断正在播放的曲目。
+     *
+     * ## 首选：交给宿主自己加到队尾（2026-12-13，四轮）
+     *
+     * 宿主有 `addToPlayNext(AtQueueEnd, 曲目…)`：不动当前下标、不重载播放器。开关 [nativeAppendEnabled]
+     * 打开且宿主有这个能力时，只把「宿主队列里还没有」的那几首交给它（[QueueNativeAppend.pick]），
+     * 不重建。宿主的命令是异步生效的，所以发出之后有界地读回核对（[QueueNativeAppend.landed]）：
+     * 确认了，之前登记、还没同步的追加一并算数；核对不到才走下面的老路径，不会重复追加。
+     *
+     * ## 老路径：什么时候真的动宿主（交接文档三轮 X2）
+     *
+     * 宿主的 `setPlaybackQueue` 是**整体替换**语义，没有单独的 append；而且它一执行，正在播的
+     * 那首就从 0 重来（宿主 1.20.0 字节码，见 [QueueSyncPolicy]）。所以不是每次追加都立刻重建：
+     *
+     * - 当前曲目已经播开、宿主后面还有歌：只登记，等下次切歌再同步（[applyPendingQueueSync]）；
+     * - 其余情况（刚起播、后面没歌了）：现在重建，重建完把进度补回去（[QueueRebuildResume]）。
+     *
+     * 以前这里的注释写着「实测 `setPlaybackQueue` 只重建队列、不改变播放状态，所以只调它（+ prepare）
+     * 即可」。线上日志证明不是这样：详情页翻页时播到 298 秒的歌从 0 重来，之后 `isPlaying` 一直是 false。
      *
      * @param allSongs 追加后的完整列表（顺序 = 期望的播放顺序）
      * @param currentTrackId 当前正在播放的曲目 id（用它定位下标）
-     * @return true = 追加成功
+     * @return true = 追加成功（包括「已登记，等切歌再同步」）
      */
     fun appendToQueue(
         allSongs: List<Song>,
         currentTrackId: String,
         resolveStream: (Song) -> StreamInfo?,
+    ): Boolean {
+        if (allSongs.isEmpty()) return false
+        // 以监听此刻读到的当前曲目为准：调用方给的那个是它调过来之前读的，中间可能刚好切了歌
+        // （按旧的那首重建，宿主会跳回上一首）。读不到才用调用方给的。
+        val current = TrackWatcher.currentTrackId().ifBlank { currentTrackId }
+        // 首选原生追加；走不了（宿主没这个能力、读不到宿主队列、调用失败）才落到下面的老路径
+        if (nativeAppendEnabled) {
+            tryNativeAppend(allSongs, current, resolveStream)?.let { return it }
+        }
+        // 先判时机、再碰宿主：该等的那次追加不需要控制器
+        val timing = QueueSyncPolicy.decide(
+            positionMs = TrackWatcher.sampledPositionOf(current),
+            hostHasNext = TrackWatcher.hostQueueHasNext(),
+        )
+        if (timing == QueueSyncPolicy.When.AT_NEXT_SWITCH) {
+            pendingQueueSync = true
+            Diag.info(TAG, "追加先登记（共 ${allSongs.size} 首）：当前曲目已播开，等下次切歌再同步宿主队列")
+            return true
+        }
+        return rebuildQueueNow(allSongs, current, resolveStream, resumePosition = true)
+    }
+
+    /**
+     * 现在就重建宿主队列，并把当前曲目恢复原样。
+     *
+     * @param resumePosition 要不要恢复进度。歌中途非重建不可时传 true；
+     *   切歌那一刻的同步（[applyPendingQueueSync]）传 false —— 新歌刚开始，这时候采样到的
+     *   多半还是上一首的位置（真机日志里切歌那一拍读到过上一首的 320163ms），拿它去 seek 就错了
+     * @param epochToken 这次重建是为哪一代队列做的（默认此刻那一代）。建项、读现场都可能停顿，
+     *   期间队列也许已经换掉（用户点歌、监听停止）：动宿主之前在队列锁里核对它，过期就不重建
+     *   （2026-12-13，四轮；见方法里那段注释）
+     */
+    private fun rebuildQueueNow(
+        allSongs: List<Song>,
+        currentTrackId: String,
+        resolveStream: (Song) -> StreamInfo?,
+        resumePosition: Boolean,
+        epochToken: Int = queueEpoch.current(),
     ): Boolean {
         if (allSongs.isEmpty()) return false
         val ctrl = ensureController() ?: return false
@@ -516,17 +723,243 @@ private const val QUEUE_FILL_AHEAD = 3
             if (items.isEmpty()) return false
 
             val startAt = QueueIndexPolicy.remap(kept.toList(), idx)
-            setQueueList?.invoke(ctrl, items, startAt)
-            Diag.info(TAG, "已追加队列：共 ${items.size} 首，当前仍为第 ${startAt + 1} 首「${allSongs[idx].title}」")
+            val scene = QueueResumePolicy.scene(
+                trackId = currentTrackId,
+                positionMs = if (resumePosition) TrackWatcher.sampledPositionOf(currentTrackId) else null,
+                hostPlaying = isHostPlaying(),
+            )
+            beforeRebuildForTest?.invoke()
+            // 「核对代际 + 动宿主」放在队列锁里，和换队列（[onQueueReplaced]：点歌、监听停止）互斥。
+            //
+            // 为什么要核对（2026-12-13，四轮；P1 复查 6.1）：从领令牌到现在，取流、读宿主状态、等锁都可能
+            // 停顿。期间监听停了，这一轮回来照样重建，等于插件停用之后还去动宿主；随后起的补地址线程
+            // 领的是新一代的令牌、不算过期，会接着在停用之后更新队列项。期间用户点了别的歌，这里就会
+            // 拿过时的完整列表把刚点的歌顶掉。过了核对才重建，两种情况都只会发生在「换队列之前」。
+            synchronized(TrackWatcher.queueLock) {
+                if (queueEpoch.isStale(epochToken)) {
+                    Diag.info(TAG, "队列已经换过，这次不再重建宿主队列")
+                    return false
+                }
+                if (!QueueRebuildResume.rebuild(
+                        ops = HostQueueOps(ctrl),
+                        items = items,
+                        startIndex = startAt,
+                        scene = scene,
+                        schedule = ::scheduleRecheck,
+                        observe = { observeQueue(currentTrackId) },
+                    )
+                ) {
+                    return false
+                }
+            }
+            val resumed = when {
+                scene == null -> "，读不到当前曲目，未恢复播放"
+                scene.positionMs >= QueueResumePolicy.MIN_SEEK_MS -> "，已 seek 回 ${scene.positionMs}ms"
+                else -> ""
+            }
+            Diag.info(
+                TAG,
+                "已重建播放队列：共 ${items.size} 首，当前仍为第 ${startAt + 1} 首「${allSongs[idx].title}」" +
+                    "${if (scene?.wasPlaying == true) "，已起播" else ""}$resumed",
+            )
 
-            // 只补新歌的 path，跳过正在播的那首（updateMediaItems 会打断播放）
-            fillQueuePathsAsync(ctrl, allSongs, idx, resolveStream)
+            // 只补新歌的 path，跳过正在播的那首（updateMediaItems 会打断播放）。
+            // 带上这次重建的令牌：重建完到线程起跑之间队列要是又换了，补地址线程一睁眼就该发现自己过期。
+            fillQueuePathsAsync(ctrl, allSongs, idx, resolveStream, epochToken)
             true
         } catch (t: Throwable) {
             val cause = (t as? InvocationTargetException)?.targetException ?: t
-            Diag.warn(TAG, "追加队列失败：${cause.javaClass.simpleName}: ${cause.message}")
+            Diag.warn(TAG, "重建播放队列失败：${cause.javaClass.simpleName}: ${cause.message}")
             false
         }
+    }
+
+    /** 读宿主队列里每一项的 id（按队列顺序）；读不到返回 null。 */
+    private fun readHostQueueIds(): List<String>? =
+        hostQueueIdsForTest?.invoke() ?: HostQueueReader.readIds()
+
+    /** 仅测试：此刻的队列代际（原生追加不换队列，代际不该变）。 */
+    internal fun queueEpochForTest(): Int = queueEpoch.current()
+
+    /**
+     * 把宿主队列里还没有的那几首交给宿主自己加到队尾。
+     *
+     * @param current 此刻的当前曲目 id（不交给宿主：宿主会丢掉它）
+     * @return null = 这次走不了原生追加，调用方走老路径；
+     *   非 null = 已受理 —— 生不生效由 [verifyNativeAppend] 事后核对，核对不到它会自己退回老路径
+     */
+    private fun tryNativeAppend(
+        allSongs: List<Song>,
+        current: String,
+        resolveStream: (Song) -> StreamInfo?,
+    ): Boolean? {
+        val ctrl = ensureController() ?: return null
+        val ops = HostQueueOps(ctrl)
+        if (!ops.canAppendToQueue) {
+            Diag.info(TAG, "宿主没有可用的 addToPlayNext(${QueueNativeAppend.AT_QUEUE_END})：追加照旧走重建")
+            return null
+        }
+        // 不读宿主队列就不知道哪些已经有了：交多了宿主不报错，只是把用户排好的歌挪到队尾
+        val before = readHostQueueIds()
+        if (before == null) {
+            Diag.warn(TAG, "读不到宿主队列，挑不出要追加的歌：追加照旧走重建")
+            return null
+        }
+        val ids = allSongs.map { buildTrackId(it) }
+        val picked = QueueNativeAppend.pick(all = ids, hostIds = before, currentId = current)
+        if (picked.isEmpty()) {
+            Diag.info(TAG, "要追加的歌宿主队列里都已经有（共 ${allSongs.size} 首）：不用动宿主")
+            return true
+        }
+        val items = picked.map { id ->
+            val song = allSongs[ids.indexOf(id)]
+            // 新歌不是当前曲目：有缓存用缓存路径，没有就留空，照旧由后台补（见 fillQueuePathsAsync）
+            val path = QueueIndexPolicy.pathFor(
+                isCurrent = false,
+                lastQueuedPath = lastQueuedPath[id],
+                cachedPath = cachedLocalPath(song),
+            )
+            song to newMediaItem(song, id, path)?.also { lastQueuedPath[id] = path }
+        }
+        val ready = items.filter { it.second != null }
+        if (ready.size != items.size) {
+            Diag.warn(TAG, "有队列项建不出来（${items.size - ready.size}/${items.size}）：不拆开追加，照旧走重建")
+            return null
+        }
+        if (!ops.appendToQueueEnd(ready.map { it.second!! })) return null
+        val token = queueEpoch.current()
+        Diag.info(
+            TAG,
+            "原生追加：已交给宿主加到队尾 ${ready.size} 首（第一首「${ready.first().first.title}」）；" +
+                "不重建队列，正在播的不受影响",
+        )
+        verifyNativeAppend(token, before, picked, allSongs, current, resolveStream, attempt = 0)
+        return true
+    }
+
+    /**
+     * 读回核对宿主到底把歌收进去没有（时间表见 [QueueNativeAppend.VERIFY_DELAYS_MS]）。
+     *
+     * 核对期间队列换了（用户点歌、监听停止）就到此为止：新队列自己是完整的，没有要补的。
+     */
+    private fun verifyNativeAppend(
+        token: Int,
+        before: List<String>,
+        expected: List<String>,
+        allSongs: List<Song>,
+        current: String,
+        resolveStream: (Song) -> StreamInfo?,
+        attempt: Int,
+    ) {
+        val delays = QueueNativeAppend.VERIFY_DELAYS_MS
+        val seen = readHostQueueIds()
+        if (seen != null && QueueNativeAppend.landed(before, expected, seen)) {
+            if (queueEpoch.isStale(token)) {
+                Diag.info(TAG, "原生追加已生效，但队列这期间换过：不再登记、不补地址")
+                return
+            }
+            val settled = synchronized(TrackWatcher.queueLock) {
+                val had = pendingQueueSync
+                pendingQueueSync = false
+                had
+            }
+            if (settled) Diag.info(TAG, "之前登记、还没同步的追加，已随这次原生追加一并生效")
+            Diag.info(TAG, "原生追加已生效：宿主队列现共 ${seen.size} 首（第 ${attempt + 1} 次读回确认）")
+            // 新歌的地址照旧由后台补齐（只补当前曲目附近几首，见 fillQueuePathsAsync）
+            ensureController()?.let { ctrl ->
+                val live = TrackWatcher.currentTrackId().ifBlank { current }
+                val idx = allSongs.indexOfFirst { buildTrackId(it) == live }.takeIf { it >= 0 } ?: 0
+                fillQueuePathsAsync(ctrl, allSongs, idx, resolveStream)
+            }
+            return
+        }
+        if (attempt + 1 < delays.size) {
+            val scheduled = scheduleVerification(delays[attempt + 1] - delays[attempt]) {
+                verifyNativeAppend(token, before, expected, allSongs, current, resolveStream, attempt + 1)
+            }
+            // 连下一次核对都排不上：别让这次追加悬着，当场退回老路径
+            if (!scheduled) fallBackFromNativeAppend(token, allSongs, current, resolveStream, seen)
+            return
+        }
+        fallBackFromNativeAppend(token, allSongs, current, resolveStream, seen)
+    }
+
+    /** 排一次核对；排不上（调度器已关）返回 false，不影响已经做完的事。 */
+    private fun scheduleVerification(delayMs: Long, task: Runnable): Boolean = try {
+        val seam = scheduleForTest
+        if (seam != null) seam(delayMs, task)
+        else delayedPlayExecutor.schedule(task, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        true
+    } catch (e: Exception) {
+        Diag.warn(TAG, "安排原生追加的核对失败：${e.message}")
+        false
+    }
+
+    /**
+     * 读回几次，队尾都不是刚追加的那几首：宿主没把歌收进去。退回老路径 —— 该现在重建的现在重建，
+     * 该等切歌的登记到下次切歌（[QueueSyncPolicy]）。
+     *
+     * 不再交一次给宿主：它要只是慢，回头收进去就成了两份。老路径两条都是整条重建，天然不会重复。
+     * 「核对代际 + 落地」放在队列锁里，和换队列（[onQueueReplaced]）互斥：核对完还没落地的那一下，
+     * 不能撞上用户刚点的新队列。
+     */
+    private fun fallBackFromNativeAppend(
+        token: Int,
+        allSongs: List<Song>,
+        current: String,
+        resolveStream: (Song) -> StreamInfo?,
+        seen: List<String>?,
+    ) {
+        synchronized(TrackWatcher.queueLock) {
+            if (queueEpoch.isStale(token)) {
+                Diag.info(TAG, "原生追加没核对到，但这期间队列已经换过：不再补同步")
+                return
+            }
+            val how = if (seen == null) "读不到宿主队列" else "宿主队列仍共 ${seen.size} 首"
+            val timing = QueueSyncPolicy.decide(
+                positionMs = TrackWatcher.sampledPositionOf(current),
+                hostHasNext = TrackWatcher.hostQueueHasNext(),
+            )
+            if (timing == QueueSyncPolicy.When.AT_NEXT_SWITCH) {
+                pendingQueueSync = true
+                Diag.warn(TAG, "原生追加没生效（$how）：退回登记，等下次切歌再同步宿主队列")
+            } else {
+                Diag.warn(TAG, "原生追加没生效（$how）：退回现在重建")
+                rebuildQueueNow(allSongs, current, resolveStream, resumePosition = true)
+            }
+        }
+    }
+
+    /**
+     * 切歌时把登记的追加同步给宿主队列（由切歌监听在检测到切歌时调用，见 [QueueSyncPolicy]）。
+     *
+     * 按监听登记的队列（`TrackWatcher.snapshot()`）重建 —— 调用方追加时已经先登记进去了。
+     * 重建失败就把登记留着，下次切歌再试；这期间队列又换了的话不再留（那是新队列的事）。
+     *
+     * @param currentTrackId 切过去的曲目 id（重建后的起始项）
+     * @return true = 这次确实同步了
+     */
+    fun applyPendingQueueSync(currentTrackId: String): Boolean {
+        // 清登记、读快照、领令牌放在同一把队列锁里，和换队列（[onQueueReplaced]）互斥：
+        // 读到的快照与令牌一定是同一条队列的（2026-12-13，四轮；之前令牌是读完快照才另领的，
+        // 中间正好停用的话，领到的是新一代的令牌，后面那张「过期就不重建」的核对就形同虚设）。
+        val taken = synchronized(TrackWatcher.queueLock) {
+            if (!pendingQueueSync) return false
+            pendingQueueSync = false
+            TrackWatcher.snapshot() to queueEpoch.current()
+        }
+        pendingSyncApplierForTest?.let { return it(currentTrackId) }
+        val (songs, token) = taken
+        if (songs.isEmpty()) return false
+        val ok = rebuildQueueNow(
+            allSongs = songs,
+            currentTrackId = currentTrackId,
+            resolveStream = { KugouApi.streamUrl(it) },
+            resumePosition = false,
+            epochToken = token,
+        )
+        if (!ok && !queueEpoch.isStale(token)) pendingQueueSync = true
+        return ok
     }
 
     /**
@@ -541,62 +974,112 @@ private const val QUEUE_FILL_AHEAD = 3
      * - `skipIndex`（当前正在播的）：**绝不能更新**，`updateMediaItems`
      *   会打断正在播放的音频（表现为播放几百毫秒后被重置回 0 秒）。
      * - 已经命中缓存的：path 本来就正确，不需要更新。
+     *
+     * ## 队列换了就停手（交接文档三轮 F3）
+     *
+     * 这个线程要取流、下载，一跑好几秒。期间用户点了别的歌、整条队列换了的话，它跑完回来
+     * 还会 `updateMediaItems` —— 更新的恰好是**新队列的当前曲目**时（同一个歌单重新点过），
+     * 宿主会刷新它、打断刚开始的播放；它判出来的「不可播」也会被从新队列里剔除。
+     * 所以出发时领一个队列代际令牌（[queueEpoch]），每次要动宿主之前先核对。
+     * 调用方已经为这次换队列领过令牌的（[rebuildQueueNow]）把它传进来，别在这里另领一个新一代的。
+     *
+     * 「核对 + 落地」放在 `TrackWatcher` 的队列锁里，和换队列（[onQueueReplaced]）互斥：
+     * 不然核对完、还没落地的那一下，正好撞上换队列。
      */
     private fun fillQueuePathsAsync(
         ctrl: Any,
         songs: List<Song>,
         skipIndex: Int,
         resolveStream: (Song) -> StreamInfo?,
+        token: Int = queueEpoch.current(),
     ) {
+        queueFillForTest?.let { return it(songs, skipIndex) }
         Thread({
-            // ⚠️ 只补「当前曲目之后最近几首」，不要对整条队列逐首发请求。
-            //
-            // 用户反馈「点击之后不会直接播放」：早期版本后台对 122 首里
-            // 每一首未缓存的都发取流请求，而 ApiExec 只有 3 个线程，
-            // 很快被占满，用户新的点击只能排队 → 看起来点了没反应。
-            // 另外连发还会触发酷狗频控。
-            //
-            // 真正取不到地址的曲目由 removeFromQueue 在失败时剔除，
-            // 但只对这几首做，避免打爆线程池。
-            // G20：补齐顺序按「距当前下标的环距」升序（邻位优先，含前向回跳
-            // 方向），替代原先只向后看的线性窗口——用户跳出前向窗口再跳回时，
-            // 回跳目标的 path 早已排上补齐。总量不变（QUEUE_FILL_AHEAD 上限），
-            // 不增加频控风险。
-            val candidates = QueueFillOrder.byRingDistance(
-                current = skipIndex,
-                length = songs.size,
-                candidates = (0 until songs.size).filter { it != skipIndex },
-            ).take(QUEUE_FILL_AHEAD)
-            val dead = ArrayList<Song>()
-            for (i in candidates) {
-                val s = songs[i]
-                // 已命中本地缓存的曲目 path 本来就正确，不再重复取流下载。
-                if (cachedLocalPath(s) != null) continue
-                try {
-                    val stream = KugouApi.streamUrl(s, allowFallback = false)
-                    if (stream == null) {
-                        dead.add(s)
-                        Diag.info(TAG, "队列剔除「${s.title}」：${KugouApi.lastError ?: "取流失败"}")
-                        continue
+            try {
+                // ⚠️ 只补「当前曲目之后最近几首」，不要对整条队列逐首发请求。
+                //
+                // 用户反馈「点击之后不会直接播放」：早期版本后台对 122 首里
+                // 每一首未缓存的都发取流请求，而 ApiExec 只有 3 个线程，
+                // 很快被占满，用户新的点击只能排队 → 看起来点了没反应。
+                // 另外连发还会触发酷狗频控。
+                //
+                // 真正取不到地址的曲目由 removeFromQueue 在失败时剔除，
+                // 但只对这几首做，避免打爆线程池。
+                // G20：补齐顺序按「距当前下标的环距」升序（邻位优先，含前向回跳
+                // 方向），替代原先只向后看的线性窗口——用户跳出前向窗口再跳回时，
+                // 回跳目标的 path 早已排上补齐。总量不变（QUEUE_FILL_AHEAD 上限），
+                // 不增加频控风险。
+                val candidates = QueueFillOrder.byRingDistance(
+                    current = skipIndex,
+                    length = songs.size,
+                    candidates = (0 until songs.size).filter { it != skipIndex },
+                ).take(QUEUE_FILL_AHEAD)
+                val dead = ArrayList<Song>()
+                for (i in candidates) {
+                    val s = songs[i]
+                    // 已命中本地缓存的曲目 path 本来就正确，不再重复取流下载。
+                    // 队列项本来就有可用的本地地址时也一样（上次补齐登记的、接管恢复的队列带进来的）：
+                    // 续拉每次都会对邻位重新走一遍这里，只看缓存的话它们每回都要白发两次请求。
+                    // 判定与理由见 QueueIndexPolicy.needsFill。
+                    if (!QueueIndexPolicy.needsFill(
+                            registeredPath = lastQueuedPath[buildTrackId(s)],
+                            cachedPath = cachedLocalPath(s),
+                            fileExists = { p -> java.io.File(p).isFile },
+                        )
+                    ) continue
+                    try {
+                        // 取流 → 取词 → 落盘；失败了要不要剔除见 QueueFillEntry
+                        val outcome = fillEntryForTest?.invoke(s) ?: QueueFillEntry.fill(
+                            streamUrl = { KugouApi.streamUrl(s, allowFallback = false) },
+                            lastError = { KugouApi.lastError },
+                            lyric = { KugouApi.lyricByHash(KugouApi.lyricKeyFor(s.hash, s.albumAudioId), s.title, s.singer) },
+                            ensureLocal = { stream, lrc -> AudioCache.ensureLocal(s, stream, lrc) },
+                        )
+                        // 取流、下载可能停了好几秒：动宿主之前先确认队列还是出发时那条。
+                        // 补好的结果在这里就地落地（更新队列项 + 登记），和换队列互斥。
+                        val queueReplaced = synchronized(TrackWatcher.queueLock) {
+                            if (queueEpoch.isStale(token)) {
+                                true
+                            } else {
+                                if (outcome is QueueFillEntry.Result.Filled) {
+                                    newMediaItem(s, buildTrackId(s), outcome.path)?.let { updateItem(ctrl, it) }
+                                    lastQueuedPath[buildTrackId(s)] = outcome.path
+                                }
+                                false
+                            }
+                        }
+                        if (queueReplaced) {
+                            Diag.info(TAG, "队列已换，丢弃旧队列的补齐结果「${s.title}」")
+                            return@Thread
+                        }
+                        when (outcome) {
+                            is QueueFillEntry.Result.Filled ->
+                                Diag.info(TAG, "队列补齐 ${i + 1}/${songs.size}「${s.title}」")
+                            is QueueFillEntry.Result.Dead -> {
+                                dead.add(s)
+                                Diag.info(TAG, "队列剔除「${s.title}」：${outcome.reason}")
+                            }
+                            is QueueFillEntry.Result.Kept -> {
+                                // 临时失败（频控、边车没起来、落盘出错）：队列项先留空占位，
+                                // 切到它时由切歌监听重取流（见 TrackWatcher.pollOnce）
+                                Diag.info(TAG, "队列暂不剔除「${s.title}」：${outcome.reason}（切到它时再试）")
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        // 只可能是建队列项、更新宿主这几步出的事：这一首留着不动
+                        Diag.warn(TAG, "队列补齐后更新失败「${s.title}」：${t.javaClass.simpleName}")
                     }
-                    // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
-                    val lrc = runCatching {
-                        KugouApi.lyricByHash(KugouApi.lyricKeyFor(s.hash, s.albumAudioId), s.title, s.singer)
-                    }.getOrNull()
-                    val local = AudioCache.ensureLocal(s, stream, lrc)
-                    val path = local?.absolutePath ?: stream.url
-                    newMediaItem(s, buildTrackId(s), path)?.let { updateItem(ctrl, it) }
-                    lastQueuedPath[buildTrackId(s)] = path
-                    Diag.info(TAG, "队列补齐 ${i + 1}/${songs.size}「${s.title}」")
-                } catch (t: Throwable) {
-                    dead.add(s)
-                    Diag.warn(TAG, "队列补齐失败「${s.title}」：${t.javaClass.simpleName}")
                 }
+                if (dead.isNotEmpty()) {
+                    // 剔除之前还要再核对一次代际（见 removeFromQueue）：上一首补完时的核对到这里
+                    // 之间有个空档，队列可能刚好换了。仅测试：把这个空档撑开，见 PlaybackBridgeHostQueueTest。
+                    beforeEvictForTest?.invoke()
+                    removeFromQueue(ctrl, dead, epochToken = token)
+                }
+                Diag.info(TAG, "队列 path 补齐完成（本次 ${candidates.size} 首，剔除 ${dead.size} 首不可播）")
+            } finally {
+                fillFinishedForTest?.invoke()
             }
-            if (dead.isNotEmpty()) {
-                removeFromQueue(ctrl, dead)
-            }
-            Diag.info(TAG, "队列 path 补齐完成（本次 ${candidates.size} 首，剔除 ${dead.size} 首不可播）")
         }, "kugou-lite-queue-fill").apply {
             isDaemon = true
             priority = Thread.MIN_PRIORITY
@@ -605,33 +1088,133 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /**
+     * 重建队列的方案：每一项该用什么地址，以及当前曲目在新列表里的下标。
+     *
+     * 纯函数，不碰宿主也不读写 [lastQueuedPath]；取数方式全部由调用方传入，
+     * 这样不需要宿主类就能单测（见 `PlaybackBridgeQueueRebuildTest`）。
+     */
+    internal class QueueRebuildPlan(val paths: List<String>, val startIndex: Int)
+
+    /**
+     * 剔除不可播曲目、整体重建宿主队列之前，先算好「每一项用什么地址」。
+     *
+     * ## 为什么当前曲目要单独对待
+     *
+     * 这里原先写的是 `cachedLocalPath(s) ?: ""` —— 每一首都只用本地缓存路径，
+     * 不看是不是正在播的那首。而流式播放的曲目没有本地缓存（取流成功但下载失败、
+     * 或缓存文件已被淘汰），重建之后当前项的 path 变成空串，宿主拿不到音频地址，
+     * 正在播的歌当场断掉。
+     *
+     * 与 [QueueIndexPolicy.pathFor] 里记过的「追加时当前曲目 path 恒为空」是同一个
+     * 病根，只是出在「剔除不可播曲目」这条路上。触发条件：后台补齐时邻位有取不到
+     * 地址的歌，同时当前曲目没有本地缓存。
+     *
+     * 当前曲目优先用宿主正在用的地址（上次入队时登记的），登记的本地文件已被
+     * 淘汰则回退缓存路径；其余曲目只用缓存路径，没缓存留空由后台补 ——
+     * 与 `appendToQueue` 同一套规则。
+     *
+     * @param remaining 剔除之后剩下的曲目，顺序 = 期望的播放顺序
+     * @param currentTrackId 宿主此刻的当前曲目 id；null 或空串表示读不到
+     * @param idOf 曲目 → 队列项 id
+     * @param livePathOf 队列项 id → 上次入队时宿主在用的地址（可能为空）
+     * @param cachedPathOf 曲目 → 本地缓存路径（可能为 null）
+     * @param fileExists 本地文件存在性探针
+     */
+    internal fun planQueueRebuild(
+        remaining: List<Song>,
+        currentTrackId: String?,
+        idOf: (Song) -> String,
+        livePathOf: (String) -> String?,
+        cachedPathOf: (Song) -> String?,
+        fileExists: (String) -> Boolean = { true },
+    ): QueueRebuildPlan {
+        val current = currentTrackId.orEmpty()
+        val paths = remaining.map { s ->
+            val id = idOf(s)
+            val live = livePathOf(id)
+            QueueIndexPolicy.pathFor(
+                isCurrent = current.isNotBlank() && id == current,
+                lastQueuedPath = live,
+                cachedPath = cachedPathOf(s),
+                liveUsable = QueueIndexPolicy.isUsablePath(live, fileExists),
+            )
+        }
+        val start = remaining.indexOfFirst { idOf(it) == current }.takeIf { it >= 0 } ?: 0
+        return QueueRebuildPlan(paths, if (remaining.isEmpty()) 0 else start)
+    }
+
+    /**
      * 把不可播的曲目从宿主队列里移除（用户反馈的「卡住」问题）。
      *
-     * 宿主 `setPlaybackQueue` 是整体替换语义，所以做法是：
-     * 读出当前队列（我们维护的 `queueList`），去掉 dead 项后重建，
-     * 并保持当前曲目的下标。
+     * ## 首选增量删除（交接文档三轮 F1）
+     *
+     * 宿主 1.20.0 有 `removeMediaItems(PiscesMediaItem...)`：按 id 只摘掉这几项，正在播的不受影响。
+     * 以前这里是「整体重建 + `prepare()`」—— 重建会重载当前曲目，`prepare()` 又等于 `seek(0)`，
+     * 于是刚点的歌被按停在开头（真机日志 `14:48:06`：`isPlaying=false position=0ms` 一停 6 秒，
+     * 直到用户点别的歌；`17:29:26`：`position=8ms` 一停 3 秒以上）。
+     *
+     * 旧宿主没有增量删除、或者宿主拒了（比如队列被远程会话接管）才回退到整体重建，
+     * 那时把现场补回去（见 [QueueRebuildResume]），每一项用什么地址见 [planQueueRebuild]。
+     *
+     * @param epochToken 补齐线程调进来时带着它出发时的队列代际令牌；队列已经换了，就不是这条队列的事
      */
-    private fun removeFromQueue(ctrl: Any, dead: List<Song>) {
-        val deadIds = dead.map { buildTrackId(it) }.toHashSet()
-        val current = TrackWatcher.currentTrackId()
-        // 同步剔除监听器里登记的队列，否则它的下标会错位
-        val remaining = TrackWatcher.dropFromQueue(dead)
-        if (remaining.isEmpty()) return
-        if (remaining.none { buildTrackId(it) !in deadIds }) return
-        val newIdx = remaining.indexOfFirst { buildTrackId(it) == current }.takeIf { it >= 0 } ?: 0
-        runCatching {
-            val items = remaining.mapNotNull { s ->
-                newMediaItem(s, buildTrackId(s), cachedLocalPath(s) ?: "")
+    internal fun removeFromQueue(ctrl: Any, dead: List<Song>, epochToken: Int? = null) {
+        synchronized(TrackWatcher.queueLock) {
+            if (epochToken != null && queueEpoch.isStale(epochToken)) return
+            val deadIds = dead.map { buildTrackId(it) }.toHashSet()
+            val current = TrackWatcher.currentTrackId()
+            // 同步剔除监听器里登记的队列，否则它的下标会错位
+            val remaining = TrackWatcher.dropFromQueue(dead)
+            if (remaining.isEmpty()) return
+            if (remaining.none { buildTrackId(it) !in deadIds }) return
+
+            // 首选增量删除：宿主只摘掉这几项，正在播的一点不受影响
+            val ops = HostQueueOps(ctrl)
+            val deadItems = dead.map { newMediaItem(it, buildTrackId(it), "") }
+            if (deadItems.all { it != null } && ops.remove(deadItems.filterNotNull())) {
+                Diag.info(TAG, "已从队列移除 ${dead.size} 首不可播曲目，剩 ${remaining.size} 首（增量删除，正在播的不受影响）")
+                return
             }
-            if (items.isEmpty()) return@runCatching
-            setQueueList?.invoke(ctrl, items, newIdx)
-            prepareMethod?.invoke(ctrl)
-            Diag.info(TAG, "已从队列移除 ${dead.size} 首不可播曲目，剩 ${items.size} 首")
-        }.onFailure { Diag.warn(TAG, "移除不可播曲目失败：${it.message}") }
+
+            // 回退：整体重建。重建会重载当前曲目，所以要把现场补回去；**不调 prepare**
+            val plan = planQueueRebuild(
+                remaining = remaining,
+                currentTrackId = current,
+                idOf = ::buildTrackId,
+                livePathOf = { lastQueuedPath[it] },
+                cachedPathOf = ::cachedLocalPath,
+                fileExists = { java.io.File(it).isFile },
+            )
+            runCatching {
+                val items = remaining.mapIndexedNotNull { i, s ->
+                    newMediaItem(s, buildTrackId(s), plan.paths[i])
+                }
+                if (items.isEmpty()) return@runCatching
+                val scene = QueueResumePolicy.scene(
+                    trackId = current,
+                    positionMs = TrackWatcher.sampledPositionOf(current),
+                    hostPlaying = isHostPlaying(),
+                )
+                val replaced = QueueRebuildResume.rebuild(
+                    ops,
+                    items,
+                    plan.startIndex,
+                    scene,
+                    schedule = ::scheduleRecheck,
+                    observe = { observeQueue(current) },
+                )
+                Diag.info(
+                    TAG,
+                    "已从队列移除 ${dead.size} 首不可播曲目，剩 ${items.size} 首" +
+                        if (replaced) "（宿主不支持增量删除，整体重建）" else "（宿主既不能增量删除也不能重建）",
+                )
+            }.onFailure { Diag.warn(TAG, "移除不可播曲目失败：${it.message}") }
+        }
     }
 
     /** 已缓存音频的本地路径；没有返回 null。 */
     private fun cachedLocalPath(song: Song): String? {
+        cachedPathForTest?.let { return it(song) }
         val f = AudioCache.localFileOrNull(song) ?: return null
         return f.absolutePath
     }
@@ -683,6 +1266,41 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /**
+     * 把宿主队列里**本来就有**的地址登记进来（接管恢复的队列时用，见
+     * [cn.spw.kugou.lite.host.TrackWatcher] 的接管逻辑）。
+     *
+     * ## 为什么要登记
+     *
+     * [lastQueuedPath] 只记「本进程下发过的地址」。新进程里它是空的，于是恢复的队列
+     * 里那些地址完好的项会被当成「插件不知道它有没有地址」：
+     *
+     * - `appendToQueue` 重建队列时当前曲目的地址会被换成缓存路径或空串；
+     * - `removeFromQueue` 剔除不可播曲目后重建，当前曲目的地址同样可能丢；
+     * - 回填逻辑会把它们当成「空壳」再发一次 `updateMediaItems`。
+     *
+     * 以宿主队列里的真实地址为准登记一遍，这些判定才拿得到正确的输入。
+     * 已有登记的不覆盖：下发过的地址比恢复出来的更新。
+     *
+     * @param paths 队列项 id → 地址；空地址不登记
+     */
+    internal fun registerRestoredPaths(paths: Map<String, String>) {
+        for ((id, path) in paths) {
+            if (path.isNotBlank()) lastQueuedPath.putIfAbsent(id, path)
+        }
+    }
+
+    /** 仅测试：读某个队列项登记在案的地址。 */
+    internal fun registeredPathForTest(trackId: String): String? = lastQueuedPath[trackId]
+
+    /**
+     * 仅测试：清空登记表。它是进程级的，用例之间不清的话，先跑的用例留下的登记
+     * 会被后面的用例读到（`registerRestoredPaths` 是「已有登记就不覆盖」）。
+     */
+    internal fun clearRegisteredPathsForTest() {
+        lastQueuedPath.clear()
+    }
+
+    /**
      * 切歌后确保新曲目的音频源可用。
      *
      * ## 只更新队列项，不强推播放
@@ -698,12 +1316,17 @@ private const val QUEUE_FILL_AHEAD = 3
      * 所以现在：
      * - path 已正确（命中缓存）→ 什么都不做
      * - path 需要更新 → 只 `updateMediaItems`，让宿主按新 path 加载
+     *
+     * @param switchSnapshot 检测到切歌那一刻，这一项在宿主队列里的地址（见 [SwitchPathSnapshot]）
+     * @param startPlayback 补上地址后要不要起播。接管宿主恢复的队列时传 false：那一项是
+     *   空占位，补上地址后要等用户自己点播放，见 [TrackStartPolicy.plan]。默认 true。
      */
     internal fun rebindCurrent(
         song: Song,
         stream: StreamInfo,
         localFile: File?,
         switchSnapshot: SwitchPathSnapshot? = null,
+        startPlayback: Boolean = true,
     ): Boolean {
         val ctrl = controller ?: ensureController() ?: return false
         val trackId = buildTrackId(song)
@@ -725,7 +1348,9 @@ private const val QUEUE_FILL_AHEAD = 3
         if (previousPath.isBlank() && !registeredPath.isNullOrBlank()) {
             Diag.info(TAG, "切歌时「${song.title}」还是空占位（事后才登记了地址），按重建处理")
         }
-        val hadValidPath = previousPath.isNotBlank()
+        // 字符串非空不等于地址有效：登记的本地文件可能已经被改名或淘汰（恢复的队列尤其如此），
+        // 那时只补 play 只会静音。判定见 switchPathIsUsable。
+        val hadValidPath = switchPathIsUsable(previousPath) { java.io.File(it).isFile }
 
         // 从未写过元数据（writeAt <= 0）按「无记录」交给判定处理
         val writeAt = AudioCache.lastMetadataWriteAt
@@ -793,6 +1418,15 @@ private const val QUEUE_FILL_AHEAD = 3
                 Diag.info(TAG, "等待宿主应用队列项 ${waitedMs}ms「${song.title}」$timedOut")
             }
 
+            // 重建之前确认宿主还停在这一首上（走没走过上面的等待都查，见 switchedAway）：
+            // 从「检测到切歌」走到这里过了预取歌词、取流、下载，慢的时候好几秒，
+            // 用户可能已经点了别的歌 —— 这时再重建音源，等于把用户刚点的那首顶掉。
+            // 读不到当前曲目不算切走，照常重建。
+            if (switchedAway(TrackWatcher.currentTrackId(), trackId)) {
+                Diag.info(TAG, "重建前已切歌，放弃重建「${song.title}」")
+                return false
+            }
+
             // ---------------------------------------------------------------
             // 关键修复：updateMediaItems 只改元数据，**不会启动播放**。
             //
@@ -803,7 +1437,7 @@ private const val QUEUE_FILL_AHEAD = 3
             // 参考实现 Salt-Extend-Online 的 SaltPlaybackStartBindings 同样在
             // 加载完成后补一次 play()，印证这是宿主侧共性行为。
             // ---------------------------------------------------------------
-            ensurePlaying(ctrl, song, trackId, path, hadValidPath)
+            ensurePlaying(ctrl, song, trackId, path, hadValidPath, startPlayback)
 
             // 重建/补 play 之后的封面动作（判定见 CoverRefreshPolicy.followUp）：
             // - 重建了音源 → 托管加载，宿主不读封面：立刻由插件重读；
@@ -1023,6 +1657,9 @@ private const val QUEUE_FILL_AHEAD = 3
      *   只补 play()，避免重复加载导致「播 0.3 秒跳回 0 秒」的抖动。
      *
      * 同一曲目有冷却（3 秒）防止宿主状态抖动时反复打断刚起的播放。
+     *
+     * @param startPlayback 补上地址后要不要起播；false = 只换源并 prepare，等用户点播放
+     *   （接管恢复的队列）。步骤见 [TrackStartPolicy.plan]。
      */
     private fun ensurePlaying(
         ctrl: Any,
@@ -1030,6 +1667,7 @@ private const val QUEUE_FILL_AHEAD = 3
         trackId: String,
         path: String,
         hadValidPath: Boolean,
+        startPlayback: Boolean = true,
     ) {
         val action = TrackStartPolicy.decide(hadValidPath, hasPlayablePath = path.isNotBlank())
         if (action == TrackStartPolicy.Action.None) return
@@ -1040,11 +1678,12 @@ private const val QUEUE_FILL_AHEAD = 3
         // 步骤由 TrackStartPolicy.plan 显式给出，调用方不再自己拍板 ——
         // 用户反馈「有缓存的歌会加载 2 次」就是这里多做了一次 prepare()：
         // 宿主切到该曲目时已经加载过（path 一直有效），再 prepare 等于重载。
-        val plan = TrackStartPolicy.plan(action)
+        val plan = TrackStartPolicy.plan(action, startPlayback)
         runCatching {
             if (plan.rebuildSource) {
                 pauseMethod?.invoke(ctrl)
-                setAudioSourceMethod?.invoke(ctrl, trackId, path, 0L, true)
+                // 最后一个实参是宿主的 playWhenReady：传 false 时宿主只会在播则暂停，绝不会起播
+                setAudioSourceMethod?.invoke(ctrl, trackId, path, 0L, plan.play)
             }
             if (plan.prepare) prepareMethod?.invoke(ctrl)
             if (plan.play) playMethod?.invoke(ctrl)
@@ -1053,7 +1692,11 @@ private const val QUEUE_FILL_AHEAD = 3
         }
 
         if (plan.rebuildSource) {
-            Diag.info(TAG, "已重建音频源并播放「${song.title}」")
+            if (plan.play) {
+                Diag.info(TAG, "已重建音频源并播放「${song.title}」")
+            } else {
+                Diag.info(TAG, "已为队列项重建音频源，等用户点播放「${song.title}」")
+            }
         } else if (plan.play) {
             Diag.info(TAG, "已补启动播放「${song.title}」（宿主已加载，只补 play 不 prepare）")
         }
@@ -1062,10 +1705,24 @@ private const val QUEUE_FILL_AHEAD = 3
         // PlayOnly（「已补启动播放…只补 play 不 prepare」）且没有补 play 记录。
         // 说明单次 play() 在宿主正在切索引/刚从暂停恢复时同样会被吞。
         // 差别只在延迟起点：PlayOnly 无换源，200ms 起；RebindAndPlay 要等异步加载，400ms 起。
+        // 不起播的（接管恢复的队列）什么都不补：补 play 就是在用户没点播放时把歌放出来。
         if (plan.play) {
             scheduleDelayedPlay(ctrl, song, trackId, action, path)
         }
     }
+
+    /**
+     * 问宿主「现在在不在播放」。
+     *
+     * 宿主 1.20.0 起有 `WorkshopApi.playback.isPlaying()`（@SinceApi 1.20.0 / dev24）。
+     * 老宿主没有这个方法 —— 但那不是问题：插件编译期已依赖 dev25，方法一定存在；
+     * 真正的风险是宿主运行时版本更老、抛 AbstractMethodError/NoSuchMethodError，
+     * 所以这里 runCatching 兜住，返回 null 表示「状态未知」，由 [shouldDelayedPlay]
+     * 按「未知则补」处理，不会因为查不到就放弃补 play。
+     */
+    private fun queryIsPlaying(): Boolean? = runCatching {
+        com.xuncorp.spw.workshop.api.WorkshopApi.playback.isPlaying()
+    }.getOrNull()
 
     /**
      * 重建音频源之后补 play（延迟、有次数上限）。
@@ -1088,19 +1745,6 @@ private const val QUEUE_FILL_AHEAD = 3
      * 最多 [TRACK_START_MAX_DELAYED_PLAYS] 次，间隔递增（400ms → 800ms）。
      * 补完仍不播说明宿主真出问题，继续打扰只会制造更多杂音。
      */
-    /**
-     * 问宿主「现在在不在播放」。
-     *
-     * 宿主 1.20.0 起有 `WorkshopApi.playback.isPlaying()`（@SinceApi 1.20.0 / dev24）。
-     * 老宿主没有这个方法 —— 但那不是问题：插件编译期已依赖 dev25，方法一定存在；
-     * 真正的风险是宿主运行时版本更老、抛 AbstractMethodError/NoSuchMethodError，
-     * 所以这里 runCatching 兜住，返回 null 表示「状态未知」，由 [shouldDelayedPlay]
-     * 按「未知则补」处理，不会因为查不到就放弃补 play。
-     */
-    private fun queryIsPlaying(): Boolean? = runCatching {
-        com.xuncorp.spw.workshop.api.WorkshopApi.playback.isPlaying()
-    }.getOrNull()
-
     private fun scheduleDelayedPlay(
         ctrl: Any,
         song: Song,
@@ -1232,6 +1876,9 @@ private const val QUEUE_FILL_AHEAD = 3
     // ---------------------------------------------------------------- 反射
 
     private fun ensureController(): Any? {
+        // 仅测试：假控制器也走下面同一套方法解析 —— 用例里断言的「没有调 prepare」才是对真的
+        // prepare() 句柄说的，不然有人把它加回来，假控制器上也看不见
+        controllerForTest?.let { return resolveControllerMethods(it, cache = false) }
         controller?.let { return it }
 
         val ctrl = try {
@@ -1243,7 +1890,15 @@ private const val QUEUE_FILL_AHEAD = 3
             Diag.warn(TAG, "找不到 PlaybackController：${e.javaClass.simpleName}: ${e.message}")
             return null
         }
+        return resolveControllerMethods(ctrl, cache = true)
+    }
 
+    /**
+     * 在控制器上按名字解析要用到的方法并记下来；找不到 `prepare()` / `play()` 返回 null。
+     *
+     * @param cache true = 把控制器缓存成进程级的那一个（真宿主）；假控制器不缓存，只解析它的方法
+     */
+    private fun resolveControllerMethods(ctrl: Any, cache: Boolean): Any? {
         val queueList = ctrl.javaClass.methods.firstOrNull {
             it.name == "setPlaybackQueue" && it.parameterCount == 2
         }
@@ -1293,13 +1948,17 @@ private const val QUEUE_FILL_AHEAD = 3
         pauseMethod = pause
         prepareMethod = prepare
         playMethod = play
-        controller = ctrl
+        if (cache) controller = ctrl
 
+        // 换队列要用的两个动作单独报出来：真机上排查「剔除后歌被按停」「重建后没 seek 回去」先看这两项
+        val queueOps = HostQueueOps(ctrl)
         Diag.info(
             TAG,
             "已解析播放控制器：setPlaybackAudioSource=${setSource != null} " +
                 "updateMediaItems=${updateItems != null} pause=${pause != null} " +
-                "refreshCurrentCover=${refreshCover != null}",
+                "refreshCurrentCover=${refreshCover != null} " +
+                "removeMediaItems=${queueOps.canRemoveIncrementally} seekTo=${queueOps.canSeek} " +
+                "addToPlayNext=${queueOps.canAppendToQueue}",
         )
         return ctrl
     }
@@ -1326,6 +1985,7 @@ private const val QUEUE_FILL_AHEAD = 3
      * trackId 通过**参数**单独传给宿主，不需要污染 artist 字段。
      */
     private fun newMediaItem(song: Song, trackId: String, path: String): Any? {
+        mediaItemFactoryForTest?.let { return it(song, trackId, path) }
         val ctor = mediaItemCtor ?: run {
             val c = try {
                 Class.forName(MEDIA_ITEM_CLASS, true, javaClass.classLoader)

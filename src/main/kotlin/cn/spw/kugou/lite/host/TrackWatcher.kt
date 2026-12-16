@@ -4,6 +4,7 @@ import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.AudioCache
 import cn.spw.kugou.lite.sidecar.Id3CoverWriter
 import cn.spw.kugou.lite.sidecar.KugouApi
+import cn.spw.kugou.lite.sidecar.SidecarManager
 import cn.spw.kugou.lite.sidecar.Song
 import cn.spw.kugou.lite.sidecar.StreamInfo
 import cn.spw.kugou.lite.sidecar.normalizeCachePath
@@ -48,6 +49,12 @@ object TrackWatcher {
 
     private const val POLL_MS = 700L
 
+    /** 接管没有成功（多半是宿主的队列还没恢复出来）时，同一首隔多久再认一次。 */
+    private const val TAKEOVER_RETRY_MS = 5_000L
+
+    /** 边车启动失败后的冷却（见 [ensureSidecar]）。 */
+    private const val SIDECAR_RETRY_MS = 30_000L
+
     /**
      * 同一首歌的重绑冷却时间。
      *
@@ -59,12 +66,26 @@ object TrackWatcher {
     /** 记录每首歌最近一次绑定的时间戳（id → ms）。 */
     private val lastBoundAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "kugou-lite-watch").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY + 1
-        }
-    }
+    /**
+     * 轮询执行器。**每次 [start] 新建一个**，不再是一个 `val`。
+     *
+     * 执行器一旦 shutdown 就不能再提交任务。以前它只建一次，[stop] 之后再 [start]
+     * 直接抛 `RejectedExecutionException`（BugProbeTest probe13 锁了很久的缺陷）。
+     * 以前监听只在点歌后启动、进程退出前只停一次，所以没暴露；现在插件一启动就起
+     * 监听，停用再启用就是 stop 之后再 start，必须能重来。
+     * 只在 [start] / [stop] 的同步块里读写。
+     */
+    private var executor: java.util.concurrent.ExecutorService? = null
+
+    /**
+     * 循环代际：每启动一次加一，停止时也加一。
+     *
+     * 只换执行器还不够。[start] 原先只看 [running]：旧一代循环正卡在一次很长的处理里
+     * （下载、重建音源）时 stop 再 start，[running] 又变回 true，旧循环醒来后会接着
+     * 轮询 —— 两个循环并存，每次切歌处理两遍。所以每个循环记住自己出生时的代际，
+     * 醒来发现对不上就退出（判定见 [watchLoopAlive]）。
+     */
+    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
     @Volatile
     private var running = false
@@ -73,14 +94,224 @@ object TrackWatcher {
     private val lastHandled = AtomicReference<String?>(null)
     /** 同曲早退日志去重：最近一次已记过「跳过绑定」的曲目 id（单线程轮询访问）。 */
     private var skipLoggedFor: String? = null
+    /** 「切到未知曲目」日志去重：同一首只记一次（单线程轮询访问）。 */
+    private var unknownLoggedFor: String? = null
 
-    /** 当前队列（id → Song），由 [updateQueue] 在建立队列时填充。 */
-    @Volatile
-    private var queueMap: Map<String, Song> = emptyMap()
+    /** 点歌交接：登记新队列之后、宿主真正换过去之前，按住被取代的旧曲目（见 [PickHandover]）。 */
+    private val pickHandover = PickHandover()
 
-    /** 队列的**有序**列表（续拉时要按顺序判断是否到末尾）。 */
+    /**
+     * 点歌流程正把哪首歌交给宿主（建队 → 登记之间）；null = 没有。见 [duringPick]。
+     *
+     * 只是一个 volatile 的曲目 id：点歌流程在 ApiExec 线程上，监听在轮询线程上。
+     */
+    private val pickHold = AtomicReference<String?>(null)
+
+    /**
+     * 接管恢复的队列里，还缺可上报 id 的曲目（id 集合）。每首补一次，补过就移出；
+     * 点歌换队列、停止监听时清空。见 [scheduleEnrich]。
+     */
+    private val enrichPending: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /**
+     * 补全在途的曲目（id 集合）：补全任务已经排上去、还没跑完（2026-12-12，交接文档三轮 N2）。
+     *
+     * 真机 21:27:22：「已为恢复的曲目补全信息」和「播放历史上报跳过（无有效 mixsongid，本会话不再尝试）」
+     * 出现在同一毫秒。成因：补全任务和上报任务排在同一条单线程上，补全在途时到来的采样看到
+     * 「已不在待补名单里」，就按当时还是空的 id 排了一个上报任务在后面；它轮到时把这首标成跳过。
+     * 所以在途期间采样什么都不排，见 [feedListenReporter]。
+     */
+    private val enrichInFlight: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /**
+     * 本次会话里试着取过歌词的曲目（每首一次，交接文档三轮 N3）。
+     * 接管恢复的队列之后每轮轮询都会看一眼当前曲目有没有歌词，没有这张名单就会反复打接口。
+     */
+    private val lyricsTried: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** 仅测试：替换「按歌名歌手搜曲目」；null = 走 `KugouApi.search`。 */
     @Volatile
-    private var queueList: List<Song> = emptyList()
+    internal var enrichSearchForTest: ((String) -> List<Song>)? = null
+
+    // ------------------------------------------------------------ 仅测试用的观察点
+
+    /** 每轮轮询开始前调用（在轮询线程上）；null = 不挂钩。 */
+    @Volatile
+    internal var loopIterationHookForTest: (() -> Unit)? = null
+
+    /**
+     * 接管那一步「确认监听还活着」之后、提交登记之前调用（在轮询线程上）；null = 不挂钩（2026-12-13）。
+     * 用例靠它把那一轮停在这里，让 stop() 插进这两个动作之间。
+     */
+    @Volatile
+    internal var takeoverCommitHookForTest: (() -> Unit)? = null
+
+    /** 已经跑起来过的循环的代际。 */
+    internal val startedLoopGenerationsForTest: MutableSet<Int> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** 已经退出的循环的代际。 */
+    internal val endedLoopGenerationsForTest: MutableSet<Int> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    private val pollCounterForTest = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 轮询间隔（毫秒），测试里算等待时间用。 */
+    internal const val POLL_MS_FOR_TEST = POLL_MS
+
+    internal fun pollCountForTest(): Int = pollCounterForTest.get()
+
+    internal fun loopGenerationForTest(): Int = generation.get()
+
+    internal fun lastUnknownForTest(): String? = unknownLoggedFor
+
+    /** 「切到未知曲目」这条日志累计打了几次：只增不清，用例里取前后差（验证同一首只记一次）。 */
+    private val unknownLogCount = java.util.concurrent.atomic.AtomicInteger()
+
+    /** 仅测试：见 [unknownLogCount]。 */
+    internal fun unknownLogCountForTest(): Int = unknownLogCount.get()
+
+    /** 「播放历史上报未确认成功」这条日志累计打了几次（2026-12-13）：只增不清，用例里取前后差。 */
+    private val unconfirmedLogCount = java.util.concurrent.atomic.AtomicInteger()
+
+    /** 仅测试：见 [unconfirmedLogCount]。 */
+    internal fun unconfirmedLogCountForTest(): Int = unconfirmedLogCount.get()
+
+    internal fun currentHandledForTest(): String? = lastHandled.get()
+
+    /**
+     * 「重启接管」总开关（交接文档 九-11）。
+     *
+     * 开着（默认）时：插件一启动就起切歌监听；监听发现宿主当前曲目是我们的、而本进程
+     * 还没登记过任何队列，就把宿主自己恢复出来的队列接管过来（见 [tryTakeover]）。
+     *
+     * 关着时回到旧行为：监听只在点歌后启动，恢复的队列不接管。接管只在单测里验证过
+     * 没上真机，接手的人真机上要是发现问题，先把它置为 false 再查。
+     */
+    @Volatile
+    internal var takeoverEnabled: Boolean = true
+
+    /**
+     * 本进程是否已经登记过队列（点歌建队、追加、接管任一发生后为 true）。
+     *
+     * 接管只发生在「还一次都没登记过」的时候：登记过就说明这支队列是插件自己建的，
+     * 再出现不认识的曲目不是「重启后恢复的」，不该去读整条宿主队列。
+     */
+    @Volatile
+    private var queueRegistered = false
+
+    /**
+     * 接管之后，当前曲目还是没有可用地址、等着补的那一首；null = 没有。
+     *
+     * 补上（或放弃、切走、停止）后清掉。它与 [streamRetry] 配合：补不上就登记重试，
+     * 到点再补，而不是像普通切歌那样只试这一次。
+     */
+    @Volatile
+    private var restoredPendingId: String? = null
+
+    /** 「恢复的队列项还没补上地址」只记一次的那一首。 */
+    private var restoredLoggedFor: String? = null
+
+    /** 上一次尝试接管的是哪首、什么时候（同一首不反复读整条宿主队列）。 */
+    private var takeoverTriedFor: String? = null
+    private var takeoverTriedAtMs = 0L
+
+    /** 「为什么不接管」只记一次的那一首。 */
+    private var takeoverFailLoggedFor: String? = null
+
+    /** 边车启动失败后，这个时刻之前不再重试（免得每次切歌都解压一遍原生库）。 */
+    @Volatile
+    private var sidecarRetryNotBeforeMs = 0L
+
+    /** 仅测试：用桩替换宿主队列状态的读取；null = 走真实反射。 */
+    @Volatile
+    internal var queueStateOverrideForTest: (() -> Pair<List<*>?, Any>?)? = null
+
+    /** 仅测试：接管恢复的队列时要补地址的话，用这个替换真实的取流与绑定。返回是否补上。 */
+    @Volatile
+    internal var restoredFillForTest: ((Song, String, Boolean) -> Boolean)? = null
+
+    /** 仅测试：桩掉「宿主现在在不在播」；null = 真问宿主。 */
+    @Volatile
+    internal var hostPlayingOverrideForTest: (() -> Boolean?)? = null
+
+    /** 仅测试：桩掉 [ensureSidecar]（边车能不能起来）；null = 真起。 */
+    @Volatile
+    internal var ensureSidecarForTest: (() -> Boolean)? = null
+
+    /** 仅测试：桩掉 [sidecarAvailable]（边车此刻可不可用）；null = 真判。 */
+    @Volatile
+    internal var sidecarAvailableForTest: (() -> Boolean)? = null
+
+    // ------------------------------------------------- 仅测试：切歌处理里的阻塞点（2026-12-12，三轮）
+    //
+    // 切歌处理会取流、取词、下载、绑宿主，单测里既不能连网也不能碰宿主。下面这些桩把每一步换掉，
+    // 让「阻塞过之后监听停了就不再动宿主」这类时序可以用闸门卡住来测（见 TrackWatcherStopDuringBlockTest）。
+    // 全部是 null = 走真实调用。
+
+    /** 仅测试：桩掉「边车此刻在不在跑」；null = 真判。 */
+    @Volatile
+    internal var sidecarRunningForTest: (() -> Boolean)? = null
+
+    /** 仅测试：桩掉取歌词（参数是曲目，按它的 hash / 标题 / 歌手去取）；null = 真取。 */
+    @Volatile
+    internal var lyricForTest: ((Song) -> String?)? = null
+
+    /** 仅测试：桩掉切歌取流；null = 真取。 */
+    @Volatile
+    internal var streamUrlForTest: ((Song) -> StreamInfo?)? = null
+
+    /** 仅测试：桩掉「下载并补齐封面歌词」（参数：曲目、流、歌词）；null = 真下载。 */
+    @Volatile
+    internal var ensureLocalForTest: ((Song, StreamInfo, String?) -> File?)? = null
+
+    /** 仅测试：桩掉「本地有没有缓存文件」；null = 真查。 */
+    @Volatile
+    internal var cachedFileForTest: ((Song) -> File?)? = null
+
+    /** 仅测试：桩掉「缓存命中后补齐封面歌词」（可能要取词、会阻塞）；null = 真补。 */
+    @Volatile
+    internal var backfillMetadataForTest: ((Song, File) -> Unit)? = null
+
+    /** 仅测试：顶替「绑定宿主音源」（参数：曲目、曲目 id、要不要起播），返回是否绑定成功；null = 真绑。 */
+    @Volatile
+    internal var bindForTest: ((Song, String, Boolean) -> Boolean)? = null
+
+    /** 仅测试：桩掉 [sampledPositionOf]（最近一次采信的播放位置）。 */
+    @Volatile
+    internal var sampledPositionForTest: (() -> Long?)? = null
+
+    /** 仅测试：桩掉 [sampleProgress]（这一轮采到的进度，没采到给 null）；null = 真采。 */
+    @Volatile
+    internal var sampleProgressForTest: (() -> Long?)? = null
+
+    /** 仅测试：桩掉 [hostQueueHasNext]。 */
+    @Volatile
+    internal var hostHasNextForTest: (() -> Boolean?)? = null
+
+    internal fun restoredPendingForTest(): String? = restoredPendingId
+
+    /** 仅测试：这首曲目的待重试失败是不是在等边车（见 [StreamRetryPolicy.onFailure]）。 */
+    internal fun waitingForSidecarForTest(trackId: String): Boolean = streamRetry.isWaitingForSidecar(trackId)
+
+    /**
+     * 登记队列的读改写锁（2026-12-12，交接文档三轮 N1）。
+     *
+     * 登记队列有四个地方在改 —— 登记新队列（点歌线程）、追加（详情页的 ApiExec 线程 / 切歌监听线程的
+     * 续拉）、剔除（补地址线程）、补全信息（上报线程）—— 以前谁都不加锁：两个线程同时追加，
+     * 各自基于同一个旧列表算出新列表，后写的把先写的盖掉，歌无声无息地少了一批。
+     *
+     * `PlaybackBridge.onQueueReplaced`（换队列）和补地址线程的「核对 + 落地」也用它，
+     * 这几件事互相之间没有空档。只有 [start] / [stop] 会先拿 `this` 再拿它，别处不要反过来。
+     */
+    internal val queueLock = Any()
+
+    /** 登记队列：有序列表与 id 索引一起换，读方拿到的永远是配套的一对。 */
+    private class RegisteredQueue(val list: List<Song>, val byId: Map<String, Song>)
+
+    /** 当前登记的队列，由 [updateQueue] 在建立队列时填充；只在 [queueLock] 里写。 */
+    @Volatile
+    private var registered = RegisteredQueue(emptyList(), emptyMap())
 
     /**
      * 续拉回调：当播放位置接近队列末尾时调用，让调用方去拉下一批并追加。
@@ -148,14 +379,30 @@ object TrackWatcher {
      * 就会在播放开始约 1 秒内触发一次整文件重写 —— 表现为「卡一下」。
      */
     fun updateQueue(songs: List<Song>, startIndex: Int = 0, needMore: (() -> Unit)? = null) {
-        queueList = songs
-        queueMap = songs.associateBy { trackIdOf(it) }
+        val size = synchronized(queueLock) {
+            // 先让桥接层知道「队列换了」（登记的追加作废、队列代际往前走），紧接着发布新队列：
+            // 两步在同一把锁里，补地址线程不可能插在中间把自己的结果落到新队列上
+            PlaybackBridge.onQueueReplaced()
+            registered = RegisteredQueue(songs, songs.associateBy { trackIdOf(it) })
+            songs.size
+        }
         onNeedMore = needMore
         lastExtendAt = 0L
         // 新队列 = 新上下文：旧队列的补流重试作废
         streamRetry.onResolved()
-        songs.getOrNull(startIndex)?.let { lastHandled.set(trackIdOf(it)) }
-        Diag.info(TAG, "已登记队列 ${queueMap.size} 首（起始曲目已标记为已处理，续拉=${needMore != null}）")
+        queueRegistered = true
+        restoredPendingId = null
+        restoredLoggedFor = null
+        // 恢复的队列已被新队列取代：还没补完信息的也不用补了
+        enrichPending.clear()
+        songs.getOrNull(startIndex)?.let { picked ->
+            val pickedId = trackIdOf(picked)
+            lastHandled.set(pickedId)
+            // 点歌交接：登记这一刻宿主还停在旧曲目的话，宿主换过去之前先按住它（见 PickHandover）。
+            // 读不到当前曲目就不按，行为与以前相同。
+            pickHandover.onPick(pickedId, runCatching { readCurrentTrackId() }.getOrNull())
+        }
+        Diag.info(TAG, "已登记队列 $size 首（起始曲目已标记为已处理，续拉=${needMore != null}）")
         // 新队列取代了宿主手里的旧队列：上次因「宿主队列在用」而没改名的旧缓存，
         // 这下可以改了。排一轮后台扫描（见 CacheMigration）；失败不影响建队。
         runCatching { AudioCache.scheduleLegacySweep(delayMs = 3_000L) }
@@ -170,38 +417,71 @@ object TrackWatcher {
      */
     fun appendToQueue(added: List<Song>) {
         if (added.isEmpty()) return
-        queueList = queueList + added
-        queueMap = queueMap + added.associateBy { trackIdOf(it) }
+        val total = synchronized(queueLock) {
+            // 读出来 → 算 → 写回去，整个过程在锁里：并发的追加一个都不会被另一个盖掉
+            val q = registered
+            registered = RegisteredQueue(q.list + added, q.byId + added.associateBy { trackIdOf(it) })
+            q.list.size + added.size
+        }
+        queueRegistered = true
         // 新追加的歌允许立刻补流，不受旧冷却影响
         lastExtendAt = 0L
-        Diag.info(TAG, "队列已追加 ${added.size} 首（当前共 ${queueList.size} 首）")
+        Diag.info(TAG, "队列已追加 ${added.size} 首（当前共 $total 首）")
     }
 
     /**
      * 把不可播的曲目从登记的队列里移除。
      *
      * 与 [PlaybackBridge.removeFromQueue] 配套：那边改宿主队列，这边改
-     * 自己维护的 `queueList`/`queueMap`，否则下标会错位、`maybeRequestMore`
+     * 自己维护的登记队列，否则下标会错位、`maybeRequestMore`
      * 也会按旧长度判断。
      *
      * @return 移除后的剩余列表（供调用方重建宿主队列）
      */
-    fun dropFromQueue(dead: List<Song>): List<Song> {
-        if (dead.isEmpty() || queueList.isEmpty()) return queueList
+    fun dropFromQueue(dead: List<Song>): List<Song> = synchronized(queueLock) {
+        val q = registered
+        if (dead.isEmpty() || q.list.isEmpty()) return@synchronized q.list
         val deadIds = dead.map { trackIdOf(it) }.toHashSet()
-        val before = queueList.size
-        val remaining = queueList.filter { trackIdOf(it) !in deadIds }
-        if (remaining.size == before) return queueList
-        queueList = remaining
-        queueMap = queueMap - deadIds
-        // N16：日志必须在赋值**前**用捕获的 before 拼出来，否则两侧打印
-        // 同一个数（queueList 已是 remaining），看不出剔除了多少。
+        val before = q.list.size
+        val remaining = q.list.filter { trackIdOf(it) !in deadIds }
+        if (remaining.size == before) return@synchronized q.list
+        registered = RegisteredQueue(remaining, q.byId - deadIds)
+        // N16：日志必须用赋值**前**记下的 before 拼出来，否则两侧打印
+        // 同一个数（列表已是 remaining），看不出剔除了多少。
         Diag.info(TAG, dropRemovedMessage(before, remaining.size))
-        return remaining
+        remaining
     }
 
     /** 当前登记的队列（只读副本）。 */
-    fun snapshot(): List<Song> = queueList
+    fun snapshot(): List<Song> = registered.list
+
+    /**
+     * 点歌流程的「建宿主队列 → 登记队列」必须包在这里面（2026-12-12，交接文档 HANDOFF-bugfix §4）。
+     *
+     * ## 为什么需要
+     *
+     * 点歌流程是「取流 → 下载 → 建宿主队列 → 登记队列」。建队那一步宿主就换到了点选的歌，
+     * 登记是下一步才做的。中间这几毫秒里轮询若恰好读到，点选的那首恰好又在**旧**登记的队列里
+     * （同一个歌单里换歌，最常见），就会被当成「切到了另一首」走完整条绑定链：更新队列项
+     * （打断刚开始的播放）、补 play、延迟补 play —— 用户听到的是「点歌后卡一下」。
+     * [updateQueue] 把起始曲目预标成「已处理」，只管得住登记**之后**，管不住这段空档。
+     *
+     * 守卫只管点选的那一首，别的曲目照常处理（点歌失败了，监听得自己接管）。
+     * 不论流程成败都会撤掉（finally），[stop] 也清。
+     *
+     * @param pickedTrackId 点选的曲目 id（`kugou-` 开头）
+     * @param block 建宿主队列、登记队列那一段
+     */
+    fun <T> duringPick(pickedTrackId: String, block: () -> T): T {
+        pickHold.set(pickedTrackId)
+        try {
+            return block()
+        } finally {
+            // 只撤自己那一个：期间若有别的点歌流程把它换成了另一首，留给那个流程自己撤。
+            // 写成「恢复原值」的话，两个流程交错退出时会留下一个永远没人撤的旧值。
+            pickHold.compareAndSet(pickedTrackId, null)
+        }
+    }
 
     /**
      * G7-①：当前播放队列里「当前曲 ±4 首」已缓存音频的文件名集合（LRU 豁免清单）。
@@ -300,14 +580,37 @@ object TrackWatcher {
         null
     }
 
+    /**
+     * 启动轮询。重复调用无副作用；停止之后可以再次启动。
+     *
+     * 两处调用：点歌建队之后（[cn.spw.kugou.lite.ui] 的 `playSongsFromQueue`），
+     * 以及插件启动时（接管宿主恢复的队列，见 [takeoverEnabled]）。
+     */
     fun start() {
-        if (running) return
-        running = true
-        executor.execute {
-            Diag.info(TAG, "切歌监听已启动（轮询 ${POLL_MS}ms）")
-            while (running) {
+        synchronized(this) {
+            if (running) return
+            running = true
+            val gen = generation.incrementAndGet()
+            val exec = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "kugou-lite-watch").apply {
+                    isDaemon = true
+                    priority = Thread.MIN_PRIORITY + 1
+                }
+            }
+            executor = exec
+            exec.execute { runLoop(gen) }
+        }
+    }
+
+    private fun runLoop(gen: Int) {
+        startedLoopGenerationsForTest.add(gen)
+        Diag.info(TAG, "切歌监听已启动（轮询 ${POLL_MS}ms）")
+        try {
+            while (watchLoopAlive(running, gen, generation.get())) {
                 try {
-                    pollOnce()
+                    loopIterationHookForTest?.invoke()
+                    pollCounterForTest.incrementAndGet()
+                    pollOnce(gen)
                 } catch (t: Throwable) {
                     // 监听线程绝不能抛出去，否则整个监听静默死掉
                     Diag.warn(TAG, "轮询异常：${t.javaClass.simpleName}: ${t.message}")
@@ -319,20 +622,52 @@ object TrackWatcher {
                     break
                 }
             }
+        } finally {
+            endedLoopGenerationsForTest.add(gen)
         }
     }
 
     fun stop() {
-        running = false
-        runCatching { executor.shutdownNow() }
-        lastHandled.set(null)
-        BufferIndicator.clear()
-        queueMap = emptyMap()
-        streamRetry.onResolved()
-        listenLogGate.clear() // G15：会话重启，日志门复位（下一段失败重新放行一条）
-        uploadLogGate.clear() // 历史列表上传通道的日志门同复位
-        playHistoryUploaderForTest?.reset() // 会话重启：上传判定器的段/积压/退避全部清零
-        Diag.info(TAG, "切歌监听已停止")
+        synchronized(this) {
+            running = false
+            // 代际也往前走：还在路上的一代醒来后据此退出，不会因为紧跟着的 start 又继续轮询
+            generation.incrementAndGet()
+            runCatching { executor?.shutdownNow() }
+            executor = null
+            lastHandled.set(null)
+            BufferIndicator.clear()
+            synchronized(queueLock) {
+                // 清登记队列与「告诉桥接层队列没了」在同一把锁里：停用之后，还在路上的补地址线程
+                // 既不会再更新宿主队列项，也不会把结果登记到（将要重新接管的）队列上
+                PlaybackBridge.onQueueReplaced()
+                registered = RegisteredQueue(emptyList(), emptyMap())
+            }
+            onNeedMore = null
+            queueRegistered = false
+            restoredPendingId = null
+            restoredLoggedFor = null
+            takeoverTriedFor = null
+            takeoverFailLoggedFor = null
+            unknownLoggedFor = null
+            skipLoggedFor = null
+            pickHandover.clear()
+            pickHold.set(null)
+            // 排着、跑着的预载整批作废：它们是替这支（已经没了的）队列下载的，跑完还会往宿主队列回填地址
+            // （见 PreloadScheduler.cancel，2026-12-13）
+            PreloadScheduler.cancel()
+            enrichPending.clear()
+            enrichInFlight.clear()
+            lyricsTried.clear()
+            lastPolledId = null
+            sampledForId = null
+            trustedPositionMs = null
+            sampledPositionMs = null
+            streamRetry.onResolved()
+            listenLogGate.clear() // G15：会话重启，日志门复位（下一段失败重新放行一条）
+            uploadLogGate.clear() // 历史列表上传通道的日志门同复位
+            playHistoryUploaderForTest?.reset() // 会话重启：上传判定器的段/积压/退避全部清零
+            Diag.info(TAG, "切歌监听已停止")
+        }
     }
 
     // ---------------------------------------------------------------- 内部
@@ -345,7 +680,7 @@ object TrackWatcher {
      */
     private fun maybeRequestMore(currentId: String) {
         val cb = onNeedMore ?: return
-        val list = queueList
+        val list = registered.list
         if (list.isEmpty()) return
 
         val index = list.indexOfFirst { trackIdOf(it) == currentId }
@@ -365,7 +700,23 @@ object TrackWatcher {
         }
     }
 
-    private fun pollOnce() {
+    /**
+     * 这一轮是否还有效：监听没有在它执行途中停掉或重启过。
+     *
+     * [stop] 只是让循环「下一轮不再开始」，在途的这一轮还会把手上的事做完 —— 取歌词、下载
+     * 可能要好几秒，期间插件可能已经停用（宿主正在卸载它）。做完再去改宿主的音频源就晚了：
+     * 所以凡是阻塞过之后、要动宿主之前都先问一句，失效就到此为止（2026-12-12，交接文档 HANDOFF-bugfix §8）。
+     *
+     * @param gen 这一轮所属的循环代际（见 [runLoop]）
+     */
+    private fun roundAlive(gen: Int): Boolean = generation.get() == gen
+
+    /**
+     * 轮询一次：读当前曲目，该补的补、该绑的绑。
+     *
+     * @param gen 这一轮所属的循环代际，阻塞之后用它确认监听还没停（见 [roundAlive]）
+     */
+    private fun pollOnce(gen: Int) {
         val currentId = readCurrentTrackId() ?: return
         if (!currentId.startsWith(ID_PREFIX)) {
             // ⑥本地文件残留修复：播非酷歌曲目（本地文件）时，没有任何路径会调
@@ -381,11 +732,24 @@ object TrackWatcher {
             BufferIndicator.clear()
             return
         }
+        // 点歌流程正把这首歌交给宿主（建队 → 登记之间）：这一轮不碰它，见 duringPick。
+        // 放在最前面：这几毫秒里缓冲条、进度采样、上报都归点歌流程自己管。
+        if (pickHold.get() == currentId) return
         // ④进度采样：每个轮询周期取一次真实进度喂给 AMLL 外部源。
         // 反射目标 PlaybackMonitor.getLyricsTime(): StateFlow<Long> 与
         // PlaybackController.getPlaybackSpeed(): float（javap 证实均未混淆）；
         // 定位缓存 + 失败降级占位（R18-R22），读不到就不更新样本（快照保持旧值）。
-        runCatching { sampleProgress() }
+        //
+        // 采样归属（交接文档三轮 X2）：切歌后的**第一轮**不认这次采样 —— 进度 / 歌词轴这时候
+        // 可能还是上一首的读数（真机日志里切歌那一拍读到过上一首的 320163ms）。只有这一首
+        // 上一轮就已经是当前曲目，采样才算它的；要动宿主队列的地方凭这个判断「播到哪了」。
+        val firstSight = lastPolledId != currentId
+        lastPolledId = currentId
+        val sampled = runCatching { sampleProgressForTest?.invoke() ?: sampleProgress() }.getOrNull()
+        if (sampled != null && !firstSight) {
+            sampledForId = currentId
+            trustedPositionMs = sampled
+        }
 
         val nowMs = System.currentTimeMillis()
 
@@ -404,22 +768,57 @@ object TrackWatcher {
         // 放行本次轮询去重试（不受 30s 重复绑定冷却限制——那个冷却正是
         // 静音的成因之一）。
         if (streamRetry.exhausted(currentId, nowMs)) {
-            Diag.warn(TAG, "补流重试用尽，放弃「${queueMap[currentId]?.title ?: currentId}」（可手动切歌）")
+            Diag.warn(TAG, "补流重试用尽，放弃「${registered.byId[currentId]?.title ?: currentId}」（可手动切歌）")
             streamRetry.onResolved()
+            // 接管的恢复队列项也一样：放弃之后不再按住它，按普通曲目早退
+            if (restoredPendingId == currentId) {
+                restoredPendingId = null
+                restoredLoggedFor = null
+            }
         }
-        val retrying = streamRetry.dueRetry(currentId, nowMs)
+        // 「等边车」的重试要等边车可用（在跑，或启动冷却已过）才算到点，见 StreamRetryPolicy.dueRetry。
+        // 只在真有等边车的失败时才去问边车（那一问是 JNI 调用，平常播放不必每轮都做）。
+        val retrying = streamRetry.dueRetry(
+            currentId,
+            nowMs,
+            sidecarAvailable = !streamRetry.isWaitingForSidecar(currentId) || sidecarAvailable(),
+        )
         if (retrying) {
             streamRetry.markAttempted()
-            Diag.info(TAG, "补流失败重试（第 ${streamRetry.attemptCount(currentId)} 次）「${queueMap[currentId]?.title ?: currentId}」")
+            val title = registered.byId[currentId]?.title ?: currentId
+            if (streamRetry.isWaitingForSidecar(currentId)) {
+                Diag.info(TAG, "边车可用了，接着补流「$title」")
+            } else {
+                Diag.info(TAG, "补流失败重试（第 ${streamRetry.attemptCount(currentId)} 次）「$title」")
+            }
         }
 
         val previous = lastHandled.get()
-        val song = queueMap[currentId] ?: run {
+        val song = registered.byId[currentId] ?: run {
             // **不要**在这里标记 lastHandled（N10）：
             // 早期把 lastHandled.set(currentId) 放在本检查之前，未知曲目被记为
             // 「已处理」，之后 currentId == previous 永远早退 → 整首静音，
             // 只能等下一首才能恢复。现在不标记，下一次轮询还会再试。
-            Diag.warn(TAG, "切到未知曲目 $currentId（不在已登记队列里，稍后重试）")
+            // 先看是不是宿主重启后恢复的队列（本进程还没登记过任何队列）：是就接管，
+            // 这一首本轮不再往下走（见 tryTakeover）。
+            if (tryTakeover(currentId, nowMs, gen)) return
+            // 同一首只记一次：以前每 700ms 一条 WARN，不认识的曲目会一直刷屏
+            if (unknownLoggedFor != currentId) {
+                unknownLoggedFor = currentId
+                unknownLogCount.incrementAndGet()
+                Diag.warn(TAG, "切到未知曲目 $currentId（不在已登记队列里，稍后重试）")
+            }
+            return
+        }
+        unknownLoggedFor = null
+        // 点歌交接：宿主还没换到点选的那首之前，被取代的旧曲目不动（见 PickHandover）
+        if (pickHandover.shouldHold(currentId)) return
+        // 接管恢复的队列之后，当前曲目仍是空占位：没到重试时刻就先不动
+        if (restoredPendingId == currentId && !retrying) {
+            if (restoredLoggedFor != currentId) {
+                restoredLoggedFor = currentId
+                Diag.info(TAG, "恢复的队列项「${song.title}」还没补上地址，到点重试")
+            }
             return
         }
         // G6（A-1）：元信息补登提到「同一曲目」早退**之前**，且每轮幂等覆盖。
@@ -445,6 +844,8 @@ object TrackWatcher {
         // 过期假阳性重绑兜底，窗口废除后必须把这条幂等登记提前——markCurrent 仅
         // 更新「当前曲目」指针，无取流/写盘/重绑副作用。
         runCatching { LyricsRegistry.markCurrent(currentId) }
+        // 接管恢复的队列之后，当前曲目的歌词可能一直没登记（接管那一刻边车没起来，见 ensureLyricsEventually）
+        ensureLyricsEventually(song, currentId)
         // G19（真机 2026-11-29 02:29「小星球RE」案例，R15）：30s 重绑冷却原本只看
         // 「该曲目上次绑定时间」，把「切走又切回」误判成同曲抖振拦截——回跳
         // 曲目不执行 putMeta/markCurrent，AMLL 歌词选择滞留上一首（日志每
@@ -463,8 +864,44 @@ object TrackWatcher {
         }
 
 
-        lastHandled.set(currentId)
+        // 这一轮从读当前曲目到现在可能停顿过（反射、补歌词、等锁……）：期间监听停了（插件停用再启用）就到这里收手，
+        // 不留「已处理」的残状态（2026-12-13）。再往下都是替当前会话做的事 —— 同步登记的追加要重建宿主队列、
+        // 触发预载、取流取词；旧一轮替新会话做这些，轻则多余，重则在插件已经停用之后还去动宿主。
+        // 判定与写入放在同一把锁里：stop 全程持有它，stop 返回之后不会再有旧一轮把「已处理」写回来。
+        val alive = synchronized(this) {
+            if (generation.get() == gen) {
+                lastHandled.set(currentId)
+                true
+            } else {
+                false
+            }
+        }
+        if (!alive) {
+            Diag.info(TAG, "监听已停止，不再处理这一轮的切歌「${song.title}」")
+            return
+        }
         skipLoggedFor = null
+
+        // 上一首播放途中登记下来的追加（详情页翻页，见 QueueSyncPolicy）：宿主这一刻本来就换歌了，
+        // 现在重建队列不额外损失什么。放在补地址、绑定之前 —— 后面那些都应该落在新队列上。
+        // 没有登记的追加时它什么都不做；同一首歌的补流重试也会走到这里，那时歌还没播起来，重建不损失什么。
+        PlaybackBridge.applyPendingQueueSync(currentId)
+        // 同步追加要重建宿主队列、查本地文件，也会停顿：期间监听停了，后面的事（补地址、续拉、预载、取词取流）
+        // 都不再做。这里不清「已处理」：stop 自己会清，而停用之后才登记的新队列会把它设成自己的起始曲目。
+        if (!roundAlive(gen)) {
+            Diag.info(TAG, "监听已停止，不再往下处理切歌「${song.title}」")
+            return
+        }
+
+        // 接管恢复的队列后，当前曲目仍是空占位：到了重试时刻，再补一次地址。
+        // 单独走这里而不是下面的通用链路：通用链路会「重建并播放」，而这首
+        // 用户还没点播放，只能补地址（见 fillRestoredCurrent）。
+        if (restoredPendingId == currentId) {
+            restoredLoggedFor = null
+            lastBoundAt[currentId] = nowMs
+            fillRestoredCurrent(song, currentId, gen)
+            return
+        }
 
         // ---------------------------------------------------------- 续拉判定
         // 接近队列末尾就通知调用方去拉下一批（歌单下一页 / FM 下一批）。
@@ -509,52 +946,353 @@ object TrackWatcher {
         // 快速路径：队列补齐时已经下载好本地文件，直接用它，不再取流。
         // 这能显著减少切歌延迟（尤其对需要收藏页解锁的受限曲目，
         // 每次取流要 2 个网络往返）。
-        val cached = AudioCache.localFileOrNull(song)
+        val cached = cachedFileForTest?.invoke(song) ?: AudioCache.localFileOrNull(song)
         if (cached != null) {
             Diag.info(TAG, "命中本地缓存，跳过取流「${song.title}」")
             streamRetry.onResolved()
             // 补齐元数据：缓存命中只能说明**音频**在，封面/歌词可能仍然缺失。
             // 早期版本（修好 hash 回退之前）缓存的歌就没有 .lrc，而这里直接
             // return 会让它们永远补不上 —— 表现为「这些歌一直没歌词」。
-            backfillMetadata(song, cached)
-            PlaybackBridge.rebindCurrent(song, FAKE_STREAM_FOR_LOCAL, cached, switchSnapshot)
+            val backfill = backfillMetadataForTest
+            if (backfill != null) backfill(song, cached) else backfillMetadata(song, cached)
+            // 上面取歌词可能阻塞过：监听要是已经停了，就不再去动宿主（见 roundAlive）
+            if (!roundAlive(gen)) {
+                Diag.info(TAG, "监听已停止，不再绑定「${song.title}」")
+                return
+            }
+            bindHost(song, currentId, FAKE_STREAM_FOR_LOCAL, cached, switchSnapshot)
             return
         }
 
         // 慢路径：没有本地文件，取流 + 下载
-        val stream = KugouApi.streamUrl(song) ?: run {
-            val err = KugouApi.lastError ?: "未知原因"
-            when (StreamRetryPolicy.classify(err)) {
-                // G-4/G11（真机「5:20AM」案）：真版权/会员/缺标识是**确定性**失败——
-                // 重试同样的搜索只会同样失败（真机日志：3 次重试 3 次同路）。登记后
-                // 立刻置满次数：下一轮轮询 exhausted 成立，走统一「放弃」日志。
-                StreamRetryPolicy.RetryClass.DETERMINISTIC -> {
-                    Diag.warn(TAG, "切歌补流失败（无版权或无可播流，不再重试）：$err「${song.title}」")
-                    streamRetry.onFailure(currentId, System.currentTimeMillis())
-                    repeat(StreamRetryPolicy.MAX_RETRIES) { streamRetry.markAttempted() }
-                }
-                // 审查 ②：status=3 且 fail_process 为空高度疑似**频控**（KugouApi
-                // probePlayability 注释自证连续取流全返 status=3）。频控是瞬态，
-                // 重试冷却后可恢复——保持普通重试路径，绝不判死。
-                StreamRetryPolicy.RetryClass.TRANSIENT -> {
-                    Diag.warn(TAG, "切歌补流失败（可重试）：$err")
-                    streamRetry.onFailure(currentId, System.currentTimeMillis())
-                }
-            }
+        val stream = fetchStream(song) ?: run {
+            registerStreamFailure(currentId, song.title, KugouApi.lastError ?: "未知原因")
             return
         }
         streamRetry.onResolved()
         // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
-        val lrc = runCatching {
-            KugouApi.lyricByHash(KugouApi.lyricKeyFor(song.hash, song.albumAudioId), song.title, song.singer)
-        }.getOrNull()
+        val lrc = fetchLyric(song)
         // 慢路径要等下载：这段时间监听线程被占着、没有轮询，所以由缓冲条自己计时、自己
         // 把「等待 / 下载百分比」推给界面，下完（不论成败）再交回给轮询
         BufferIndicator.begin(currentId)
-        val local = AudioCache.ensureLocal(song, stream, lrc) { fraction ->
+        val local = ensureLocal(song, stream, lrc) { fraction ->
             BufferIndicator.download(currentId, fraction)
         }.also { BufferIndicator.end(currentId) }
-        PlaybackBridge.rebindCurrent(song, stream, local, switchSnapshot)
+        // 下载可能要好几秒：期间监听停了就不再去动宿主（见 roundAlive）
+        if (!roundAlive(gen)) {
+            Diag.info(TAG, "监听已停止，不再绑定「${song.title}」")
+            return
+        }
+        bindHost(song, currentId, stream, local, switchSnapshot)
+    }
+
+    /** 切歌取流（[streamUrlForTest] 在的时候走它，单测不连网）。 */
+    private fun fetchStream(song: Song): StreamInfo? = streamUrlForTest?.invoke(song) ?: KugouApi.streamUrl(song)
+
+    /** 取歌词；失败或没有都返回 null（[lyricForTest] 在的时候走它，单测不连网）。 */
+    private fun fetchLyric(song: Song): String? = lyricForTest?.invoke(song) ?: runCatching {
+        KugouApi.lyricByHash(KugouApi.lyricKeyFor(song.hash, song.albumAudioId), song.title, song.singer)
+    }.getOrNull()
+
+    /** 下载音频并补齐封面 / 歌词，进度回调给缓冲条（[ensureLocalForTest] 在的时候走它，单测不落盘）。 */
+    private fun ensureLocal(song: Song, stream: StreamInfo, lyrics: String?, onProgress: (Float) -> Unit): File? =
+        ensureLocalForTest?.let { it(song, stream, lyrics) } ?: AudioCache.ensureLocal(song, stream, lyrics, onProgress)
+
+    /**
+     * 把当前曲目绑到宿主的音源上。[bindForTest] 在的时候走它（单测不碰宿主）。
+     *
+     * @param startPlayback 绑好之后要不要起播
+     */
+    private fun bindHost(
+        song: Song,
+        trackId: String,
+        stream: StreamInfo,
+        local: File?,
+        switchSnapshot: SwitchPathSnapshot?,
+        startPlayback: Boolean = true,
+    ): Boolean = bindForTest?.let { it(song, trackId, startPlayback) }
+        ?: PlaybackBridge.rebindCurrent(song, stream, local, switchSnapshot, startPlayback = startPlayback)
+
+    /**
+     * 取流失败之后登记重试（切歌补流与恢复队列补地址共用）。
+     *
+     * 确定性失败（无版权、会员、缺取流标识）直接置满次数：下一轮轮询 `exhausted` 成立，
+     * 走统一的「放弃」日志，不再白试。瞬态失败（网络、频控）按冷却重试。
+     */
+    private fun registerStreamFailure(currentId: String, title: String, err: String) {
+        val now = System.currentTimeMillis()
+        when (StreamRetryPolicy.classify(err)) {
+            // G-4/G11（真机「5:20AM」案）：真版权/会员/缺标识是**确定性**失败——
+            // 重试同样的搜索只会同样失败（真机日志：3 次重试 3 次同路）。登记后
+            // 立刻置满次数：下一轮轮询 exhausted 成立，走统一「放弃」日志。
+            StreamRetryPolicy.RetryClass.DETERMINISTIC -> {
+                Diag.warn(TAG, "补流失败（无版权或无可播流，不再重试）：$err「$title」")
+                streamRetry.onFailure(currentId, now)
+                repeat(StreamRetryPolicy.MAX_RETRIES) { streamRetry.markAttempted() }
+            }
+            // 审查 ②：status=3 且 fail_process 为空高度疑似**频控**（KugouApi
+            // probePlayability 注释自证连续取流全返 status=3）。频控是瞬态，
+            // 重试冷却后可恢复——保持普通重试路径，绝不判死。
+            StreamRetryPolicy.RetryClass.TRANSIENT -> {
+                // 边车没起来造成的失败单独记：等边车可用再重试，不占用重试次数
+                // （见 StreamRetryPolicy.onFailure 的 waitForSidecar）
+                val waiting = StreamRetryPolicy.sidecarDown(err)
+                Diag.warn(
+                    TAG,
+                    if (waiting) "补流暂停（边车没起来，边车可用后自动重试）：$err「$title」"
+                    else "补流失败（可重试）：$err「$title」",
+                )
+                streamRetry.onFailure(currentId, now, waitForSidecar = waiting)
+            }
+        }
+    }
+
+    /**
+     * 取流、下歌词之前先确认本地边车在跑。
+     *
+     * 以前监听只在点歌之后启动，而点歌必须先打开插件页，页面打开时边车已经起了
+     * （`DiscoverPage` 的 `ensureStarted`）。现在监听从插件一启动就在跑：用户还没
+     * 打开过插件页就按「下一首」，这时边车可能根本没起来，不先起的话取流只会得到
+     * 「在线服务未启动」。
+     *
+     * 失败后有 [SIDECAR_RETRY_MS] 的冷却：启动失败多半是原生库解压或加载不了，
+     * 每次切歌都重试一遍只是白白读写磁盘。
+     */
+    private fun ensureSidecar(): Boolean {
+        ensureSidecarForTest?.let { return it() }
+        if (SidecarManager.isRunning()) return true
+        val now = System.currentTimeMillis()
+        if (now < sidecarRetryNotBeforeMs) return false
+        val ok = try {
+            SidecarManager.ensureStarted() != null
+        } catch (t: Throwable) {
+            Diag.warn(TAG, "启动边车抛异常：${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+        if (!ok) {
+            sidecarRetryNotBeforeMs = now + SIDECAR_RETRY_MS
+            Diag.warn(TAG, "边车未能启动（${SidecarManager.lastHint ?: "原因未知"}），${SIDECAR_RETRY_MS / 1000} 秒后再试")
+        } else {
+            Diag.info(TAG, "边车已由切歌监听启动")
+        }
+        return ok
+    }
+
+    /**
+     * 边车此刻能不能用来取流：在跑，或者上次启动失败的冷却已经过了（可以再试着起）。
+     *
+     * 「等边车」的补流重试以它为准（见 [StreamRetryPolicy.dueRetry]）：冷却没过的时候重试，
+     * [ensureSidecar] 只会立刻返回失败，白白消耗一次重试机会。
+     */
+    private fun sidecarAvailable(): Boolean {
+        sidecarAvailableForTest?.let { return it() }
+        return SidecarManager.isRunning() || System.currentTimeMillis() >= sidecarRetryNotBeforeMs
+    }
+
+    // ---------------------------------------------------------------- 重启接管
+
+    /**
+     * 宿主当前曲目是我们的、而本进程还没登记过任何队列：把它当成宿主重启后恢复的队列，
+     * 接管过来。
+     *
+     * ## 接管后是什么样
+     *
+     * - 整条队列登记进 `registered`（[snapshot] 读的就是它），每一项原本的地址登记进
+     *   `PlaybackBridge`（`registerRestoredPaths`）；
+     * - 当前曲目**有可用地址**：只登记元信息。宿主正在用的那个文件一个字节都不碰，
+     *   也不重建音源 —— 它本来就能播，重建只会让它从头再来一遍；
+     * - 当前曲目**没有可用地址**（空占位、已过期的直链、文件已经不在）：取流、下载、
+     *   补上地址，但**不起播**（宿主原本在播的除外）。用户没有要求出声，插件不能替他放歌；
+     * - 其余曲目不动：切到哪首，就按普通的切歌流程处理那一首。
+     *
+     * ## 只接管一次
+     *
+     * 登记过队列之后不再尝试（见 [queueRegistered]）。同一首曲目 [TAKEOVER_RETRY_MS] 内
+     * 也不再重读整条宿主队列：宿主的队列可能还没恢复出来，过一会儿再认一次。
+     *
+     * @param gen 这一轮所属的循环代际：读宿主队列、查文件都可能停顿，提交之前确认监听还没停
+     * @return true = 已接管，这一轮不再往下走（下一轮按「同一曲目」正常早退）
+     */
+    private fun tryTakeover(currentId: String, nowMs: Long, gen: Int): Boolean {
+        if (!takeoverEnabled || queueRegistered) return false
+        if (takeoverTriedFor == currentId && nowMs - takeoverTriedAtMs < TAKEOVER_RETRY_MS) return false
+        takeoverTriedFor = currentId
+        takeoverTriedAtMs = nowMs
+
+        var reason: String
+        val entries: List<PiscesItemText.Fields>? = try {
+            val list = readQueueState()?.list
+            when {
+                list == null -> {
+                    reason = "读不到宿主队列"
+                    null
+                }
+                list.isEmpty() -> {
+                    reason = "宿主队列是空的"
+                    null
+                }
+                else -> {
+                    val parsed = list.map { entry -> entry?.let { extractItemFields(it) } }
+                    if (parsed.any { it == null }) {
+                        reason = "队列里有认不出的条目"
+                        null
+                    } else {
+                        reason = ""
+                        parsed.filterNotNull()
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            reason = "读宿主队列抛异常：${t.javaClass.simpleName}"
+            null
+        }
+
+        val plan = entries?.let { RestoredQueuePolicy.plan(it, currentId, enabled = true) }
+        if (plan == null) {
+            if (takeoverFailLoggedFor != currentId) {
+                takeoverFailLoggedFor = currentId
+                Diag.warn(
+                    TAG,
+                    "不接管宿主队列：${reason.ifEmpty { "当前曲目不在宿主队列里" }}（当前 $currentId）",
+                )
+            }
+            return false
+        }
+
+        val current = plan.songs[plan.currentIndex]
+        val action = RestoredQueuePolicy.actionFor(plan.paths[currentId]) { java.io.File(it).isFile }
+
+        // 停顿期间监听可能已经停了（或停了又起）：停了就什么都不留，否则会在 stop 清空之后
+        // 又留下半截登记
+        if (!roundAlive(gen)) return true
+        takeoverCommitHookForTest?.invoke()
+
+        // 一次性提交。顺序有讲究：登记队列（registered）是别的线程判断「接管完了没有」的依据，放最后。
+        // 以前队列排在最前面，别的线程会读到「队列已经有了、地址登记和补全名单却还没建好」
+        // 的中间态 —— 测试里就撞上过（压测连跑时补全名单还没填，采样直接按「跳过」处理了）。
+        //
+        // 判定与提交放在同一把对象锁里（2026-12-13）：stop 全程持有它。以前「确认监听还活着」与提交之间
+        // 有空档 —— 轮询线程在那里被抢占、stop() 整个跑完之后再回来提交，就会在 stop 清空之后又留下
+        // 队列、queueRegistered 和「已处理」，正是上面那段注释想避免的半截登记。
+        val committed = synchronized(this) {
+            if (generation.get() != gen) return@synchronized false
+            onNeedMore = null
+            lastExtendAt = 0L
+            streamRetry.onResolved()
+            PlaybackBridge.registerRestoredPaths(plan.paths)
+            // hash 型的还原曲目没有 mixsongid / album_audio_id：等到它真的在播了再补（见 scheduleEnrich）
+            enrichPending.addAll(plan.songs.filter { RestoredQueuePolicy.needsEnrichment(it) }.map(::trackIdOf))
+            // 当前曲目按「已处理」登记：下一轮起它走「同一曲目」早退，不会被当成切歌重做一遍
+            lastHandled.set(currentId)
+            unknownLoggedFor = null
+            queueRegistered = true
+            synchronized(queueLock) {
+                // 接管也是「整条队列换掉了」，与点歌建队、停止监听走同一个入口：之前登记、还没同步的追加作废，
+                // 旧队列补地址线程手里的令牌全部过期。以前这里只发布队列、不告诉桥接层，靠的是「能走到接管的
+                // 两条路（进程刚起、stop）在别处已经作废过追加」这个隐含约定；约定一旦被将来的改动打破，
+                // 留下的追加会在下次切歌时拿恢复出来的队列把宿主队列重建一遍（2026-12-13）。
+                // 接管自己不派补地址线程（registerRestoredPaths 只登记地址），所以这次作废不会误伤刚接管的那一批。
+                PlaybackBridge.onQueueReplaced()
+                registered = RegisteredQueue(plan.songs, plan.songs.associateBy { trackIdOf(it) })
+            }
+            true
+        }
+        if (!committed) {
+            Diag.info(TAG, "监听已停止，不再登记接管来的队列")
+            return true
+        }
+
+        when (action) {
+            RestoredQueuePolicy.CurrentAction.LEAVE_AS_IS -> {
+                // 还没开播不算卡住：它是停在那儿等用户点播放（见 BufferIndicator.restoredIdle）
+                BufferIndicator.restoredIdle(currentId)
+                Diag.info(TAG, "接管宿主恢复的队列：${plan.songs.size} 首，当前「${current.title}」地址可用，不重建")
+                if (sidecarRunning()) ensureLyricsReady(current, currentId)
+            }
+            RestoredQueuePolicy.CurrentAction.FILL_PLACEHOLDER -> {
+                Diag.info(TAG, "接管宿主恢复的队列：${plan.songs.size} 首，当前「${current.title}」没有可用地址，补上后不起播")
+                lastBoundAt[currentId] = nowMs
+                fillRestoredCurrent(current, currentId, gen)
+            }
+        }
+        return true
+    }
+
+    /**
+     * 为「恢复的队列里没有可用地址的当前曲目」补地址：取流 → 登记 → 下载 → 绑定。
+     *
+     * 与普通切歌的慢路径只有两处不同：
+     *
+     * 1. **不起播**。绑定走 `rebindCurrent(startPlayback = false)`，宿主只会把文件加载好、
+     *    停在 0 秒。宿主此刻在播（比如设置了启动即续播）则照常接着播；
+     * 2. **失败会重试**。补不上就登记进 [streamRetry]，到点再补 —— 刚开机时网络
+     *    往往还没连上，只试这一次的话这首歌就一直播不了。
+     *
+     * 绑定用的快照是空占位（`pathAtSwitch = ""`）：这样启动判定与封面判定都走
+     * 「地址从空补上」的那条路 —— 重建音源，并由插件重读封面。
+     *
+     * @param gen 这一轮所属的循环代际，下载之后用它确认监听还没停（见 [roundAlive]）
+     */
+    private fun fillRestoredCurrent(song: Song, currentId: String, gen: Int) {
+        // 监听已经停了：这一轮不再补
+        if (!roundAlive(gen)) return
+        val hostPlaying = (hostPlayingOverrideForTest?.invoke() ?: PlaybackBridge.isHostPlaying()) == true
+        restoredFillForTest?.let { fake ->
+            restoredPendingId = if (fake(song, currentId, hostPlaying)) null else currentId
+            return
+        }
+        // 成功才清；在那之前每一轮都知道「这首还没补上」
+        restoredPendingId = currentId
+        if (!ensureSidecar()) {
+            // 边车没起来也算一次失败，登记进重试（等边车的那一种，见 StreamRetryPolicy.onFailure）。
+            // 不登记的话就没有「下一次」：上面的日志写着「到点重试」，其实根本没有到点这一说，
+            // 这一首会一直停在空占位，直到用户手动切歌。
+            streamRetry.onFailure(currentId, System.currentTimeMillis(), waitForSidecar = true)
+            return
+        }
+
+        Diag.info(TAG, "为恢复的队列项取流「${song.title}」")
+        BufferIndicator.begin(currentId)
+        try {
+            val stream = fetchStream(song) ?: run {
+                registerStreamFailure(currentId, song.title, KugouApi.lastError ?: "未知原因")
+                return
+            }
+            streamRetry.onResolved()
+            // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
+            val lrc = fetchLyric(song)
+            if (!lrc.isNullOrBlank()) LyricsRegistry.put(currentId, lrc)
+            val local = ensureLocal(song, stream, lrc) { fraction ->
+                BufferIndicator.download(currentId, fraction)
+            }
+            // 下载可能要好几秒：期间监听停了就不再去动宿主（见 roundAlive）
+            if (!roundAlive(gen)) return
+            val bound = bindHost(
+                song = song,
+                trackId = currentId,
+                stream = stream,
+                local = local,
+                switchSnapshot = SwitchPathSnapshot(currentId, ""),
+                startPlayback = hostPlaying,
+            )
+            if (bound) {
+                restoredPendingId = null
+                // 补好了但没起播：它接下来是停着等用户点播放，不算卡住
+                if (!hostPlaying) BufferIndicator.restoredIdle(currentId)
+                Diag.info(
+                    TAG,
+                    "恢复的队列项已补上地址「${song.title}」（${if (hostPlaying) "宿主原本在播，接着播" else "等用户点播放"}）",
+                )
+            } else {
+                streamRetry.onFailure(currentId, System.currentTimeMillis())
+                Diag.warn(TAG, "恢复的队列项绑定失败，稍后重试「${song.title}」")
+            }
+        } catch (t: Throwable) {
+            streamRetry.onFailure(currentId, System.currentTimeMillis())
+            Diag.warn(TAG, "为恢复的队列项补地址失败「${song.title}」：${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            BufferIndicator.end(currentId)
+        }
     }
 
     /**
@@ -573,12 +1311,12 @@ object TrackWatcher {
      */
     private fun ensureLyricsReady(song: Song, trackId: String) {
         if (LyricsRegistry.get(trackId) != null) return
+        // 边车没起来就先起：监听现在从插件一启动就在跑，用户可能还没打开过插件页（见 ensureSidecar）
+        // 起不来就不算「试过」：边车可用之后这一首还有机会（见 ensureLyricsEventually）
+        if (!ensureSidecar()) return
+        lyricsTried.add(trackId)
         runCatching {
-            val lrc = KugouApi.lyricByHash(
-                KugouApi.lyricKeyFor(song.hash, song.albumAudioId),
-                song.title,
-                song.singer,
-            )
+            val lrc = fetchLyric(song)
             if (lrc.isNullOrBlank()) {
                 Diag.info(TAG, "切歌预取歌词为空「${song.title}」")
                 // 明确告知等待者：这首确实没有歌词，别再等
@@ -590,6 +1328,33 @@ object TrackWatcher {
         }.onFailure {
             Diag.warn(TAG, "切歌预取歌词失败「${song.title}」：${it.javaClass.simpleName}")
         }
+    }
+
+    /** 边车此刻在不在跑（[sidecarRunningForTest] 在的时候走它，单测不起真的边车）。 */
+    private fun sidecarRunning(): Boolean = sidecarRunningForTest?.invoke() ?: SidecarManager.isRunning()
+
+    /**
+     * 这一轮试着给当前曲目补上歌词（2026-12-12，交接文档三轮 N3）。
+     *
+     * ## 缺陷本体
+     *
+     * 真机会话 #65 / #66：重启后接着听，接管那一刻边车还没起来，歌词没登记。宿主加载时来问过一次
+     * 歌词（「宿主查询歌词未命中…等待 1500ms 后仍无」×2）就不再问了 —— 这一整首没有歌词，
+     * 直到切下一首。
+     *
+     * ## 规则
+     *
+     * 当前曲目没登记歌词、也没试着取过：
+     * - 边车已经在跑：顺手补一次（每轮轮询都会走到这里，所以要有「只试一次」的名单）；
+     * - 边车没在跑：只有宿主确实在播这首歌才值得为它把边车起起来 —— 一开机就为它起边车太重。
+     *
+     * 「试过」只在实际取过之后才算（见 [ensureLyricsReady]）：边车起不来而没取成的，不算。
+     */
+    private fun ensureLyricsEventually(song: Song, trackId: String) {
+        if (trackId in lyricsTried || LyricsRegistry.get(trackId) != null) return
+        val playing = (hostPlayingOverrideForTest?.invoke() ?: PlaybackBridge.isHostPlaying()) == true
+        if (!sidecarRunning() && !playing) return
+        ensureLyricsReady(song, trackId)
     }
 
     /**
@@ -754,6 +1519,11 @@ object TrackWatcher {
      * 「完整队列」取元素最多的那个非空 List：状态里有两个 List，字段名被混淆。
      */
     private fun readQueueState(): QueueStateRead? {
+        // 仅测试：桩直接给出（完整队列, 状态对象），字段表仍按真实方式解析
+        queueStateOverrideForTest?.let { read ->
+            val (list, state) = read() ?: return null
+            return QueueStateRead(list, state, queueStateFields(state))
+        }
         // R21：控制器实例与 getter 走缓存（实例判等失效），不再每轮全量重跑反射。
         val (ctrl, stateFlowMethod) = queueControllerCache.resolve()
         // 与原实现一致：getPlaybackQueueState 返回 null 时在解引用处 NPE，
@@ -774,7 +1544,7 @@ object TrackWatcher {
             val v = runCatching { f.get(state) }.getOrNull()
             if (v is List<*> && v.isNotEmpty()) {
                 // 取元素最多的那个 List 作为「完整队列」
-                if (currentList == null || v.size > (currentList?.size ?: 0)) {
+                if (currentList == null || v.size > currentList.size) {
                     currentList = v
                 }
             }
@@ -865,16 +1635,29 @@ object TrackWatcher {
      * 此时照实返回空串，由调用方决定怎么用。
      */
     private fun extractItemIdentity(entry: Any, depth: Int = 0): Pair<String, String>? {
+        val f = extractItemFields(entry, depth) ?: return null
+        return if (f.id.isBlank()) null else f.id to f.path
+    }
+
+    /**
+     * 从队列条目里挖出 `PiscesMediaItem` 的全部六个字段（解析见 [PiscesItemText]）。
+     *
+     * 队列条目结构（实测 `com.xuncorp.spc.core.queue.Ϳ`）：
+     * ```
+     * class Ϳ<E>(val int, val E)   // E 就是 PiscesMediaItem
+     * ```
+     * 即「(位置索引, 曲目)」二元组。泛型擦除后 `E` 编译成 `Object`，
+     * 所以按**字段类型**找对象，不能按名字（名字被混淆成 `?`）。
+     *
+     * `PiscesMediaItem` 的 getter 名字同样被混淆，但它的 `toString`
+     * 模板是固定的 —— 这是最稳的取值方式（我们从常量池里确认过这个模板）。
+     * 接管恢复的队列要用标题、歌手、专辑，所以取的是全部字段而不只是 id 与 path。
+     */
+    private fun extractItemFields(entry: Any, depth: Int = 0): PiscesItemText.Fields? {
         if (depth > 3) return null
 
-        // 1) 本身是 PiscesMediaItem：从 toString 里抠 id 与 path
-        runCatching {
-            val s = entry.toString()
-            if (s.startsWith("PiscesMediaItem(id='")) {
-                val id = fieldOf(s, "id")
-                if (!id.isNullOrBlank()) return id to (fieldOf(s, "path") ?: "")
-            }
-        }
+        // 1) 本身是 PiscesMediaItem：从 toString 里解析
+        runCatching { PiscesItemText.find(entry.toString()) }.getOrNull()?.let { return it }
 
         // 2) 否则遍历字段找内层对象（跳过基本类型与 String）
         for (f in entry.javaClass.declaredFields) {
@@ -882,25 +1665,9 @@ object TrackWatcher {
             f.isAccessible = true
             val v = runCatching { f.get(entry) }.getOrNull() ?: continue
             if (v is String || v is Number || v is Boolean) continue
-            extractItemIdentity(v, depth + 1)?.let { return it }
+            extractItemFields(v, depth + 1)?.let { return it }
         }
         return null
-    }
-
-    /**
-     * 从 `PiscesMediaItem(id='...', title='...', path='...')` 里抠某个字段值。
-     *
-     * 只按模板里固定出现的 `名字='` 前缀定位，取到下一个单引号为止；
-     * 字段缺失或格式不符一律返回 null（不抛、不猜）。
-     */
-    private fun fieldOf(text: String, name: String): String? {
-        val marker = name + "='"
-        val start = text.indexOf(marker)
-        if (start < 0) return null
-        val from = start + marker.length
-        val end = text.indexOf('\'', from)
-        if (end < from) return null
-        return text.substring(from, end)
     }
 
     /** 路径 2：官方 API（常返回 null，仅作兜底）。 */
@@ -947,8 +1714,12 @@ object TrackWatcher {
     @Volatile
     private var progressLookupFailed = false
 
-    /** 采一次进度喂给 AMLL 外部源；任何失败静默降级（不采样=快照保持旧值）。 */
-    private fun sampleProgress() {
+    /**
+     * 采一次进度喂给 AMLL 外部源；任何失败静默降级（不采样=快照保持旧值）。
+     *
+     * @return 这一轮真正采到的位置（毫秒）；这一轮没采到返回 null（快照里留着的是以前某一轮的）
+     */
+    private fun sampleProgress(): Long? {
         if (progressLookupFailed) {
             // S4（审查）：反射彻底失败后不再采样，lastProgressAtNanos 恒 0 →
             // updatedAtNanos 回落「读取现取」→ AMLL 15s 过期判定失效 → 外部模式
@@ -960,7 +1731,7 @@ object TrackWatcher {
                     Diag.info(TAG, "进度采样不可用，已清外部播放源（AMLL 退回原生）")
                 }
             }
-            return
+            return null
         }
         val speed = readPlaybackSpeed() ?: 1f
         // B-2（agent-23 配方）：优先 PiscesMediaMonitor.getProgress()——引擎层
@@ -975,12 +1746,14 @@ object TrackWatcher {
             // 推出正确时长（B-1：宿主真实时长优先于接口元数据）。
             if (pisces.durationMs > 0) engineDurationMs = pisces.durationMs
             feedListenReporter(pisces.positionMs)
+            return pisces.positionMs
         } else {
             // 降级：歌词行时间轴（现状，S5 迟滞兜底）
-            val positionMs = readLyricsTime() ?: return
+            val positionMs = readLyricsTime() ?: return null
             sampledPositionMs = positionMs
             AmllExternalPlayback.reportProgress(positionMs, speed)
             feedListenReporter(positionMs)
+            return positionMs
         }
     }
 
@@ -988,9 +1761,124 @@ object TrackWatcher {
     @Volatile
     private var sampledPositionMs: Long? = null
 
+    /** 上一轮轮询读到的当前曲目：用来认出「切歌后的第一轮」（见 [sampledPositionOf]）。 */
+    @Volatile
+    private var lastPolledId: String? = null
+
+    /**
+     * 最近一次**采信**的采样属于哪一首。
+     *
+     * 只有这一首上一轮就已经是当前曲目时采的样才算它的：切歌后的第一轮，进度 / 歌词轴可能还是
+     * 上一首的读数（真机日志里切歌那一拍读到过上一首的 320163ms）。
+     */
+    @Volatile
+    private var sampledForId: String? = null
+
+    /** 最近一次**采信**的采样值（毫秒），与 [sampledForId] 配套；没采信过为 null。 */
+    @Volatile
+    private var trustedPositionMs: Long? = null
+
+    /**
+     * [trackId] 最近一次采信的播放位置（毫秒）；它不是当前曲目、或者还没采到返回 null。
+     *
+     * 给要动宿主队列的地方判断「当前曲目播到哪了」用（见 [QueueSyncPolicy] 与
+     * `PlaybackBridge` 重建队列后的进度恢复）。读不到位置时那些地方都按「别乱动」处理，
+     * 所以宁可返回 null，也不交出一首别的歌的进度。
+     */
+    fun sampledPositionOf(trackId: String): Long? {
+        sampledPositionForTest?.let { return it() }
+        return if (sampledForId == trackId) trustedPositionMs else null
+    }
+
+    /**
+     * 宿主的播放队列在当前曲目之后还有没有下一项；读不到返回 null。
+     *
+     * [QueueSyncPolicy] 用它判断「追加的歌能不能等到下次切歌再同步」—— 后面没歌的话这首播完就断档，
+     * 等不得。
+     */
+    fun hostQueueHasNext(): Boolean? = hostHasNextForTest?.invoke() ?: runCatching {
+        val read = readQueueState() ?: return@runCatching null
+        val list = read.list ?: return@runCatching null
+        val index = read.currentIndex()
+        if (index < 0) null else index < list.size - 1
+    }.getOrNull()
+
     /** 上次采样到的播放位置（毫秒），用于推导「本周期真实播放增量」。 */
     @Volatile
     private var lastSeenPositionMs: Long = -1L
+
+    /** 恢复默认的上报分发（生产：专用单线程）。仅测试在换过分发器之后还原用。 */
+    internal fun useDefaultReportDispatchForTest() {
+        reportDispatch = { r -> reportExecutor.execute(r) }
+    }
+
+    /**
+     * 给「恢复的队列里缺上报 id 的那一首」补信息（2026-12-12，交接文档 HANDOFF-bugfix §3.6）。
+     *
+     * ## 为什么要补
+     *
+     * 宿主队列项里只有 id、标题、歌手、专辑、地址，没有 mixsongid / album_audio_id / 封面 / 时长。
+     * 还原出来的 hash 型曲目于是上报不了播放历史（两条通道都要这两个 id 之一），AMLL 的
+     * 封面直供也是空的。重启后接着听的第一首恰恰就是这种曲目 —— 不补的话它永远不进播放历史。
+     *
+     * ## 怎么补
+     *
+     * 按队列项里记着的歌名 + 歌手搜一次，只认 hash 完全相同的那一条（[RestoredQueuePolicy.enrich]），
+     * 补上 id、封面、时长、专辑。每首每会话只搜一次；搜不到就作罢，之后按「跳过」处理（与以前一样）。
+     *
+     * 跑在 [reportDispatch]（专用单线程）上，不占轮询线程；结果只替换登记队列里**仍然缺信息**的那一首
+     * —— 期间用户点了歌、换了队列的话，新队列登记的是接口给的完整曲目，不能被顶掉。
+     */
+    private fun scheduleEnrich(trackId: String) {
+        // 先记「在途」再派任务：派下去的任务可能立刻就开始跑
+        enrichInFlight.add(trackId)
+        val dispatched = runCatching {
+            reportDispatch(Runnable {
+                try {
+                    val restored = registered.byId[trackId]
+                    // 它已经不在登记队列里，或者已经不缺了（换了队列）：什么都不做
+                    if (restored == null || !RestoredQueuePolicy.needsEnrichment(restored)) return@Runnable
+                    val keyword = listOf(restored.title, restored.singer)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                    val hits = enrichSearchForTest?.invoke(keyword)
+                        ?: run {
+                            // 搜不了就没有补全这一说：边车没起就先起，与切歌取流、取歌词同一条路
+                            // （失败有 30 秒冷却，见 ensureSidecar）。起不来的话这首按「跳过」处理，与以前一样。
+                            if (!ensureSidecar()) return@Runnable
+                            runCatching { KugouApi.search(keyword) }.getOrNull()?.songs.orEmpty()
+                        }
+                    val merged = hits.firstNotNullOfOrNull { RestoredQueuePolicy.enrich(restored, it) }
+                    if (merged == null) {
+                        Diag.info(TAG, "恢复的曲目没能补全信息「${restored.title}」：没有搜到同一首（播放历史上报按跳过处理）")
+                        return@Runnable
+                    }
+                    // 提交：重读、核对、替换在同一把锁里 —— 期间换队列、追加、剔除都插不进来，
+                    // 列表与索引也不会出现一半新一半旧
+                    val committed = synchronized(queueLock) {
+                        val q = registered
+                        val current = q.byId[trackId]
+                        val index = q.list.indexOfFirst { trackIdOf(it) == trackId }
+                        if (current == null || index < 0 || !RestoredQueuePolicy.needsEnrichment(current)) {
+                            false
+                        } else {
+                            registered = RegisteredQueue(
+                                q.list.toMutableList().also { it[index] = merged },
+                                q.byId + (trackId to merged),
+                            )
+                            true
+                        }
+                    }
+                    if (committed) {
+                        Diag.info(TAG, "已为恢复的曲目补全信息「${merged.title}」（album_audio_id=${merged.albumAudioId}）")
+                    }
+                } finally {
+                    enrichInFlight.remove(trackId)
+                }
+            })
+        }.isSuccess
+        if (!dispatched) enrichInFlight.remove(trackId)
+    }
 
     /**
      * G15 播放历史上报心跳：每个采样周期把「当前位置」交给两条独立通道。
@@ -1008,7 +1896,7 @@ object TrackWatcher {
      * [reportDispatch] 的专用单线程——真机 12:35 实锤轮询线程被上报超时卡 10~20s
      * （G15 遗留①），轮询线程现在只做纯内存的增量计算。
      */
-    private fun feedListenReporter(positionMs: Long) {
+    internal fun feedListenReporter(positionMs: Long) {
         val rep = listenReporter ?: return
         val uploader = playHistoryUploader ?: return
         val id = readCurrentTrackId() ?: return
@@ -1018,7 +1906,17 @@ object TrackWatcher {
         if (last < 0) return
         val delta = (positionMs - last).coerceIn(0L, POLL_MS * 2)
         if (delta <= 0L) return // 暂停/原地，不喂（也省掉循环里的空转）
-        val song = queueMap[id]
+        // 恢复队列里还缺上报 id 的那一首：先去补（见 scheduleEnrich）。补出来之前不喂 ——
+        // 喂了只会落进下面的「跳过」分支，把这首永久标成不上报，补齐之后也不再上报。
+        if (id in enrichPending) {
+            if (enrichPending.remove(id)) scheduleEnrich(id)
+            return
+        }
+        // 补全任务已经排上去、还没跑完：这一拍什么都不排。此刻登记队列里它还是缺 id 的那一首，
+        // 排一个上报任务上去，等它轮到时补全已经做完、名单里却已经没有它 —— 结果是按空 id 把这首
+        // 永久标成「跳过」（真机 21:27:22，交接文档三轮 N2）。补完之后的下一拍照常上报。
+        if (id in enrichInFlight) return
+        val song = registered.byId[id]
         // 必须②（二轮审查）：id 必须取 Song 层真字段——trackId 在 hash 缺失时回退
         // album_audio_id（buildTrackId 语义），后者纯数字但不是 mixsongid。
         // 两条通道的 id 偏好不同（2026-12-06 根因更正后明确）：
@@ -1034,9 +1932,12 @@ object TrackWatcher {
                     if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
                         listenLogGate.onConfirmed()
                         Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
-                    } else if (rep.inBackoff() && listenLogGate.onUnconfirmed()) {
-                        // 2026-12-06 误导日志修复：只有「真实尝试且失败」（inBackoff）才打。
-                        // 旧条件 !reportedOnce(id) 在时长还没攒够时也为真 → 每曲必打一条。
+                    } else if (rep.lastSampleFailed() && listenLogGate.onUnconfirmed()) {
+                        // 2026-12-06 误导日志修复：只有「真实尝试且失败」才打（旧条件 !reportedOnce(id) 在时长
+                        // 还没攒够时也为真 → 每曲必打一条）。
+                        // 2026-12-13 再修：inBackoff 是整条通道的状态，别的歌失败过之后一直为真 —— 退避期间
+                        // 刚起播的每一首（这一拍根本没发）仍会打一条。改成看这一拍自己有没有真的发过、败过。
+                        unconfirmedLogCount.incrementAndGet()
                         Diag.info(TAG, "播放历史上报未确认成功（保留累计值，指数退避 2s/4s/8s/15s 后重试）：$id")
                     }
                 } else if (rep.skip(id)) {
@@ -1284,6 +2185,16 @@ object TrackWatcher {
  */
 internal fun dropRemovedMessage(before: Int, after: Int): String =
     "队列登记剔除 ${before - after} 首（$before → $after）"
+
+/**
+ * 一代轮询循环这一轮之后还要不要再跑。
+ *
+ * 既要监听还开着（[running]），也得自己这一代还是最新的一代（[ownGeneration] 等于
+ * [currentGeneration]）：停止之后再启动时 `running` 又变回 true，只看它的话，
+ * 旧一代循环醒来会接着轮询，与新一代并存。
+ */
+internal fun watchLoopAlive(running: Boolean, ownGeneration: Int, currentGeneration: Int): Boolean =
+    running && ownGeneration == currentGeneration
 
 /**
  * 「宿主单例实例 + 方法句柄」的反射缓存（R21 审计三处之三：TrackWatcher 轮询热路径）。

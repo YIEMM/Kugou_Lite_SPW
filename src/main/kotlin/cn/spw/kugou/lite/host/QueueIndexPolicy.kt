@@ -57,9 +57,40 @@ object QueueIndexPolicy {
     fun isUsablePath(path: String?, fileExists: (String) -> Boolean = { true }): Boolean {
         val p = path.orEmpty().trim()
         if (p.isBlank()) return false
-        val lower = p.lowercase()
-        if (lower.startsWith("http://") || lower.startsWith("https://")) return true
+        if (isHttp(p)) return true
         return fileExists(p)
+    }
+
+    private fun isHttp(path: String): Boolean {
+        val lower = path.lowercase()
+        return lower.startsWith("http://") || lower.startsWith("https://")
+    }
+
+    /**
+     * 后台补齐队列时，这一项还要不要再去取流（纯函数，可单测）。
+     *
+     * ## 为什么不能只看「本地有没有缓存」
+     *
+     * 以前只看缓存。续拉队列（`PlaybackBridge.appendToQueue`）每次都会对当前曲附近
+     * 最多 3 首重新走一遍补齐：没有缓存、但队列项本来就有可用地址的（上次补齐时登记的、
+     * 或者接管宿主恢复的队列时登记进来的本地文件），照样再取一次流、再取一次歌词。
+     * 请求是白发的，还多两次可能撞上频控的机会（交接文档 HANDOFF-bugfix §3.6）。
+     *
+     * - 有本地缓存：不用补（原先就是这样）；
+     * - 没缓存，登记的地址是**本地文件且还在**：不用补；
+     * - 没缓存，登记的是 http(s) 直链：照旧补 —— 直链有时效，换成缓存文件才稳妥；
+     * - 没缓存，登记的本地文件已经不在（淘汰、改名）：要补。
+     *
+     * @param registeredPath 上次入队时宿主在用的地址（`PlaybackBridge.lastQueuedPath`），可能为空
+     * @param cachedPath 本地缓存路径，没有为 null
+     * @param fileExists 本地文件存在性探针（生产传 `File::isFile`，测试注入桩）
+     */
+    fun needsFill(registeredPath: String?, cachedPath: String?, fileExists: (String) -> Boolean = { true }): Boolean {
+        if (cachedPath != null) return false
+        val p = registeredPath.orEmpty().trim()
+        if (p.isEmpty()) return true
+        if (isHttp(p)) return true
+        return !fileExists(p)
     }
 
     /**

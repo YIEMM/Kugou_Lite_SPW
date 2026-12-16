@@ -51,6 +51,19 @@ class ListenReporter(
      */
     fun inBackoff(): Boolean = consecutiveFailures > 0
 
+    /**
+     * 上一次 [onSample] 的结局是不是「真的发了、而且失败了」（2026-12-13）。
+     *
+     * [inBackoff] 是整条通道的状态：一首歌失败之后通道进入退避窗口，这期间别的歌哪怕时长还没攒够、
+     * 这一拍什么都没发，[inBackoff] 也为真。调用方拿它当「这一拍上报失败」的依据打日志，
+     * 退避期间刚起播的每一首都会得到一条「未确认成功（保留累计值…重试）」，说的不是这一拍的事。
+     * 要知道这一拍有没有真的发过、败过，看这里。
+     */
+    fun lastSampleFailed(): Boolean = lastSampleAttemptFailed
+
+    /** 见 [lastSampleFailed]。只在本对象的上报线程上读写（判定器不做并发防护，与其余字段一致）。 */
+    private var lastSampleAttemptFailed = false
+
     /** 仅供测试：距 nowMs 是否已过退避窗口（生产路径用 System.currentTimeMillis() 自查）。 */
     fun shouldAttemptNow(): Boolean = clock() >= nextAttemptAtMs
 
@@ -67,6 +80,8 @@ class ListenReporter(
      * [mixsongid] 必须来自 Song.mixSongId（调用方已解析）；触发上报时用它。
      */
     fun onSample(trackId: String, mixsongid: String, playing: Boolean, deltaMs: Long): Boolean {
+        // 每一拍先清：没发（未达阈值、退避窗口内）与发成功都不算「这一拍失败」
+        lastSampleAttemptFailed = false
         if (thresholdSec <= 0) return false // 0=禁用
         if (trackId in reported) return false
         if (playing && started.add(trackId)) {
@@ -91,6 +106,7 @@ class ListenReporter(
                 consecutiveFailures++
                 val backoffMs = (2000L shl (consecutiveFailures - 1).coerceAtMost(4)).coerceAtMost(15_000L)
                 nextAttemptAtMs = clock() + backoffMs
+                lastSampleAttemptFailed = true
             }
         }
         return false

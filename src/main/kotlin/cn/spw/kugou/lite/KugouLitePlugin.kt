@@ -62,8 +62,10 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             // 旧缓存改名（见 CacheMigration）：文件名从「哈希-音质」改成「曲名 - 歌手」。
             // 扫描要豁免宿主队列正在引用的文件，所以先装配队列路径的来源；延后一点排，
             // 等宿主把上次的队列恢复出来。之后每次换队列，TrackWatcher 会再排。
+            // waitForHostQueue：到点时宿主队列还是空的（可能恢复得比我们慢），隔一会儿再看，
+            // 不然被恢复的队列引用着的旧文件会被改掉名字（见 AudioCache.startupSweepDecision）。
             AudioCache.hostQueuePaths = { cn.spw.kugou.lite.host.TrackWatcher.hostQueueLocalPaths() }
-            AudioCache.scheduleLegacySweep(delayMs = 10_000L)
+            AudioCache.scheduleLegacySweep(delayMs = 10_000L, waitForHostQueue = true)
             // 登录态不需要注入给边车：Rust 版是进程内服务，KugouApi 每次请求
             // 都从 AuthStore 读 token 并通过 Cookie 头传给本地服务（见 KugouApi.get）。
             Diag.info("在线能力已就绪：登录=${AuthStore.isLoggedIn}")
@@ -147,6 +149,22 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 Diag.info("[amll] AMLL适配已关闭（设置 amllBridge=false）：不接线，外部播放源已注销，AMLL 走原生界面")
             }
         }.onFailure { Diag.warn("[amll] AMLL适配接线失败（不影响插件）：${it.message}") }
+
+        // 重启接管（交接文档 HANDOFF-2026-12-migration.b1.md 九-11）：
+        // SPW 重启后宿主自己恢复了上次的队列，而切歌监听原先只在点开插件页点歌之后才
+        // 启动，且只认本进程登记过的队列 —— 恢复出来的队列里，空占位的歌切过去没有声音，
+        // 缓冲条、邻位淘汰豁免、预载也都不工作。
+        // 现在插件一启动就起监听：监听读到宿主当前曲目是我们的、而本进程还没登记过队列，
+        // 就把恢复的队列接管过来（规则见 TrackWatcher.tryTakeover）。当前曲目有地址时
+        // 什么都不动；是空占位才补地址，而且不起播。
+        //
+        // 放在最后：AMLL 桥在此之前已接线，首轮轮询读到的身份才交得出去。
+        // 接管只在单测里验证过、没上真机；出问题时把 TrackWatcher.takeoverEnabled 置为 false。
+        runCatching {
+            if (cn.spw.kugou.lite.host.TrackWatcher.takeoverEnabled) {
+                cn.spw.kugou.lite.host.TrackWatcher.start()
+            }
+        }.onFailure { Diag.warn("启动切歌监听失败（不影响插件）：${it.message}") }
 
         Diag.info("=== start 完成 ===")
     }

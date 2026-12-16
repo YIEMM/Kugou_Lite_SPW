@@ -129,11 +129,26 @@ internal object TrackStartPolicy {
      * | [Action.None] | 否 | 否 | 否 |
      * | [Action.PlayOnly] | 否 | **否** | 是 |
      * | [Action.RebindAndPlay] | 是 | 是 | 是 |
+     *
+     * ## `startPlayback = false`：补上地址但不起播
+     *
+     * 接管宿主重启后恢复的队列时，当前曲目可能是空占位（重启前来不及补地址）。
+     * 补上地址之后要**等用户自己点播放** —— 用户没有要求出声，插件不能替他
+     * 把歌放出来。这时只做「换源 + prepare」，让宿主把文件加载好、停在 0 秒：
+     *
+     * | 动作 | 重建源 | prepare | play |
+     * | --- | --- | --- | --- |
+     * | [Action.RebindAndPlay] | 是 | 是 | **否** |
+     * | [Action.PlayOnly] | 否 | 否 | 否 |
+     *
+     * `setPlaybackAudioSource` 的 `playWhenReady` 实参同步传 false。宿主 1.20.0
+     * 反汇编查实（`MusicVideoAudioSwitcher.finishSourceSwitch`）：该参数为 false 时
+     * 只会在「正在播」的情况下暂停，绝不会起播。
      */
-    fun plan(action: Action): Plan = when (action) {
+    fun plan(action: Action, startPlayback: Boolean = true): Plan = when (action) {
         Action.None -> Plan(rebuildSource = false, prepare = false, play = false)
-        Action.PlayOnly -> Plan(rebuildSource = false, prepare = false, play = true)
-        Action.RebindAndPlay -> Plan(rebuildSource = true, prepare = true, play = true)
+        Action.PlayOnly -> Plan(rebuildSource = false, prepare = false, play = startPlayback)
+        Action.RebindAndPlay -> Plan(rebuildSource = true, prepare = true, play = startPlayback)
     }
 
     /**
@@ -237,6 +252,57 @@ internal fun pathBeforeRebind(
     registeredPath: String?,
 ): String =
     if (snapshot != null && snapshot.trackId == trackId) snapshot.pathAtSwitch else registeredPath.orEmpty()
+
+/**
+ * 「切歌时这一项的地址」现在还算不算有效。
+ *
+ * ## 为什么不能只看非空
+ *
+ * 旧缓存改名（改成「曲名 - 歌手」）、LRU 淘汰之后，宿主队列里记的还是旧路径 ——
+ * 尤其是宿主重启后恢复的队列：它记的是上一次运行时的文件名。字符串非空，
+ * 文件却已经不在了。这时按「地址有效」只补 play，宿主去加载一个不存在的文件，
+ * 整首静音；按空占位处理（重建音源）才能播出来。
+ *
+ * 接管恢复的队列之前，这条路径几乎走不到（队列一登记就被重建了）；现在要走。
+ *
+ * - 空串：空占位，无效；
+ * - http(s) 直链：本地校验不了，沿用 [QueueIndexPolicy.isUsablePath] 的口径按有效处理
+ *   （过期由宿主加载失败后的正路兜底）；
+ * - 本地路径：文件在才有效。
+ *
+ * @param fileExists 本地文件存在性探针（生产传 `File::isFile`，测试注入桩）
+ */
+internal fun switchPathIsUsable(path: String, fileExists: (String) -> Boolean): Boolean {
+    val p = path.trim()
+    if (p.isEmpty()) return false
+    if (p.startsWith("http://", ignoreCase = true) || p.startsWith("https://", ignoreCase = true)) return true
+    return fileExists(p)
+}
+
+/**
+ * 重建音源之前：宿主是不是已经停在别的曲目上了。
+ *
+ * ## 为什么要查
+ *
+ * 切歌监听处理一次切歌要经过「预取歌词 → 命中缓存 / 取流 + 下载 → 更新队列项 → 重建音源」，
+ * 慢的时候好几秒，而这期间轮询线程被占着 —— 用户此刻点了别的歌（或者又切了一首），
+ * 监听察觉不到；等手上的活做完，重建出来的是**旧曲目**的音源，把用户刚点的那首顶掉。
+ *
+ * 文件里有封面可重读时，等待宿主应用队列项的那段（[CoverRefreshWaiter]）自带这道检查
+ * （[CoverRefreshGate.decide] 的第 1 条）；没有封面、或者纯直链（没有本地文件）时不走那条等待，
+ * 以前就没人管。真机日志里有过一次这样的迟到重绑（17:12:49 检测到切歌 → 17:12:53 用户点了
+ * 另一首 → 17:12:54 旧曲目的重绑才落地），那次只是补 play；换成重建音源就是放错歌。
+ *
+ * ## 口径
+ *
+ * 与 [CoverRefreshGate.decide] 第 1 条完全一致：**读不到当前曲目不算切走** ——
+ * 读不到只说明这一刻宿主状态拿不到，当成切走会把本该做的重建丢掉（切过去没声音）。
+ *
+ * @param hostTrackId 宿主此刻的当前曲目 id；null 或空串表示读不到
+ * @param expectedTrackId 我们正在为之重建的曲目 id
+ */
+internal fun switchedAway(hostTrackId: String?, expectedTrackId: String): Boolean =
+    !hostTrackId.isNullOrEmpty() && hostTrackId != expectedTrackId
 
 /** 延迟补 play 到点后要做的事。 */
 internal enum class DelayedPlayDecision {
