@@ -91,6 +91,14 @@ tasks.test {
         System.getenv("SPW_HOST_ARCHIVE")
             ?: "E:/steam/steamapps/common/Salt Player for Windows/app/ffmpeg-x64.dll"
     )
+    // 测试日志写到 build 目录，不写进用户的插件数据目录：
+    // 否则每跑一次全量，真机的 kugou-lite.log 里就多出几十行测试输出，
+    // 排查线上问题时分不清哪些是用户真实记录。
+    // 与 diag/Diag.kt 的 LOG_DIR_PROPERTY 同一个键（构建脚本里引用不到插件类，只能写字面量）
+    systemProperty(
+        "cn.spw.kugou.lite.logDir",
+        layout.buildDirectory.dir("test-logs").get().asFile.absolutePath
+    )
 }
 
 spmod {
