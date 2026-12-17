@@ -1082,7 +1082,9 @@ private const val QUEUE_FILL_AHEAD = 3
             }
         }, "kugou-lite-queue-fill").apply {
             isDaemon = true
-            priority = Thread.MIN_PRIORITY
+            // 2026-12-17（P4）：Windows 上 MIN_PRIORITY 映射到 Idle，机器一忙补齐线程会饿死好几秒
+            // （第四轮几次假红的根因）；用普通优先级，它只做取流/下载/回填，不占轮询线程。
+            priority = Thread.NORM_PRIORITY
             start()
         }
     }

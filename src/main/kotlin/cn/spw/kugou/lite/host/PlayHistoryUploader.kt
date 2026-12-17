@@ -51,14 +51,17 @@ class PlayHistoryUploader(
         var uploaded = false
     }
 
-    /** 当前播放段（null = 尚未有播放采样）。 */
+    /** 当前播放段（null = 尚未有播放采样）。2026-12-17：@Volatile，允许 stop 线程 reset 与上报线程 onSample 并发。 */
+    @Volatile
     private var current: Segment? = null
 
-    /** 结账失败的待补传段（FIFO，丢最旧）。 */
-    private val pending = ArrayDeque<Segment>()
+    /** 结账失败的待补传段（FIFO，丢最旧）。2026-12-17：改用并发队列——reset() 可能在 onSample() 上传途中清空。 */
+    private val pending = java.util.concurrent.ConcurrentLinkedDeque<Segment>()
 
     /** 连续失败次数（成功即清零）。退避按通道算——与 ListenReporter 同粒度。 */
+    @Volatile
     private var consecutiveFailures = 0
+
 
     /** 下一次允许尝试的最早时刻（毫秒纪元）；0 = 立即可试。 */
     @Volatile
@@ -93,10 +96,11 @@ class PlayHistoryUploader(
             current = Segment(trackId, mxid, clock() / 1000)
         }
         // 积压补传：退避放行时每次采样最多一条（成功说明网络可用，下轮继续）
-        if (pending.isNotEmpty() && clock() >= nextAttemptAtMs) {
-            val head = pending.first()
+        // 并发队列 + peek：即使另一线程 reset() 刚把队列清空，这里也只是拿不到 head，不会抛 NoSuchElementException。
+        val head = pending.peekFirst()
+        if (head != null && clock() >= nextAttemptAtMs) {
             if (uploadFn(head.mxid, head.otSec, head.accumulatedMs)) {
-                pending.removeFirst()
+                pending.remove(head)
                 consecutiveFailures = 0
                 nextAttemptAtMs = 0L
                 uploaded = true
@@ -105,6 +109,7 @@ class PlayHistoryUploader(
                 nextAttemptAtMs = clock() + backoffMs()
             }
         }
+
         if (playing && deltaMs > 0) {
             val seg = current ?: return Result.IDLE
             seg.accumulatedMs += deltaMs
@@ -138,7 +143,7 @@ class PlayHistoryUploader(
     private fun enqueue(seg: Segment): Boolean {
         var dropped = false
         while (pending.size >= pendingMax) {
-            pending.removeFirst()
+            if (pending.pollFirst() == null) break
             dropped = true
         }
         pending.addLast(seg)

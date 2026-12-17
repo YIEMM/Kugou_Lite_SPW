@@ -2,11 +2,13 @@ package cn.spw.kugou.lite.host
 
 import cn.spw.kugou.lite.sidecar.Song
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 
 /**
@@ -128,7 +130,59 @@ class TrackWatcherSampledPositionTest {
         await("A 的下一轮采样被采信") { TrackWatcher.sampledPositionOf(idA) == 300L }
     }
 
+    /** 切到非酷狗曲目（本地文件）：队列状态里只有这一个条目，当前下标 0。 */
+    private fun hostLocalTrack() {
+        val items = listOf(FakeItem("PiscesMediaItem(id='localfile-1', title='本地', artist='', album='', albumArtist='', path='C:\\\\x.mp3')"))
+        TrackWatcher.queueStateOverrideForTest = { Pair(items, FakeQueueState(items, 0)) }
+    }
+
+    /**
+     * 2026-12-17（P4，(f)）：在播酷狗曲目 B 时切到本地文件（非酷狗）再切回同一首 B，
+     * 回来的第一轮采样仍可能是上一项的残留（320163ms）；不能因为 lastPolledId 还等于 B 就采信它。
+     */
+    @Test
+    fun `切到本地曲目再切回同一首：返回后的第一轮采样不算信任`() {
+        val returnFirst = AtomicBoolean(false)
+        TrackWatcher.sampleProgressForTest = {
+            val cur = TrackWatcher.currentTrackId()
+            if (cur == idB) {
+                if (returnFirst.compareAndSet(true, false)) 320_163L else 300L
+            } else {
+                300L
+            }
+        }
+        TrackWatcher.ensureSidecarForTest = { false }
+        TrackWatcher.streamUrlForTest = { null }
+        hostQueue(index = 1)
+        TrackWatcher.updateQueue(listOf(a, b), startIndex = 1)
+        val iteration = AtomicInteger(0)
+        TrackWatcher.loopIterationHookForTest = { iteration.incrementAndGet() }
+        TrackWatcher.start()
+        await("B 的采样先被采信") { TrackWatcher.sampledPositionOf(idB) == 300L }
+
+        // 切到本地曲目，至少让两轮轮询走到非酷狗早退分支。
+        val localBase = iteration.get()
+        hostLocalTrack()
+        await("本地曲目的轮次已处理") { iteration.get() >= localBase + 2 }
+
+        // 切回同一首 B：回来的第一轮采样故意报上一项残留的 320163ms。
+        returnFirst.set(true)
+        val backBase = iteration.get()
+        hostQueue(index = 1)
+        val sawStale = AtomicBoolean(false)
+        val deadline = System.currentTimeMillis() + 20_000
+        while (iteration.get() < backBase + 3) {
+            if (TrackWatcher.sampledPositionOf(idB) == 320_163L) sawStale.set(true)
+            kotlin.test.assertTrue(System.currentTimeMillis() < deadline, "等待切回 B 的轮次超时")
+            Thread.sleep(10)
+        }
+        if (TrackWatcher.sampledPositionOf(idB) == 320_163L) sawStale.set(true)
+        assertFalse(sawStale.get(), "切回同一首的第一轮采样可能是上一项残留的 320163ms，不能被采信")
+        await("返回后的第二轮采样被采信") { TrackWatcher.sampledPositionOf(idB) == 300L }
+    }
+
     private fun await(what: String, timeoutMs: Long = 20_000, condition: () -> Boolean) {
+
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!condition()) {
             kotlin.test.assertTrue(System.currentTimeMillis() < deadline, "等待超时：$what")

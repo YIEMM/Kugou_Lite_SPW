@@ -121,7 +121,9 @@ object TrackWatcher {
      * 「已不在待补名单里」，就按当时还是空的 id 排了一个上报任务在后面；它轮到时把这首标成跳过。
      * 所以在途期间采样什么都不排，见 [feedListenReporter]。
      */
-    private val enrichInFlight: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    // 2026-12-17（P4，(a)）：在途标记带上所属代际。旧会话的补全任务在 finally 里只能摘掉自己那一代，
+    // 否则「停用→立刻启用→重新接管同一首」时，旧任务结束会把新会话刚加上的在途标记误删 → 新会话漏报。
+    private val enrichInFlight: MutableMap<String, Int> = java.util.concurrent.ConcurrentHashMap()
 
     /**
      * 本次会话里试着取过歌词的曲目（每首一次，交接文档三轮 N3）。
@@ -717,8 +719,14 @@ object TrackWatcher {
      * @param gen 这一轮所属的循环代际，阻塞之后用它确认监听还没停（见 [roundAlive]）
      */
     private fun pollOnce(gen: Int) {
-        val currentId = readCurrentTrackId() ?: return
+        val currentId = readCurrentTrackId()
+        if (currentId == null) {
+            // 读不到当前曲目（宿主切换/尚未恢复）：采样归属作废，避免之后切回同一首时把旧进度当它的第一轮。
+            clearSamplingOwner()
+            return
+        }
         if (!currentId.startsWith(ID_PREFIX)) {
+
             // ⑥本地文件残留修复：播非酷歌曲目（本地文件）时，没有任何路径会调
             // AmllExternalPlayback.clear()，而 getSnapshot 的 updatedAtNanos 此前每次
             // 读取现取 → 15s 过期判定永不触发 → AMLL 外部模式卡死在上一首酷狗歌。
@@ -730,9 +738,13 @@ object TrackWatcher {
                 }
             }
             BufferIndicator.clear()
+            // 2026-12-17（P4，(f)）：切到本地文件/非酷狗曲目后，lastPolledId 不能还停在上一首酷狗歌上。
+            // 否则再切回同一首时会被当成「上一轮就已经是当前曲目」，首轮可能残留上一项的进度被采信。
+            clearSamplingOwner()
             return
         }
         // 点歌流程正把这首歌交给宿主（建队 → 登记之间）：这一轮不碰它，见 duringPick。
+
         // 放在最前面：这几毫秒里缓冲条、进度采样、上报都归点歌流程自己管。
         if (pickHold.get() == currentId) return
         // ④进度采样：每个轮询周期取一次真实进度喂给 AMLL 外部源。
@@ -821,6 +833,10 @@ object TrackWatcher {
             }
             return
         }
+        // 2026-12-17（P4，(b)）：在这一轮开始写歌词登记表之前先确认它仍属于当前会话。
+        // 后面还有一把「判定存活 + 写已处理」的原子门禁；这里提前挡住已停用/已重启的旧轮次，
+        // 不让它在 stop 之后继续往 LyricsRegistry 写元信息/当前曲目指针。
+        if (!roundAlive(gen)) return
         // G6（A-1）：元信息补登提到「同一曲目」早退**之前**，且每轮幂等覆盖。
         // 点歌首播那首的时序是 playQueue.markCurrent → （700ms 内）本轮询：
         // 旧代码直接 return，putMeta 永远不跑 → feedBridge 推的是全空 Snapshot
@@ -1761,6 +1777,15 @@ object TrackWatcher {
     @Volatile
     private var sampledPositionMs: Long? = null
 
+    /** 清空采样归属（离开酷狗曲目 / 读不到当前曲目时）：下一首/回归的曲目重新按「第一眼不采信」处理。 */
+    private fun clearSamplingOwner() {
+        lastPolledId = null
+        sampledForId = null
+        trustedPositionMs = null
+        sampledPositionMs = null
+    }
+
+
     /** 上一轮轮询读到的当前曲目：用来认出「切歌后的第一轮」（见 [sampledPositionOf]）。 */
     @Volatile
     private var lastPolledId: String? = null
@@ -1830,8 +1855,9 @@ object TrackWatcher {
      * —— 期间用户点了歌、换了队列的话，新队列登记的是接口给的完整曲目，不能被顶掉。
      */
     private fun scheduleEnrich(trackId: String) {
+        val gen = generation.get()
         // 先记「在途」再派任务：派下去的任务可能立刻就开始跑
-        enrichInFlight.add(trackId)
+        enrichInFlight[trackId] = gen
         val dispatched = runCatching {
             reportDispatch(Runnable {
                 try {
@@ -1873,11 +1899,12 @@ object TrackWatcher {
                         Diag.info(TAG, "已为恢复的曲目补全信息「${merged.title}」（album_audio_id=${merged.albumAudioId}）")
                     }
                 } finally {
-                    enrichInFlight.remove(trackId)
+                    // 只摘自己这一代的在途标记；新会话（代际不同）的同名标记不能被旧任务抹掉
+                    enrichInFlight.remove(trackId, gen)
                 }
             })
         }.isSuccess
-        if (!dispatched) enrichInFlight.remove(trackId)
+        if (!dispatched) enrichInFlight.remove(trackId, gen)
     }
 
     /**
