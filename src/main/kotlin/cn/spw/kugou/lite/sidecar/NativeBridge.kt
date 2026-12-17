@@ -88,7 +88,57 @@ internal object NativeBridge {
 
     fun getServerPort(): Int = if (prepared) nGetServerPort() else 0
 
+    // ---------------------------------------------------------- 频谱 FFI（上游 c3ceb66）
+
+    /** 上游 kugou_server.dll 是否带完整的 spectrum_* 导出（旧 DLL 时为 false，不抛异常）。 */
+    fun spectrumAvailable(): Boolean = prepared && nSpectrumAvailable()
+
+    /** 创建 Rust 频谱分析器；返回 0 表示失败（调用方必须最终 drop）。 */
+    fun spectrumInit(): Long = if (prepared) nSpectrumInit() else 0L
+
+    fun spectrumDrop(state: Long) {
+        if (prepared && state != 0L) nSpectrumDrop(state)
+    }
+
+    fun spectrumReset(state: Long) {
+        if (prepared && state != 0L) nSpectrumReset(state)
+    }
+
+    /** 追加一块交错 PCM；encoding 用上游 PcmEncoding 数值（2=int16、3=int8、4=float32、21=int24、22=int32）。 */
+    fun spectrumFeed(state: Long, pcm: ByteArray, encoding: Int, sampleRate: Int, channels: Int) {
+        if (prepared && state != 0L && pcm.isNotEmpty()) nSpectrumFeed(state, pcm, encoding, sampleRate, channels)
+    }
+
+    /** 拉取最新一帧：有新帧时写满 bands(40)/features(20) 并返回 true，否则 false。 */
+    fun spectrumPoll(state: Long, bands: DoubleArray, features: FloatArray): Boolean {
+        if (!prepared || state == 0L) return false
+        if (bands.size < SPECTRUM_BAND_COUNT || features.size < SPECTRUM_FEATURE_COUNT) return false
+        return nSpectrumPoll(state, bands, features)
+    }
+
+    // ------------------------------------------- WASAPI 环回采集（kugou_bridge 自有导出）
+
+    /** 启动默认输出设备的 WASAPI 环回采集；成功返回采样率（Hz），失败返回 0。 */
+    fun spectrumCaptureStart(): Int = if (prepared) nSpectrumCaptureStart() else 0
+
+    fun spectrumCaptureStop() {
+        if (prepared) nSpectrumCaptureStop()
+    }
+
+    fun spectrumCaptureActive(): Boolean = prepared && nSpectrumCaptureActive()
+
+    fun spectrumCaptureSampleRate(): Int = if (prepared) nSpectrumCaptureSampleRate() else 0
+
+    fun spectrumCaptureChannels(): Int = if (prepared) nSpectrumCaptureChannels() else 0
+
+    /** 采集编码：2=int16、4=float32、3=int8（对应上游频谱 PCM 编码常量）。 */
+    fun spectrumCaptureEncoding(): Int = if (prepared) nSpectrumCaptureEncoding() else 0
+
+    /** 取走并清空当前已采集的原始交错 PCM；无数据返回空数组。 */
+    fun spectrumCaptureTake(): ByteArray = if (prepared) nSpectrumCaptureTake() else ByteArray(0)
+
     /** 轻量 HTTP 探活，确认 tiny_http 已在监听。 */
+
     fun probe(): Boolean = try {
         val port = getServerPort()
         if (port <= 0) {
@@ -120,4 +170,36 @@ internal object NativeBridge {
     private external fun nIsServerRunning(): Int
 
     private external fun nGetServerPort(): Int
+
+    private external fun nSpectrumAvailable(): Boolean
+
+    private external fun nSpectrumInit(): Long
+
+    private external fun nSpectrumDrop(state: Long)
+
+    private external fun nSpectrumReset(state: Long)
+
+    private external fun nSpectrumFeed(state: Long, pcm: ByteArray, encoding: Int, sampleRate: Int, channels: Int)
+
+    private external fun nSpectrumPoll(state: Long, bands: DoubleArray, features: FloatArray): Boolean
+
+    private external fun nSpectrumCaptureStart(): Int
+
+    private external fun nSpectrumCaptureStop()
+
+    private external fun nSpectrumCaptureActive(): Boolean
+
+    private external fun nSpectrumCaptureSampleRate(): Int
+
+    private external fun nSpectrumCaptureChannels(): Int
+
+    private external fun nSpectrumCaptureEncoding(): Int
+
+    private external fun nSpectrumCaptureTake(): ByteArray
 }
+
+
+/** 上游 `spectrum.rs` 的 BAND_COUNT（f64）。 */
+internal const val SPECTRUM_BAND_COUNT = 40
+/** 上游 `spectrum.rs` 的 FEATURE_COUNT（f32）。 */
+internal const val SPECTRUM_FEATURE_COUNT = 20

@@ -21,6 +21,8 @@
 #include <jni.h>
 #include <windows.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
 
 /* 函数指针类型，与上游 lib.rs 的 extern "C" 签名一一对应 */
 typedef int  (*fn_start_server)(int port, const char *data_dir);
@@ -28,11 +30,27 @@ typedef void (*fn_stop_server)(void);
 typedef int  (*fn_is_server_running)(void);
 typedef int  (*fn_get_server_port)(void);
 
+/* 上游最新频谱 FFI（lib.rs 的 spectrum_* 导出，纯 C ABI） */
+typedef void* (*fn_spectrum_init)(void);
+typedef void  (*fn_spectrum_drop_state)(void *state);
+typedef void  (*fn_spectrum_reset)(void *state);
+typedef void  (*fn_spectrum_feed_pcm)(void *state, const unsigned char *pcm, size_t len, int encoding, int sample_rate, int channels);
+typedef unsigned char (*fn_spectrum_poll_frame)(void *state, double *bands_out, float *features_out);
+
+#define SPECTRUM_BAND_COUNT 40
+#define SPECTRUM_FEATURE_COUNT 20
+
 static HMODULE g_core = NULL;
 static fn_start_server     g_start_server = NULL;
 static fn_stop_server      g_stop_server = NULL;
 static fn_is_server_running g_is_server_running = NULL;
 static fn_get_server_port  g_get_server_port = NULL;
+/* 频谱符号可选解析：旧版 kugou_server.dll 没有它们时 HTTP 服务器仍可正常工作 */
+static fn_spectrum_init       g_spectrum_init = NULL;
+static fn_spectrum_drop_state g_spectrum_drop_state = NULL;
+static fn_spectrum_reset      g_spectrum_reset = NULL;
+static fn_spectrum_feed_pcm   g_spectrum_feed_pcm = NULL;
+static fn_spectrum_poll_frame g_spectrum_poll_frame = NULL;
 
 /* 包名 cn.spw.kugou.lite.sidecar，类 NativeBridge */
 #define JNI_KLASS "cn_spw_kugou_lite_sidecar_NativeBridge"
@@ -87,7 +105,19 @@ Java_cn_spw_kugou_lite_sidecar_NativeBridge_nInit(JNIEnv *env, jclass cls, jstri
                          "kugou_server.dll is missing one or more expected exports");
         return;
     }
+
+    /* 频谱 API：上游 c3ceb66 起提供；逐个解析，任一缺失则整组不可用（不拖垮边车）。 */
+    g_spectrum_init       = (fn_spectrum_init)       GetProcAddress(g_core, "spectrum_init");
+    g_spectrum_drop_state = (fn_spectrum_drop_state) GetProcAddress(g_core, "spectrum_drop_state");
+    g_spectrum_reset      = (fn_spectrum_reset)      GetProcAddress(g_core, "spectrum_reset");
+    g_spectrum_feed_pcm   = (fn_spectrum_feed_pcm)   GetProcAddress(g_core, "spectrum_feed_pcm");
+    g_spectrum_poll_frame = (fn_spectrum_poll_frame) GetProcAddress(g_core, "spectrum_poll_frame");
+    if (!g_spectrum_init || !g_spectrum_drop_state || !g_spectrum_reset || !g_spectrum_feed_pcm || !g_spectrum_poll_frame) {
+        g_spectrum_init = NULL; g_spectrum_drop_state = NULL; g_spectrum_reset = NULL;
+        g_spectrum_feed_pcm = NULL; g_spectrum_poll_frame = NULL;
+    }
 }
+
 
 JNIEXPORT jint JNICALL
 Java_cn_spw_kugou_lite_sidecar_NativeBridge_nStartServer(JNIEnv *env, jclass cls, jint port, jstring data_dir)
@@ -148,6 +178,72 @@ Java_cn_spw_kugou_lite_sidecar_NativeBridge_nGetServerPort(JNIEnv *env, jclass c
     return (jint)g_get_server_port();
 }
 
+
+/* ============================ 频谱 FFI ============================ */
+
+JNIEXPORT jboolean JNICALL
+Java_cn_spw_kugou_lite_sidecar_NativeBridge_nSpectrumAvailable(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (g_spectrum_init && g_spectrum_drop_state && g_spectrum_reset && g_spectrum_feed_pcm && g_spectrum_poll_frame) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_cn_spw_kugou_lite_sidecar_NativeBridge_nSpectrumInit(JNIEnv *env, jclass cls)
+{
+    (void)cls;
+    if (g_spectrum_init == NULL) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalStateException"), "spectrum exports not available in kugou_server.dll");
+        return 0;
+    }
+    return (jlong)(intptr_t)g_spectrum_init();
+}
+
+JNIEXPORT void JNICALL
+Java_cn_spw_kugou_lite_sidecar_NativeBridge_nSpectrumDrop(JNIEnv *env, jclass cls, jlong state)
+{
+    (void)env; (void)cls;
+    if (g_spectrum_drop_state != NULL && state != 0) {
+        g_spectrum_drop_state((void*)(intptr_t)state);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_cn_spw_kugou_lite_sidecar_NativeBridge_nSpectrumReset(JNIEnv *env, jclass cls, jlong state)
+{
+    (void)env; (void)cls;
+    if (g_spectrum_reset != NULL && state != 0) {
+        g_spectrum_reset((void*)(intptr_t)state);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_cn_spw_kugou_lite_sidecar_NativeBridge_nSpectrumFeed(JNIEnv *env, jclass cls, jlong state, jbyteArray pcm, jint encoding, jint sample_rate, jint channels)
+{
+    (void)cls;
+    if (g_spectrum_feed_pcm == NULL || state == 0 || pcm == NULL) return;
+    jsize len = (*env)->GetArrayLength(env, pcm);
+    if (len <= 0) return;
+    jbyte *buf = (*env)->GetByteArrayElements(env, pcm, NULL);
+    if (buf == NULL) return; /* OutOfMemoryError 已抛出 */
+    g_spectrum_feed_pcm((void*)(intptr_t)state, (const unsigned char*)buf, (size_t)len, (int)encoding, (int)sample_rate, (int)channels);
+    (*env)->ReleaseByteArrayElements(env, pcm, buf, JNI_ABORT);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_cn_spw_kugou_lite_sidecar_NativeBridge_nSpectrumPoll(JNIEnv *env, jclass cls, jlong state, jdoubleArray bands_out, jfloatArray features_out)
+{
+    (void)cls;
+    if (g_spectrum_poll_frame == NULL || state == 0 || bands_out == NULL || features_out == NULL) return JNI_FALSE;
+    if ((*env)->GetArrayLength(env, bands_out) < SPECTRUM_BAND_COUNT || (*env)->GetArrayLength(env, features_out) < SPECTRUM_FEATURE_COUNT) return JNI_FALSE;
+    double bands[SPECTRUM_BAND_COUNT];
+    float features[SPECTRUM_FEATURE_COUNT];
+    unsigned char got = g_spectrum_poll_frame((void*)(intptr_t)state, bands, features);
+    if (!got) return JNI_FALSE;
+    (*env)->SetDoubleArrayRegion(env, bands_out, 0, SPECTRUM_BAND_COUNT, bands);
+    (*env)->SetFloatArrayRegion(env, features_out, 0, SPECTRUM_FEATURE_COUNT, features);
+    return JNI_TRUE;
+}
 /*
  * JVM 卸载时释放上游 dll。
  * 注意：宿主退出时 JVM 可能来不及调用它（进程直接终止），
