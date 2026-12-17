@@ -75,6 +75,8 @@ fun ArtistPage() {
     var following by remember { mutableStateOf(false) }
     var followBusy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // 2026-12-17（P4/U2）：首屏失败的可点重试令牌——重跑详情 + 热门歌曲第一页 + 专辑第一页。
+    var firstScreenRetry by remember(artistId) { mutableStateOf(0) }
 
     // ------------------------------------------------ 分页累计状态（歌曲）
     //
@@ -96,7 +98,7 @@ fun ArtistPage() {
     var albumLoadingMore by remember(artistId) { mutableStateOf(false) }
     var albumLoadError by remember(artistId) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(artistId) {
+    LaunchedEffect(artistId, firstScreenRetry) {
         if (artistId.isBlank()) return@LaunchedEffect
         // 切换歌手：先把上一个歌手的累计状态清掉（remember(artistId) 已重建，
         // 这里再显式清一次是为了「同一 artistId 但页面被重新进入」的情况）
@@ -361,6 +363,7 @@ fun ArtistPage() {
                         showAlbum = showAlbum,
                         // 续拉失败的页脚就是重试入口（失败不算翻过，请求的还是刚才那一页）
                         onRetry = { requestNextHotPage() },
+                        onRetryFirst = { firstScreenRetry++ },
                     )
                     1 -> Albums(
                         // 同热门歌曲：failed=true 的空页还原成失败态，否则会显示「该歌手暂无专辑」
@@ -372,6 +375,7 @@ fun ArtistPage() {
                         capped = albumCapped,
                         loadError = albumLoadError,
                         onRetry = { requestNextAlbumPage() },
+                        onRetryFirst = { firstScreenRetry++ },
                     )
                     else -> Info(detail)
                 }
@@ -413,10 +417,11 @@ private fun HotSongs(
     loadError: String?,
     showAlbum: Boolean,
     onRetry: () -> Unit,
+    onRetryFirst: () -> Unit,
 ) {
     when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
-        is Async.Failure -> ArtistStatus("加载失败：${state.message}")
+        is Async.Failure -> ArtistStatus("加载失败：${state.message}（点击重试）", onClick = onRetryFirst)
         is Async.Success -> {
             // 渲染**累计**列表；songs 为空时才回落到首屏快照（防时序空窗）
             val list = songs.ifEmpty { state.value.songs }
@@ -473,10 +478,11 @@ private fun Albums(
     capped: Boolean,
     loadError: String?,
     onRetry: () -> Unit,
+    onRetryFirst: () -> Unit,
 ) {
     when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
-        is Async.Failure -> ArtistStatus("加载失败：${state.message}")
+        is Async.Failure -> ArtistStatus("加载失败：${state.message}（点击重试）", onClick = onRetryFirst)
         is Async.Success -> {
             val list = items.ifEmpty { state.value.items }
             if (list.isEmpty()) {
@@ -598,10 +604,13 @@ private fun SmallStat(value: String, label: String) {
 
 /** 状态提示。 */
 @Composable
-private fun ArtistStatus(text: String) {
+private fun ArtistStatus(text: String, onClick: (() -> Unit)? = null) {
     SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Box(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 22.dp),
+            Modifier
+                .fillMaxWidth()
+                .let { if (onClick != null) it.clickable { onClick() } else it }
+                .padding(horizontal = 16.dp, vertical = 22.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             Text3(text, color = KugouTheme.colors.muted)

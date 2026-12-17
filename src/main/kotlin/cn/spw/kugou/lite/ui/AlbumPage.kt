@@ -13,6 +13,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,11 +39,14 @@ fun AlbumPage() {
     val albumId = PageNav.albumId
     val detailState = rememberAsyncState<Album?>()
     val songsState = rememberAsyncState<List<Song>?>()
+    // 2026-12-17（P4/U2）：首屏失败不能只有死文案——点一下重跑整页加载（详情 + 曲目）。
+    var firstScreenRetry by remember { mutableStateOf(0) }
 
-    LaunchedEffect(albumId) {
+    LaunchedEffect(albumId, firstScreenRetry) {
         detailState.load { if (albumId.isBlank()) null else KugouApi.albumDetail(albumId) }
         songsState.load { if (albumId.isBlank()) emptyList() else KugouApi.albumSongs(albumId) }
     }
+
 
     Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
         // 头部：封面 + 专辑名 + 歌手 + 发行信息
@@ -85,15 +92,17 @@ fun AlbumPage() {
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 when (val s = songsState.value) {
                     is Async.Idle, is Async.Loading -> ListRow("正在加载…", "")
-                    is Async.Failure -> ListRow("加载失败：${s.message}", "")
+                    is Async.Failure -> ListRow("加载失败：${s.message}（点击重试）", "", onClick = { firstScreenRetry++ })
                     is Async.Success -> {
                         val list = s.value
                         when {
                             list == null -> ListRow(
-                                if (KugouApi.lastNeedsLogin) "需要登录酷狗账号"
-                                else "加载失败：${KugouApi.lastError ?: "未知错误"}",
+                                if (KugouApi.lastNeedsLogin) "需要登录酷狗账号（点击重试）"
+                                else "加载失败：${KugouApi.lastError ?: "未知错误"}（点击重试）",
                                 "",
+                                onClick = { firstScreenRetry++ },
                             )
+
                             list.isEmpty() -> ListRow("该专辑暂无曲目", "")
                             // 统一骨架：曲序 + 封面 + 歌名歌手 + 时长（专辑页不重复显示专辑列）
                             else -> list.forEachIndexed { index, song ->
