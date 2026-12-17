@@ -453,3 +453,64 @@ R15 说明：第二轮之前没有专门的用例盯着 `ALWAYS_ON`（靠 `Buffe
 - 三次启动都会先出现两次 `宿主查询歌词未命中 id=…（等待 1500ms 后仍无）`（宿主在插件边车启动完成前就问歌词，1500ms 超时；边车启动需约 4–11 秒），随后 `切歌预取歌词完成` 且全屏播放页歌词正常显示。暂记为**启动瞬间的已知时序现象**，不是阻断缺陷；如后续发现宿主某处歌词位图未刷新，可优先排查这一窗口（`ensureLyricsEventually` 已把歌词写入注册表，问题只在宿主是否重问）。
 - 真机验证完成后没有改任何源码；安装的 spmod 即最终构建产物 `build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod`（sha256 5258c7b5…）。
 - 真机日志：`%APPDATA%` 下线上 `kugou-lite.log`，本次三段起点见 16.1；备份旧包和手写日志分析脚本在 `.dsh-import-tmp/bugfix4/`（临时目录）。
+
+---
+
+## 17. 第七轮（2026-12-17）：P1–P4 清单执行结果与残余
+
+> 本轮用户 `/goal p1p2p3p4全做`；任务卡 v5 已确认。以下只写有验证证据的结果，未做的继续如实列出。
+
+### 17.1 验证基线（2026-12-17）
+
+- **Gradle 全量**：`./gradlew.bat test plugin --console=plain` → `BUILD SUCCESSFUL in 3m 51s`，日志 `.dsh-import-tmp/bugfix4/logs/r7-full2.log`；`build/test-results/test` 共 **244 个测试类 / 1831 项 / 0 失败 / 0 错误 / 0 跳过**（基线 239/1819）。新增的真实 WASAPI 采集用例 `SpectrumCaptureIntegrationTest` 为 **PASSED**（不是 skipped）。
+- **Rust**：`cargo test --release`（P1 合并后）日志 `r7-cargo-test2.log`：lib 48 + integration 19 + 63（6 ignored）+ 6 + 2 = **138 passed / 6 ignored / 0 failed**；P3 改动后 `cargo test --release --lib` 成功（`r7-p3-rust-test.log`，含新增 `apicache_only_serves_get_and_head`、`cscc_post_timeout_not_shorter_than_other_stages`）。注：第一次 `cargo test` 失败是 MSVC `ring` 的 `cl D8050`，把 `TMP/TEMP` 指到 `build-research/linktmp`、用 PowerShell 7 调 `build_desktop.ps1` 后解决（不是源码问题）。
+- **产物**：`build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod` 5,514,567 字节，sha256 **F30823A6596AF1CAEC5157560D2509100E1C078663E3ABF4498E2E6174207FF7**；资源 `src/main/resources/native/kugou_server.dll` 4,848,128 字节，sha256 **AB09C075A1DD319A3D3D7EFDA80D06546BD1621E3F5B0CE8188EC4E5B017C0E8**；`kugou_bridge.dll` 173,056 字节（真机解压哈希前缀 `c334486145b3…`）。
+- **构建记录**：`r7-rust-build.log` / `r7-rust-build-final.log` / `r7-bridge-build3.log` / `r7-spectrum-test3.log` / `r7-p4-target1.log` / `r7-p3-kotlin-green.log` / `r7-full2.log`（均在 `.dsh-import-tmp/bugfix4/logs/`）。
+
+### 17.2 P1：上游 Rust 频谱 API 合并（已完成）
+
+- 上游 `rust-local-force` tip `c3ceb668` 的 `sidecar/rust/src/lib.rs`、新增 `src/spectrum.rs`、`Cargo.lock` 合并；`Cargo.toml` 只追加 `realfft = "3"`（保留本地 release profile 调整）；本地 5 个补丁文件与 `rust-env.ps1` 未动。4 个文件 LF / 去 BOM。
+- 重建 DLL 导出核对（dumpbin）：新增 `spectrum_init/drop_state/reset/feed_pcm/poll_frame`，原 `start_server/stop_server/is_server_running/get_server_port` 仍在；Cargo.lock 多出 realfft 3.5.1 / rustfft 6.4.1 等。
+- 上游完整频谱 API 只在 Rust 提供 C ABI（Android JNI 仅 `cfg(target_os="android")`，Windows 不编）；本地上层实现见 17.3。
+
+### 17.3 P2：JNI 桥 + Kotlin 上层频谱拉取 + 真实输入（库级完成，未接 UI）
+
+- `sidecar/bridge/kugou_bridge.c`：`GetProcAddress` 可选解析 5 个 spectrum 导出（旧 DLL 缺符号不拖垮边车），新增 6 个 JNI（available/init/drop/reset/feed/poll）；`src/main/kotlin/.../sidecar/NativeBridge.kt` 同步声明（另暴露 WASAPI 采集 7 个 native）。
+- 新增 `sidecar/bridge/spectrum_capture_jni.cpp`：Windows 默认输出设备 **WASAPI 环回采集**（`IMMDeviceEnumerator → eRender/eConsole → IAudioClient(LOOPBACK) → IAudioCaptureClient`），线程内追加环形缓冲（上限 4MB、丢最旧），Kotlin `spectrumCaptureTake()` 取走原始交错 PCM；支持 int16/float32 混合格式，编码/采样率/声道随采集元数据回传。构建 `build_bridge.ps1` 纳入 C++ 源并链接 ole32/oleaut32/uuid，加 `/utf-8` 修复中文注释被 GBK 误读导致的 C2065。
+- 新增 `SpectrumEngine.kt`（接口 `SpectrumBackend` 可注入；`open/feedPcm/poll/reset/close`；单槽邮箱取帧即空，返回独立 `SpectrumFrame` 副本）；新增 `SpectrumMonitor.kt`（50ms 守护调度：WASAPI take → feed → poll → `@Volatile latest`，失败降级返回 false、不抛异常）。常量 40 bands f64 / 20 features f32；PCM 编码常量对齐上游。
+- 自动化测试：`SpectrumEngineTest` 5 项（假后端：生命周期/幂等/旧库不可用/非法参数/副本）；`SpectrumNativeIntegrationTest` 1 项（**真实 JNI→Rust realfft**：440Hz 16bit 双声道 PCM，频带峰值落 7..13、RMS 0.3–0.7）；`SpectrumCaptureIntegrationTest` 1 项（**真实自播 440Hz → 默认输出设备 → WASAPI 环回 → Rust**，全量测试中 PASSED）。
+- **未做/边界**：没有把 `SpectrumMonitor` 接到任何页面或播放消费方（本轮只交付可调用库与服务，未验证 UI 频谱绘制）；采集是**设备环回**（会混入系统其它应用声音），不是 SPW 进程级采集；按上游只取左声道、不重采样；未在真机日志验证 `SpectrumMonitor`（自动化集成测试已在当前机器声卡上验证）。
+
+### 17.4 P3：Rust/上层未修项（已完成）
+
+1. **CSCC `/v2/post` 读超时**：`sidecar/rust/src/modules/listen_report.rs` 定义 `CSCC_POST_TIMEOUT_SECS = 20`（原 `timeout_secs(10)`），与其它 CSCC 段/全局 Agent 一致；Kotlin `KugouApi.REPORT_READ_TIMEOUT_MS` 22_000 → **35_000**（`NReportTimeoutTest` 加常量断言；`readTimeoutMsFor` 仍按路径分流，普通 12 秒）。Rust 加 `cscc_post_timeout_not_shorter_than_other_stages`。**真机 12-16 的 502 `stage=/v2/post … timed out reading response` 修复前日志为证据；本轮新包启动后 `/user/listen/report start` 成功，但未在慢网络下复现 10→20 秒的边界**。
+2. **sidecar 非 GET 缓存**：`server.rs` 新增 `method_uses_cache`（只 GET/HEAD），`bypass = !method_uses_cache(&method) || …`；POST/PUT/DELETE/PATCH 一律既不读也不写 120 秒 apicache（此前靠调用方带 bypass 头）；Rust 加 `apicache_only_serves_get_and_head`。
+3. **`lastNeedsLogin` / `lastRiskControl` 全局态污染本轮取流**：`KugouApi.get()` 与 `post()` 入口先清零两标记；本轮 IOException/读超时/边车未就绪等绕过 `checkAuth` 的失败不再继承上一轮 true，`streamUrl` 两轮（收藏页解锁）不会被旧标记误跳。新增 `StaleAuthFlagTest` 2 项：先制造真实登录失效/风控、再把第一轮做成 250ms 超时，修复前 2 项红、修复后绿；`NTokenRefreshTest` 全类与 `NReportTimeoutTest` 重跑绿。
+
+### 17.5 P4：已处理的残余（均已过测试）
+
+- **宿主 (P2 报告 (a)/(f))**：`TrackWatcher.enrichInFlight` 改 `ConcurrentHashMap<String,Int>` 按 `generation` 代际，旧任务 finally 用 `remove(trackId, gen)` 只摘自己代际（修“停用→立刻启用→同曲”漏报）。`pollOnce` 读不到当前曲 / 当前非酷狗曲时调用 `clearSamplingOwner()`（清 lastPolledId/sampledForId/trustedPositionMs/sampledPositionMs），并补 `TrackWatcherSampledPositionTest` 用例「切到本地曲目再切回同一首：返回后的第一轮采样不算信任」PASSED。
+- **P2 报告 (c)**：`PlayHistoryUploader` 的 `pending` 改 `ConcurrentLinkedDeque`、`current`/`consecutiveFailures` 加 `@Volatile`，`peekFirst/remove(head)/pollFirst` 防 reset 与 onSample 并发时 `NoSuchElementException`/队列损坏；现有 `PlayHistoryUploaderTest` 绿。**残余**：未把 reset 与上传彻底线性化（reset 后一个在途 onSample 仍可能改下一段计数）。
+- **P2 报告 (b)，部分**：`pollOnce` 在写 `LyricsRegistry.putMeta/markCurrent/ensureLyricsEventually` 前增加 `if (!roundAlive(gen)) return` 提前门；后面原有原子门禁保留。仍非把三段写入整体放进锁内。
+- **P2 报告 (d)/(e) 与 H 多数项**：未改（日志 id 文案/末尾换行等见 17.6；`TrackWatcher.kt` 已确认文件正常）。
+- **L（提示文本写盘）**：`KugouApi.lyricByHash` 的 KRC/LRC 结果都过 `KrcLyrics.isLyricText`；`AudioCache.writeLrcSidecar` 对非歌词文本直接返回 false，`.lrc/.krc` 不落盘；新增 `LyricHintNotWrittenTest` 2 项 PASSED（纯音乐提示不生成文件、真正时间戳歌词正常写）。
+- **P1 残余（补齐线程饥饿）**：`PlaybackBridge` 的 `kugou-lite-queue-fill` 线程 `Thread.MIN_PRIORITY` → `Thread.NORM_PRIORITY`（Windows 上 Min=Idle 会饿死）；注释说明。
+- **C（CoverLoader）**：`waitersLock` 保护 inFlight↔waitersByUrl 交接（owner 判定+加 waiter 与收尾取 waiters+清 inFlight 同锁），修后到等待者永远等不到回调窗口；仍先唤醒 waiters 再回调自己（保持 probe09）。现有 Cover 相关全量测试绿（未新增确定性竞态测试）。
+- **C（FLAC skip）**：`FlacTagWriter` 复制音频数据前 `input.skip(audioStart)` 改循环跳过直到字节数或 EOF，防单次 skip 不足把元数据块写入音频；现有标签测试绿。
+- **U2（首屏失败重试）**：`AlbumPage` 首屏失败/返回 null 行加 `（点击重试）` 并 `onClick` 递增 `firstScreenRetry` 重跑 `LaunchedEffect`（详情+曲目）；`ArtistPage` 增加 `firstScreenRetry` 重跑 `LaunchedEffect(artistId,firstScreenRetry)`，`ArtistStatus` 支持 `onClick`，歌手页热门歌曲/专辑首屏 `Async.Failure` 均显示可点击「加载失败：…（点击重试）」。Compose 接入只经编译+全量测试，未在真机断网点击验证。
+
+### 17.6 P4 仍未处理 / 保留的残余（不声称已修）
+
+- **P1/队列产品取舍与结构项**：`nativeAppendEnabled` 默认 true、seek 生效但未起播不补 play、重建后 600ms 内用户暂停可能被顶掉（维持尊重用户意图/默认行为，未改）；旧宿主 `removeMediaItems` 回退且剔当前曲时从队首起播；`removeFromQueue` 先登记后宿主两次失败不一致；调用方“登记队列→appendToQueue”窗口；`rebuildQueueNow` 持锁调宿主反射未真机验证；宿主异常 message 原样进日志（部分靠 Diag 出口脱敏）；`activateSource` 死代码。
+- **P2/L/H**：`AmllBridge.clear()` 无调用方；无时间戳文本宿主最终显示未查证；`installAsync` 接线无单测、停用+立刻启用与安装中 monitor 唤醒顺序、5 个执行器（TrackWatcher.reportExecutor、PlaybackBridge.delayedPlayExecutor、PreloadScheduler.executor、LyricsRegistry.deferred、BufferIndicator.timer）从未关闭、`patternOrNull` 与出口兜底无确定性用例；日志“未确认成功”id 未必是失败段；`TrackWatcher.kt` 末尾换行已确认不妨碍构建。
+- **C**：后台扫描保护名单仍只读一次；两个长度基准都没有的 chunked 截断下载仍可能当完整；FLAC 整文件读内存两遍/多值 Vorbis Comment 丢字段；ID3v2.2 不内嵌封面/封面目录邻位豁免；`AudioCache` 旧缓存改名最长约 630 秒等待维持原产品取舍未改。
+- **U/U2**：删歌单后的本地剔除名单仍页面级 `remember`（未改进程级，10 秒确认期内退出再进可能闪回）；`BrowsePages` 删除回包（线程池）与 `LaunchedEffect` 对 `locallyRemoved` 的微秒级理论竞态未改；Welfare 等其余页面未逐页走查；U2 仍无独立报告文件。
+- **真机未覆盖**：§16.3 的 §3.5 第 2 空占位补流后点播放能响、第 9 严格 1–2 秒快速连切、第 7 旧缓存改名保护、第 10 续拉不重复取流逐首核对、第 11 边车起不来等待重试、第 12 切歌途中停用插件；U/U2 断网失败重试与连续删歌单闪回；原生追加瞬间宿主“已添加到队尾”观感。本轮只补了启动/恢复队列/歌词/上报成功路径的真机日志验证（见 17.7），不把这些未测项算已验。
+- **P2 边界**：未接 UI；设备环回不是进程级捕获；真机未启动 `SpectrumMonitor`（只有当前机器上的自动化采集集成测试 PASSED）。
+
+### 17.7 真机验证（2026-12-17，R2 安装后启动日志）
+
+- 旧安装备份 `.dsh-import-tmp/bugfix4/r7-backup/`；按 R2：`close_spw.ps1` → `CLOSED_OK` → 删除旧解压目录 → 复制新 spmod → `start_spw.ps1`：`LAUNCHED pid=22768`、`STARTED_OK ids=5260,22768`。安装处 spmod sha256 `F30823A6…` 与构建产物一致。
+- 日志起点 `18,381,770` 字节；新日志：`12:33:59 === start ===`、`pluginVersion=0.3.0`、`spwVersion=1.20.0`、`12:33:59.752 === start 完成 ===`；`12:34:00.899 接管宿主恢复的队列：30 首，当前「黄土谣」地址可用，不重建`；`12:34:15.135 [native] 已解压 kugou_server.dll（4848128 字节，sha256=ab09c075a1dd…）`、`12:34:15.685 已解压 kugou_bridge.dll（173056 字节，sha256=c334486145b3…）`、`12:34:15.702 桥接初始化完成`、`12:34:15.716 [sidecar] 边车就绪 http://127.0.0.1:34066`；`12:34:16.014 切歌预取歌词完成「黄土谣」（7818 字符）`；`12:34:31.927 播放历史上报 start：1002026280 → 成功`、`12:34:31.990 播放历史上传完成…（阈值 15s）`。
+- 已知 WARN：启动早期两次 `[lyricsext] 宿主查询歌词未命中`（§16.4 观察项，随后预取成功）；`[watch] PiscesMediaMonitor 特征探测失败（降级歌词轴采样，不再重试）`（已知每次启动一次）。无 ERROR/Exception。
+- **截图未完成**：尝试 `cua.getApp` 获取 SPW 窗口时返回 `APP_ACCESS_TIMED_OUT`（“Application Frame Host”访问审批超时，未获得用户授权），按 skill 未重试、未绕过；因此本轮真机只有日志与进程层证据，没有像素级 UI 截图证据。
