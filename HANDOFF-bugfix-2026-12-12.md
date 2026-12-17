@@ -514,3 +514,43 @@ R15 说明：第二轮之前没有专门的用例盯着 `ALWAYS_ON`（靠 `Buffe
 - 日志起点 `18,381,770` 字节；新日志：`12:33:59 === start ===`、`pluginVersion=0.3.0`、`spwVersion=1.20.0`、`12:33:59.752 === start 完成 ===`；`12:34:00.899 接管宿主恢复的队列：30 首，当前「黄土谣」地址可用，不重建`；`12:34:15.135 [native] 已解压 kugou_server.dll（4848128 字节，sha256=ab09c075a1dd…）`、`12:34:15.685 已解压 kugou_bridge.dll（173056 字节，sha256=c334486145b3…）`、`12:34:15.702 桥接初始化完成`、`12:34:15.716 [sidecar] 边车就绪 http://127.0.0.1:34066`；`12:34:16.014 切歌预取歌词完成「黄土谣」（7818 字符）`；`12:34:31.927 播放历史上报 start：1002026280 → 成功`、`12:34:31.990 播放历史上传完成…（阈值 15s）`。
 - 已知 WARN：启动早期两次 `[lyricsext] 宿主查询歌词未命中`（§16.4 观察项，随后预取成功）；`[watch] PiscesMediaMonitor 特征探测失败（降级歌词轴采样，不再重试）`（已知每次启动一次）。无 ERROR/Exception。
 - **截图未完成**：尝试 `cua.getApp` 获取 SPW 窗口时返回 `APP_ACCESS_TIMED_OUT`（“Application Frame Host”访问审批超时，未获得用户授权），按 skill 未重试、未绕过；因此本轮真机只有日志与进程层证据，没有像素级 UI 截图证据。
+
+---
+
+## 18. 第八轮（2026-12-17 下午）：A4 残余继续收口
+
+> 接任务卡 A4 的未完成项继续做；能修的修复并加确定性测试，产品取舍/宿主不可测项明确记录，不把未验证项标成已修。
+
+### 18.1 本轮已修（均有自动化用例）
+
+- **队列移除事务与旧宿主下一首回退（P1）**：`PlaybackBridge.removeFromQueue` 改为先在锁内计算剩余、操作宿主（增量删除或回退重建），**宿主确认成功后才** `TrackWatcher.dropFromQueue`；两种宿主手段都不可用时登记队列保持原样（新增 `NoSetQueueHostController` 失败用例）。`planQueueRebuild` 新增 `fallbackStartIndex`：当前曲被剔除/不在剩余列表时取「原队列中下一首仍存活的曲目」，不再一律回退队首（`LegacyHostController` 用例断言 `set:2:1`）。旧「先 drop 再动宿主」的不一致已消除。
+- **进程级删歌单剔除名单（U）**：新增 `PlaylistLocalRemovalStore`（单例、所有读改写同一把锁，`locallyRemoved`/`unhideOnFresh` 为 Compose 状态，`awaitingVerify` 只在锁内访问）；`BrowsePages.PlaylistPage` 不再用页面 `remember`，退出再进沿用；删除回调（线程池）、确认线程与重拉回调的读改写竞态一并消除。新增 `PlaylistLocalRemovalStoreTest` 3 项（页面重建保留、确认后只解除已结束确认项、40 并发标记不丢失）。
+- **五个执行器生命周期（H）**：新增 `ResettableExecutor` / `ResettableScheduledExecutor`：shutdown 后下次提交自动懒重建守护线程执行器。`TrackWatcher.reportExecutor`、`PlaybackBridge.delayedPlayExecutor`、`PreloadScheduler.executor`、`LyricsRegistry.deferred`、`BufferIndicator.timer` 全部换用；`KugouLitePlugin.stop()` 逐一调用 `shutdown*ForUnload()`（旧实现从不关闭，插件的 stop 里也无从收走）。新增 `ResettableExecutorsTest` 2 项（关后提交三轮均正常）。
+- **安装唤醒顺序与 installAsync 接线（H）**：`InstallGuard` 引入 `pendingUninstalls` + `stateLock`：卸载在锁外状态区原子地 epoch++/pending++，`ticket()` 等所有在途卸载清场后才发新号；修复「旧安装持锁 → 停用改号等锁 → 紧随启用领新号抢先装好 → 卸载线程随后把它拆掉」的顺序。`PageInjection.installAsync` 的「先领号再起线程」抽成可测 `startWithInstallTicket` 并接入。新增 `InstallGuardWakeOrderTest` 2 项（安装持锁时停用再启用：新号必须等卸载清场，最终 installed=true；延迟执行的安装号在停用后作废）。
+- **上传未确认日志（P2 (d)）**：`PlayHistoryUploader` 增加每拍真实失败标记 `lastSampleAttemptFailed()` 与失败段 id `lastFailedTrackId()`；`tryUpload` 真实失败时才置位，未达阈值/退避窗口内没发不算。`TrackWatcher` 日志改用这两个查询，切歌结账上一段失败时打印的是上一段 id 而不是当前采样曲目。`PlayHistoryUploaderTest` 新增「失败 id 指向上一段、窗口内未发不算失败」用例。
+- **扫描保护名单刷新（C）**：`sweepLegacyCache` 新增可选 `protectedPathsProvider`，每个文件改名之前重新读取当前宿主队列保护名单（provider 抛错/返回 null 时按受保护处理，宁可不改）；`AudioCache.runLegacySweep` 传入实时 provider。新增 `LegacySweepStartupTest` 用例：首读为空、扫描到 B 时名单含 B → A 改名、B 保留，provider 读取次数 ≥3。
+- **FLAC 流式与多值 Vorbis Comment（C）**：`FlacTagReader.readBlocks` / `audioDataStart` 改 `BufferedInputStream` 逐块读，不再 `file.readBytes()` 两遍整文件；新增 `parseVorbisCommentEntries` / `buildVorbisCommentEntries` 保留重复键（多值 ARTIST 等），写标签时仅替换/追加 `LYRICS` 条目、其它条目原样保留（`lyrics == null` 时 VC 块原字节保留）。旧 `parseVorbisComment(Map)` 入口保持兼容。`FlacTagWriterTest` 新增多值字段保留用例。
+- **封面邻位主干豁免（C）**：`CacheQuota.enforce` 新增 `keepStems` + `coverStemKey`（小写、去扩展名、去末尾 `[128]` 音质后缀）；插件封面目录调用传入邻位音频主干，使 `曲名 - 歌手 [128].jpg` 这类封面与邻位音频一起免于 LRU。新增 `CacheQuotaCoverStemTest` 2 项（邻位封面保留、其余按 LRU 淘汰；主干比较规则）。
+- **Diag 兜底可测（H）**：`Diag.patternOrNull` 改 internal；`write()` 增加仅测试注入的 `redactForTest`（生产默认仍 `redact`）。新增 `DiagRobustnessTest` 2 项：非法正则返回 null 不拖垮类初始化、脱敏函数抛异常时整条输出占位且原始敏感文本不落盘。
+- **死代码清理**：删除无人调用的 `AmllBridge.clear(trackId)`；删除 `PlaybackBridge` 的 `activateSource` / `clearSource` / `sourceRegistry` / 对宿主 `MusicVideoAudioSourceRegistry` 的硬编码反射（功能已废弃，避免违反 R18 的混淆类硬编码残留）。
+
+### 18.2 本轮新增测试清单
+
+`PlaybackBridgeHostQueueTest`（+2）、`PlaylistLocalRemovalStoreTest`（3）、`ResettableExecutorsTest`（2）、`InstallGuardWakeOrderTest`（2）、`PlayHistoryUploaderTest`（+1）、`LegacySweepStartupTest`（+1）、`FlacTagWriterTest`（+1）、`CacheQuotaCoverStemTest`（2）、`DiagRobustnessTest`（2）；外加前轮已通过的 `StaleAuthFlagTest`、`PlaylistLocalRemovalFlowTest`、`LegacySweepIdleWaitTest`、`TrackWatcherRestoredLyricsTest`、`ListenUnconfirmedLogTest`、`InstallGuardStaleInstallTest` 等作为回归。定向测试日志：`.dsh-import-tmp/bugfix4/logs/r8-target4.log`（63 项仅 1 个新测试配额期望错，已修）、`r8-target5.log`（该测试 PASSED）。
+
+### 18.3 仍未改 / 明确接受的风险（与 §17.6 的差值）
+
+- **已从上轮残余中移除**：队列事务与旧宿主下一首回退、进程级本地剔除、BrowsePages 本地剔除竞态、五个执行器不关闭、InstallGuard 唤醒顺序、installAsync 领号接线单测、`AmllBridge.clear()` 死代码、上传未确认日志 id、扫描保护名单只读一次、FLAC 内存两遍/多值 comment、封面邻位豁免、`activateSource` 死代码、`patternOrNull`/出口兜底无单测。
+- **产品取舍保持不变（明确接受，不再声称待修）**：① `nativeAppendEnabled` 默认 true（原生追加不重载当前歌，代价是宿主弹「已添加到队尾」提示；嫌吵可置 false）。② seek 生效但宿主没起播不补 play（分不清用户按的暂停，宁可尊重暂停）。③ 重建后 600ms 内用户按暂停可能被首查补一次 play：仅发生在「原曲位置不可 seek（刚起播）」的场景；`QueueResumePolicy.shouldReplay` 对位置已恢复到位且停着一律不补。④ `AudioCache` 旧缓存改名最长约 630 秒（10×3s + 20×30s）等待维持原设计。
+- **纯结构性/不可靠宿主侧，仍未改**：调用方「登记队列 → 调 appendToQueue」几毫秒窗口（彻底修需要改 API 签名，涉及多个调用点）；`rebuildQueueNow` 持 `TrackWatcher.queueLock` 调宿主反射方法（改锁粒度会引入与换队列的竞态，保留原设计，真机旧宿主路径仍未验证）；宿主异常 message 原样进日志（仍由 Diag 出口脱敏 token/键值；保留异常类型+原因对 R22 诊断必要）。
+- **下载/标签的已知边界（未改）**：HTTP 既无 `Content-Length` 也无取流侧声明长度的 chunked 响应无法判定是否截断（退回 `isPlausibleAudio` 的 ≥8KB/无损≥1MB + 魔数校验；这是协议层不可判定，不是可修逻辑）；ID3v2.2 的 `PIC` 帧仍只认作「已有封面」、不写入（v2.2 帧头 3 字符与 v2.3 APIC 不兼容，重写需全量转帧，保留旧版本文件原样）；无时间戳的真实非同步歌词被 `isLyricText` 判为非歌词不登记/不落盘（L1 既定规则；宿主对这类文本的显示未查证）。
+- **纯 UI 走查/历史文档**：WelfareVerify / LoginPoll / 播放条等页面仍只做了已有单测与编译，未逐页走查；U2 的 `reports/U2.md` 历史文件仍缺（其行为已由代码、测试与 HANDOFF 表格记录）。
+- **真机未覆盖（仍如实保留）**：CUA 捕获 SPW 窗口需用户对 Application Frame Host 的访问授权，上一轮审批超时后按 skill 未再尝试；因此 §16.3 的严格 1–2 秒快速连切、空占位补流后点播放能响、旧缓存命名保护、续拉不重复取流逐首核对、边车起不来等待重试、切歌途中停用、U/U2 断网失败重试与连续删歌单视觉闪回、原生追加弹条观感均**未做真机 UI 复现**。其中：旧缓存保护（单元+本文 provider 刷新用例）、严格切换/停用的死轮与预载取消、续拉不重复取流策略（`QueueBackfillPolicyTest` 等）、边车失败按退避等待（`StreamRetryPolicy`/TrackWatcher 重试单测）、空占位地址补齐相关策略（CoverRefresh/QueueResume 等）已有自动化覆盖，不是真机证据。
+- **P2 频谱边界未变**：仍为库/服务级交付，未接 UI；设备环回非进程级；真机未启动 `SpectrumMonitor`；真实 WASAPI 采集集成测试在本机 PASSED。
+
+### 18.4 全量验证与再次真机启动（2026-12-17 13:19–13:23）
+
+- **全量 Gradle**：`./gradlew.bat test plugin --console=plain` → `BUILD SUCCESSFUL in 2m 40s`，日志 `.dsh-import-tmp/bugfix4/logs/r8-full3.log`；`build/test-results/test` 共 **249 个测试类 / 1847 项 / 0 失败 / 0 错误 / 0 跳过**（§17 为 244 / 1831；本轮 +5 类 / +16 项）。中间两次失败都是测试/工具问题、已修：第一次 `kaptKotlin` 报生成的 `PlaybackBridge.java` 上重复 `@Volatile`（删死字段时留下一个孤立注解，已删）；第二次 `InstallGuardWakeOrderTest` 在全量负载下测试线程抢在卸载线程 `pending++` 之前领号（测试加了 `pendingUninstallsForTest()` 等 pending==1 的同步，单类重跑与全量均绿）。
+- **产物**：`build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod` 5,526,552 字节，sha256 **499AF4E630B787009F1D098825FDA4EEEEBCFAEAB672F3959B700057E42FE571**；`src/main/resources/native/kugou_server.dll` 未变（`AB09C075…`）。代码/测试变更尚未提交（下一节提交）。
+- **R2 再次安装与启动**：备份当前旧安装到 `.dsh-import-tmp/bugfix4/r8-backup/` → `close_spw.ps1`（CloseMainWindow 3 秒内未退出，脚本 kill，日志无 `=== stop ===`；本轮关闭钩子因此未能在这次进程上实际验证，只经过单测 `ResettableExecutorsTest`）→ 删除旧解压目录 → 复制新 spmod（安装处哈希 `499AF4E6…` 与构建产物一致）→ `start_spw.ps1`：`LAUNCHED pid=15984`、`STARTED_OK ids=10712,15984`。日志偏移 `18,388,783` 之后的启动段：`13:23:21.171 === start ===`、`pluginVersion=0.3.0`、`spwVersion=1.20.0`、`13:23:21.470 === start 完成 ===`、`13:23:22.420 接管宿主恢复的队列：30 首，当前「黄土谣」地址可用，不重建`、`13:23:25.454 [native] 已加载桥接库 …kugou_bridge.dll`、`13:23:25.456 桥接初始化完成，上游 dll=…kugou_server.dll`、`13:23:25.482 [sidecar] 边车就绪 http://127.0.0.1:35115`、`13:23:26.249 切歌预取歌词完成「黄土谣」（7818 字符）`；该段日志扫描无 ERROR/Exception。
+- **真机边界**：本轮没有再次尝试 CUA 截图（上一轮 `APP_ACCESS_TIMED_OUT` 后按 skill 需用户先授权）；没有逐项走查 §16.3 的视觉/断网/快速连切场景，仍按 18.3 记为未真机覆盖。新增的 16 项自动化用例与既有关联回归在 18.1/18.2 已列明；其中 `SpectrumCaptureIntegrationTest` 仍为 PASSED。
