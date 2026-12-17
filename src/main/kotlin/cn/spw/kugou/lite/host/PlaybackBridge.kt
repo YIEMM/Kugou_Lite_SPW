@@ -66,13 +66,9 @@ private const val QUEUE_FILL_AHEAD = 3
 
     private const val CONTROLLER_CLASS = "com.xuncorp.voxzen.service.PlaybackController"
     private const val MEDIA_ITEM_CLASS = "com.xuncorp.pisces.PiscesMediaItem"
-    private const val SOURCE_REGISTRY_CLASS = "com.xuncorp.voxzen.cast.MusicVideoAudioSourceRegistry"
 
     @Volatile
     private var controller: Any? = null
-
-    @Volatile
-    private var sourceRegistry: Any? = null
 
     @Volatile
     private var mediaItemCtor: java.lang.reflect.Constructor<*>? = null
@@ -117,9 +113,10 @@ private const val QUEUE_FILL_AHEAD = 3
     private val startCooldown = TrackStartPolicy.Cooldown()
 
     /** 延迟补 play 的调度器（守护线程，不阻止 JVM 退出）。 */
-    private val delayedPlayExecutor = java.util.concurrent.ScheduledThreadPoolExecutor(1, java.util.concurrent.ThreadFactory { r ->
-        Thread(r, "kugou-delayed-play").apply { isDaemon = true }
-    })
+    private val delayedPlayExecutor = ResettableScheduledExecutor("kugou-delayed-play")
+
+    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次调度会懒重建。 */
+    internal fun shutdownDelayedPlayExecutorForUnload() { delayedPlayExecutor.shutdown() }
 
     /**
      * `refreshCurrentCover()` —— 让宿主重新从本地文件读封面。
@@ -1129,7 +1126,11 @@ private const val QUEUE_FILL_AHEAD = 3
         livePathOf: (String) -> String?,
         cachedPathOf: (Song) -> String?,
         fileExists: (String) -> Boolean = { true },
+        // 2026-12-17（A4）：当前曲目被剔除/不在剩余列表时用这个下标，而不是一律落到队首。
+        // removeFromQueue 的回退重建会传入「原队列里下一首仍存活的曲目」在剩余列表中的下标。
+        fallbackStartIndex: Int = 0,
     ): QueueRebuildPlan {
+
         val current = currentTrackId.orEmpty()
         val paths = remaining.map { s ->
             val id = idOf(s)
@@ -1141,7 +1142,8 @@ private const val QUEUE_FILL_AHEAD = 3
                 liveUsable = QueueIndexPolicy.isUsablePath(live, fileExists),
             )
         }
-        val start = remaining.indexOfFirst { idOf(it) == current }.takeIf { it >= 0 } ?: 0
+        val fallback = fallbackStartIndex.coerceIn(0, (remaining.size - 1).coerceAtLeast(0))
+        val start = remaining.indexOfFirst { idOf(it) == current }.takeIf { it >= 0 } ?: fallback
         return QueueRebuildPlan(paths, if (remaining.isEmpty()) 0 else start)
     }
 
@@ -1164,21 +1166,30 @@ private const val QUEUE_FILL_AHEAD = 3
         synchronized(TrackWatcher.queueLock) {
             if (epochToken != null && queueEpoch.isStale(epochToken)) return
             val deadIds = dead.map { buildTrackId(it) }.toHashSet()
-            val current = TrackWatcher.currentTrackId()
-            // 同步剔除监听器里登记的队列，否则它的下标会错位
-            val remaining = TrackWatcher.dropFromQueue(dead)
+            val before = TrackWatcher.snapshot()
+            if (before.isEmpty()) return
+            val deadSongs = before.filter { buildTrackId(it) in deadIds }
+            if (deadSongs.isEmpty()) return
+            val remaining = before.filter { buildTrackId(it) !in deadIds }
             if (remaining.isEmpty()) return
-            if (remaining.none { buildTrackId(it) !in deadIds }) return
-
-            // 首选增量删除：宿主只摘掉这几项，正在播的一点不受影响
+            val current = TrackWatcher.currentTrackId()
+            // 2026-12-17（A4）：旧实现先 dropFromQueue 再动宿主；增量删除与回退重建都失败时
+            // 登记队列已经把曲目扣掉、宿主队列却还在 → 两边不一致、下标错位。
+            // 现在先算出新队列并操作宿主，只有宿主确认换掉后才扣本地登记。
             val ops = HostQueueOps(ctrl)
-            val deadItems = dead.map { newMediaItem(it, buildTrackId(it), "") }
+            val deadItems = deadSongs.map { newMediaItem(it, buildTrackId(it), "") }
             if (deadItems.all { it != null } && ops.remove(deadItems.filterNotNull())) {
-                Diag.info(TAG, "已从队列移除 ${dead.size} 首不可播曲目，剩 ${remaining.size} 首（增量删除，正在播的不受影响）")
+                TrackWatcher.dropFromQueue(deadSongs)
+                Diag.info(TAG, "已从队列移除 ${deadSongs.size} 首不可播曲目，剩 ${remaining.size} 首（增量删除，正在播的不受影响）")
                 return
             }
 
             // 回退：整体重建。重建会重载当前曲目，所以要把现场补回去；**不调 prepare**
+            // 被剔除的包含当前曲目时，选原队列中下一首仍存活的曲目；只有没有下一首才回落队首。
+            val beforeIds = before.map(::buildTrackId)
+            val currentPos = beforeIds.indexOf(current)
+            val nextAliveId = if (currentPos >= 0) beforeIds.drop(currentPos + 1).firstOrNull { it !in deadIds } else null
+            val fallbackIndex = nextAliveId?.let { id -> remaining.indexOfFirst { buildTrackId(it) == id } }?.takeIf { it >= 0 } ?: 0
             val plan = planQueueRebuild(
                 remaining = remaining,
                 currentTrackId = current,
@@ -1186,7 +1197,9 @@ private const val QUEUE_FILL_AHEAD = 3
                 livePathOf = { lastQueuedPath[it] },
                 cachedPathOf = ::cachedLocalPath,
                 fileExists = { java.io.File(it).isFile },
+                fallbackStartIndex = fallbackIndex,
             )
+            var replaced = false
             runCatching {
                 val items = remaining.mapIndexedNotNull { i, s ->
                     newMediaItem(s, buildTrackId(s), plan.paths[i])
@@ -1197,7 +1210,7 @@ private const val QUEUE_FILL_AHEAD = 3
                     positionMs = TrackWatcher.sampledPositionOf(current),
                     hostPlaying = isHostPlaying(),
                 )
-                val replaced = QueueRebuildResume.rebuild(
+                replaced = QueueRebuildResume.rebuild(
                     ops,
                     items,
                     plan.startIndex,
@@ -1207,10 +1220,15 @@ private const val QUEUE_FILL_AHEAD = 3
                 )
                 Diag.info(
                     TAG,
-                    "已从队列移除 ${dead.size} 首不可播曲目，剩 ${items.size} 首" +
+                    "已从队列移除 ${deadSongs.size} 首不可播曲目，剩 ${items.size} 首" +
                         if (replaced) "（宿主不支持增量删除，整体重建）" else "（宿主既不能增量删除也不能重建）",
                 )
             }.onFailure { Diag.warn(TAG, "移除不可播曲目失败：${it.message}") }
+            if (replaced) {
+                TrackWatcher.dropFromQueue(deadSongs)
+            } else {
+                Diag.warn(TAG, "宿主未确认移除，保留本地登记队列（${before.size} 首）")
+            }
         }
     }
 
@@ -1827,38 +1845,6 @@ private const val QUEUE_FILL_AHEAD = 3
     }
 
     /**
-     * 登记外部音频源。
-     *
-     * `MusicVideoAudioSourceRegistry.activate(String trackId, String location)`：
-     * - trackId —— 与 [PiscesMediaItem] 第 1 个参数一致
-     * - location —— 与第 6 个参数（URI）一致，宿主据此直接播放该地址
-     *
-     * 失败不致命：宿主会回退到自己的曲库查找（对本地曲库有效）。
-     */
-    private fun activateSource(trackId: String, location: String) {
-        try {
-            val registry = sourceRegistry ?: run {
-                val type = Class.forName(SOURCE_REGISTRY_CLASS, true, javaClass.classLoader)
-                val inst = type.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
-                sourceRegistry = inst
-                inst
-            }
-            val activate = registry.javaClass.methods.firstOrNull {
-                it.name == "activate" && it.parameterCount == 2
-            } ?: run {
-                Diag.warn(TAG, "找不到 activate(trackId, location)")
-                return
-            }
-            activate.invoke(registry, trackId, location)
-            Diag.info(TAG, "已登记音频源 trackId=${trackId.take(16)}… location=${location.take(48)}…")
-        } catch (t: Throwable) {
-            val cause = (t as? InvocationTargetException)?.targetException ?: t
-            Diag.warn(TAG, "登记音频源失败（不影响本地曲库播放）：${cause.javaClass.simpleName}")
-        }
-    }
-
-    /** 清掉登记的外部音频源。离开页面时调用，避免影响宿主自己的播放。 */
-    /**
      * ②音量：把已缓存的 PlaybackController 实例借给 AMLL 外部播放源做 setVolume 转发。
      *
      * 为什么不直接把 controller 设为 public：桥的控制器句柄有自己的生命周期
@@ -1866,14 +1852,6 @@ private const val QUEUE_FILL_AHEAD = 3
      * 为测试与降级留 null 出口（宿主未就绪时 AMLL 侧记日志降级，R22）。
      */
     fun volumeForwarder(): Any? = runCatching { controller }.getOrNull()
-
-    fun clearSource() {
-        runCatching {
-            sourceRegistry?.javaClass?.methods
-                ?.firstOrNull { it.name == "clear" && it.parameterCount == 0 }
-                ?.invoke(sourceRegistry)
-        }
-    }
 
     // ---------------------------------------------------------------- 反射
 

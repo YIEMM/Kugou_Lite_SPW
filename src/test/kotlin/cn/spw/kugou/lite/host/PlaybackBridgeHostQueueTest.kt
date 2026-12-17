@@ -296,7 +296,37 @@ class PlaybackBridgeHostQueueTest {
         assertEquals(listOf("set:2:0"), ctrl.calls)
     }
 
+    @Test
+    fun `旧宿主回退重建且剔除当前曲目：从原队列下一首存活曲目开始`() {
+        val ctrl = LegacyHostController()
+        host(ctrl)
+        assertTrue(PlaybackBridge.resolveControllerForTest())
+        hostQueue(index = 1) // 当前在 B
+        TrackWatcher.updateQueue(listOf(a, b, c), startIndex = 1)
+        playingAt(positionMs = 30_000L, hostHasNext = null)
+
+        PlaybackBridge.removeFromQueue(ctrl, listOf(b))
+
+        assertEquals(listOf("set:2:1", "play"), ctrl.calls, "剔除 B 后应从下一首 C（新列表下标 1）开始，不能回落到队首 A")
+        assertEquals(listOf("A", "C"), TrackWatcher.snapshot().map { it.hash })
+    }
+
+    @Test
+    fun `宿主增量删除与重建都不可用：不先扣掉本地登记队列`() {
+        val ctrl = NoSetQueueHostController() // 无 removeMediaItems、无 setPlaybackQueue
+        host(ctrl)
+        hostQueue(index = 0)
+        TrackWatcher.updateQueue(listOf(a, b, c))
+        playingAt(positionMs = 996L, hostHasNext = null)
+
+        PlaybackBridge.removeFromQueue(ctrl, listOf(c))
+
+        assertEquals(listOf("A", "B", "C"), TrackWatcher.snapshot().map { it.hash }, "宿主没有确认移除时，登记队列必须保持原样")
+        assertTrue(ctrl.calls.isEmpty(), "没有宿主动作被成功调用，实际=${ctrl.calls}")
+    }
+
     // -------------------------------------------------- 切歌同步与停用不原子（四轮，P1 复查 6.1）
+
 
     @Test
     fun `切歌同步登记的追加：动宿主之前监听停了，就不再重建宿主队列`() {

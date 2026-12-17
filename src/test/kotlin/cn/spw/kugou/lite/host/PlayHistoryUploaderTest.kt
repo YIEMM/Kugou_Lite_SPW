@@ -75,6 +75,23 @@ class PlayHistoryUploaderTest {
     // ---------------- 切歌结账 ----------------
 
     @org.junit.jupiter.api.Test
+    fun `切歌结账上一段失败时 日志用的失败id是上一段而非当前曲目`() {
+        val f = Fx(ok = false)
+        f.feed("kugou-a", 16_000) // a 首次尝试失败
+        assertTrue(f.uploader.lastSampleAttemptFailed())
+        assertEquals("kugou-a", f.uploader.lastFailedTrackId())
+        f.now += 2_000L // 走过退避
+        f.feed("kugou-b", 1_000) // 切歌：先结账 a（再次失败），再开 b 的新段
+        assertTrue(f.uploader.lastSampleAttemptFailed(), "这一拍真的尝试了上传并失败")
+        assertEquals("kugou-a", f.uploader.lastFailedTrackId(), "失败的是上一段 a，不是当前采样曲目 b")
+        assertEquals(2, f.calls.size)
+        f.now += 100L // 仍在退避窗口，b 也未达阈值：这一拍没发，不应再报未确认
+        f.feed("kugou-b", 1_000)
+        assertFalse(f.uploader.lastSampleAttemptFailed(), "退避窗口内没发上传不算这一拍失败")
+        assertNull(f.uploader.lastFailedTrackId())
+    }
+
+    @org.junit.jupiter.api.Test
     fun `切歌时上一段凑够 15s 未传则补传`() {
         val f = Fx(ok = false)
         repeat(4) { f.feed("kugou-a", 4_000) } // 16s，第 4 个采样触发一次失败尝试
@@ -222,4 +239,5 @@ class PlayHistoryUploaderTest {
     private fun assertTrue(v: Boolean, msg: String? = null) = org.junit.jupiter.api.Assertions.assertTrue(v, msg)
     private fun assertFalse(v: Boolean, msg: String? = null) = org.junit.jupiter.api.Assertions.assertFalse(v, msg)
     private fun assertEquals(e: Any?, a: Any?, msg: String? = null) = org.junit.jupiter.api.Assertions.assertEquals(e, a, msg)
+    private fun assertNull(a: Any?, msg: String? = null) = org.junit.jupiter.api.Assertions.assertNull(a, msg)
 }

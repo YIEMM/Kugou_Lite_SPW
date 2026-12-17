@@ -81,10 +81,10 @@ object LyricsRegistry {
         return runCatching { currentUriProvider() }.getOrNull() == trackId
     }
 
-    private val deferred: ScheduledExecutorService =
-        Executors.newSingleThreadScheduledExecutor { task ->
-            Thread(task, "kugou-amll-defer").apply { isDaemon = true }
-        }
+    private val deferred = ResettableScheduledExecutor("kugou-amll-defer")
+
+    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次投喂会懒重建。 */
+    internal fun shutdownDeferredForUnload() { deferred.shutdown() }
 
     /** 曲目元信息（推给 AMLL 外部播放源用）；缺失时按空值处理。 */
     private val metaById = ConcurrentHashMap<String, TrackMeta>()

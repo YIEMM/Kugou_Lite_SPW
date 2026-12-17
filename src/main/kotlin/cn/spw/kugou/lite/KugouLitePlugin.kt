@@ -210,8 +210,10 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
                 .getOrDefault(emptySet())
             val droppedAudio = CacheQuota.evictAudioWithSidecars(File(cacheRoot, "audio-cache"), limit, keep)
             // 封面目录的索引记录「封面网址 → 文件名」，被淘汰掉等于丢了全部缩略图的归属
+            val coverKeepStems = keep.mapTo(HashSet()) { CacheQuota.coverStemKey(it) }
             val droppedCover = CacheQuota.enforce(
                 File(cacheRoot, "cover-cache"), limit, keepNames = setOf(CacheIndex.FILE_NAME),
+                keepStems = coverKeepStems,
             )
             cn.spw.kugou.lite.host.CacheEvictionGuard.unregisterEvicted(droppedAudio)
             val dropped = droppedAudio + droppedCover
@@ -239,8 +241,16 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // 必须停掉切歌监听：它是 daemon 线程，插件停止后仍会按 700ms 轮询，
         // 直到宿主进程退出（N18 附带问题 / BUG-31 家族）。
         runCatching { cn.spw.kugou.lite.host.TrackWatcher.stop() }
+        // 2026-12-17（A4）：五个常驻调度器统一关闭（都是可按需懒重建的 Resettable*）。
+        // 旧实现从不 shutdown，插件停用后线程仍留到进程退出；一次性 shutdown 又会让「停用→立即启用」提交被拒。
+        runCatching { cn.spw.kugou.lite.host.TrackWatcher.shutdownReportExecutorForUnload() }
+        runCatching { cn.spw.kugou.lite.host.PlaybackBridge.shutdownDelayedPlayExecutorForUnload() }
+        runCatching { cn.spw.kugou.lite.host.PreloadScheduler.shutdownExecutorForUnload() }
+        runCatching { cn.spw.kugou.lite.host.LyricsRegistry.shutdownDeferredForUnload() }
+        runCatching { cn.spw.kugou.lite.host.BufferIndicator.shutdownTimerForUnload() }
         // 旧缓存扫描线程也是 daemon，停插件时一并收掉
         runCatching { AudioCache.shutdownSweeper() }
+
         ApiExec.shutdown()
         SidecarManager.stop()
         PageNav.reset()

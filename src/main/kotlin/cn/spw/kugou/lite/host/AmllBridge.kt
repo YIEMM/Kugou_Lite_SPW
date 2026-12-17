@@ -196,24 +196,6 @@ object AmllBridge : AutoCloseable {
     }
 
     /**
-     * 撤回某个曲目的选择（AMLL 里的 TTML 与底栏由 worker 一并撤回）。
-     *
-     * 只接受「当前选择」的 trackId：迟到的旧曲目 clear 不能把新曲目的选择撤掉。
-     */
-    fun clear(trackId: String) {
-        if (trackId.isBlank()) return
-        runCatching {
-            synchronized(lock) {
-                val current = selection ?: return
-                if (current.trackId != trackId) return
-                revision++
-                selection = null
-            }
-            ensureStarted()
-        }.onFailure { Diag.debug(TAG, "clear 异常（忽略）：${it.message}") }
-    }
-
-    /**
      * 配置身份来源（返回 null 表示宿主当前无曲目）。
      *
      * 参数可空：未接线时（例如插件在 JMX 可用之前就 offer 了歌词）桥应静默空转，

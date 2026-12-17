@@ -70,6 +70,18 @@ class PlayHistoryUploader(
     /** 是否处于「真实失败后的退避态」。未达阈值的静默**不是**失败（误导日志修复的判定依据）。 */
     fun inBackoff(): Boolean = consecutiveFailures > 0
 
+    /** 最近一次 [onSample] 是否真的发起了上传且失败（未达阈值/退避窗口内没发都不算）。 */
+    @Volatile private var lastSampleAttemptFailed = false
+    /** 最近一次失败段自己的 trackId（切歌结账上一段失败时，与当前采样曲目不同）。 */
+    @Volatile private var lastFailedTrackIdValue: String? = null
+
+    /** 仅描述[onSample]这一拍：类似 ListenReporter.lastSampleFailed，避免拿通道退避态当本拍结论。 */
+    fun lastSampleAttemptFailed(): Boolean = lastSampleAttemptFailed
+
+    /** 本拍真实失败的段所属曲目；没有失败为 null。日志必须用它，不能用当前采样曲目。 */
+    fun lastFailedTrackId(): String? = lastFailedTrackIdValue
+
+
     /** 会话重启：清空当前段、积压与退避态。 */
     fun reset() {
         current = null
@@ -83,6 +95,9 @@ class PlayHistoryUploader(
      * [mxid] 必须是有效数字串（调用方已按 Song 层解析）；本类不做校验。
      */
     fun onSample(trackId: String, mxid: String, playing: Boolean, deltaMs: Long): Result {
+        // 每一拍先清：只有本拍真的发过且失败才置真（日志按这个说真话）
+        lastSampleAttemptFailed = false
+        lastFailedTrackIdValue = null
         var uploaded = false
         var dropped = false
         val cur = current
@@ -136,6 +151,8 @@ class PlayHistoryUploader(
         // 失败：指数退避推迟下次尝试（2s→4s→8s→15s 封顶），与 ListenReporter 同策略
         consecutiveFailures++
         nextAttemptAtMs = clock() + backoffMs()
+        lastSampleAttemptFailed = true
+        lastFailedTrackIdValue = seg.trackId
         return false
     }
 

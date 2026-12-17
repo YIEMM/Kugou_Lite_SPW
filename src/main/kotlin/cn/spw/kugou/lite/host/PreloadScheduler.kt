@@ -20,9 +20,10 @@ import java.util.concurrent.atomic.AtomicLong
 // =====================================================================================
 object PreloadScheduler {
 
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "kugou-preload").apply { isDaemon = true }
-    }
+    private val executor = ResettableExecutor("kugou-preload")
+
+    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次预载会懒重建。 */
+    internal fun shutdownExecutorForUnload() { executor.shutdown() }
 
     /** 代际号：每次 trigger 递增。执行中的任务发现自己代际过期就整批放弃。 */
     private val generation = AtomicLong(0)

@@ -127,12 +127,13 @@ object PageInjection {
         // 「发起之后、线程被排到之前插件被停用」这一段 —— 卸载已经清过场，迟到的安装线程
         // 却照样把整套 hook 装回去，而停用状态下不会再有第二次 stop 来卸它
         // （后果见 InstallGuardStaleInstallTest）。
-        val ticket = guard.ticket()
-        Thread({
+        // 2026-12-17（A4）：把「先领号再启动」抽成可单测的接线函数（见 startWithInstallTicket）。
+        startWithInstallTicket(guard, { r -> Thread(r, "kugou-lite-install").apply { isDaemon = true }.start() }) { ticket ->
             runCatching { guard.install(ticket) { installLocked() } }
                 .onFailure { Diag.error("[$TAG] 异步安装异常", it) }
-        }, "kugou-lite-install").apply { isDaemon = true }.start()
+        }
     }
+
 
     /**
      * 安装全部注入。失败回滚并写诊断，**绝不抛异常**。
@@ -469,13 +470,32 @@ internal class InstallGuard(
      */
     private val epoch = AtomicInteger(0)
 
+    /** 已进入卸载（已改号、等待/正在持锁执行）的次数。ticket() 必须等它归零才发新号。 */
+    private val pendingUninstalls = AtomicInteger(0)
+    /** 只保护 epoch/pendingUninstalls 的「开始卸载」原子性与 ticket() 的等待/唤醒，不参与 install 的长锁。 */
+    private val stateLock = java.lang.Object()
+
+    /** 仅测试：观察卸载已进入「等锁/清场」状态，避免测试靠睡眠猜时序。 */
+    internal fun pendingUninstallsForTest(): Int = pendingUninstalls.get()
+
     /**
      * 领安装号，给异步安装用（[PageInjection.installAsync]）。
      *
      * 调用方必须在**起安装线程之前**领：线程跑起来才领，就检测不出「发起之后、
      * 线程被排到之前」被停用的那一段，而那正是要防的情形。
      */
-    fun ticket(): Int = epoch.get()
+    fun ticket(): Int {
+        synchronized(stateLock) {
+            // 2026-12-17（A4）：停用正在进行时（安装 A 持锁、卸载线程改完号在等锁），紧随其后的
+            // 启用若立刻拿到「新代」号，可能先于卸载线程抢到 lock 装好 hook，随后卸载线程再把它拆掉：
+            // 插件明明启用了却什么都没装上。新号只在一个卸载都已清场后发放。
+            while (pendingUninstalls.get() > 0) {
+                stateLock.wait()
+            }
+            return epoch.get()
+        }
+    }
+
 
     /** 已安装快速返回 true（不执行动作）；否则锁内执行 [action]，以其返回值决定是否置位。 */
     fun install(action: () -> Boolean): Boolean = install(ticket(), action)
@@ -507,10 +527,36 @@ internal class InstallGuard(
      * 同时让在途的安装请求作废（见 [epoch]）。
      */
     fun uninstall(action: () -> Unit) {
-        epoch.incrementAndGet()
-        synchronized(lock) {
-            action()
-            installed = false
+        // epoch 与 pending 必须在同一临界区里改：否则 ticket() 可能在改 epoch 之后、pending++ 之前
+        // 拿到新号，绕过下面的等待。stateLock 只做瞬时状态操作，不等待 install 的慢动作锁。
+        synchronized(stateLock) {
+            epoch.incrementAndGet()
+            pendingUninstalls.incrementAndGet()
+        }
+        try {
+            synchronized(lock) {
+                action()
+                installed = false
+            }
+        } finally {
+            synchronized(stateLock) {
+                pendingUninstalls.decrementAndGet()
+                stateLock.notifyAll()
+            }
         }
     }
+}
+
+/**
+ * 异步安装的可测试接线（2026-12-17，A4）：**先**领安装号再交给 [start] 启动执行器。
+ * [PageInjection.installAsync] 用它包住「起线程」，单测用同步/延迟执行的 start 即可锁定顺序：
+ * 如果哪天有人把 ticket() 挪进线程/回调里，先停用再放行就会装回一个已停用的插件。
+ */
+internal fun startWithInstallTicket(
+    guard: InstallGuard,
+    start: (Runnable) -> Unit,
+    body: (ticket: Int) -> Unit,
+) {
+    val ticket = guard.ticket()
+    start(Runnable { body(ticket) })
 }

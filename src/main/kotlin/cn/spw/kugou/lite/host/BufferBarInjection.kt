@@ -53,9 +53,10 @@ internal object BufferIndicator {
     private const val SHOW_AFTER_MS = 800L
 
     /** 宽限期到点时看一眼「还在准备吗」用的定时器；守护线程，不拖住进程退出。 */
-    private val timer = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
-        Thread(r, "kugou-lite-buffer").apply { isDaemon = true }
-    }
+    private val timer = ResettableScheduledExecutor("kugou-lite-buffer")
+
+    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次 begin/end 会懒重建。 */
+    internal fun shutdownTimerForUnload() { timer.shutdown() }
 
     /**
      * 正在为哪首歌做准备（取流 / 下载 / 建队），以及从什么时候开始。

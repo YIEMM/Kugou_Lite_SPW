@@ -359,9 +359,10 @@ object TrackWatcher {
      * 轮询线程只算增量。守护线程、不随 stop 关闭（闲置无害，避免 start 复用已
      * shutdown 执行器的拒绝异常——主轮询执行器有同类隐患，此处不复制它）。
      */
-    private val reportExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "kugou-lite-report").apply { isDaemon = true }
-    }
+    private val reportExecutor = ResettableExecutor("kugou-lite-report")
+
+    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次上报会懒重建。 */
+    internal fun shutdownReportExecutorForUnload() { reportExecutor.shutdown() }
 
     /** 可注入分发器：生产 = [reportExecutor] 串行执行；测试可置为调用线程直跑（确定性）。 */
     @Volatile
@@ -1990,10 +1991,14 @@ object TrackWatcher {
                         PlayHistoryUploader.Result.DROPPED ->
                             Diag.warn(TAG, "播放历史上传积压溢出，最旧一段已放弃：$id")
                         PlayHistoryUploader.Result.IDLE ->
-                            if (uploader.inBackoff() && uploadLogGate.onUnconfirmed()) {
-                                // 与 CSCC 同纪律：只在真实失败后放行一条，不刷屏
-                                Diag.info(TAG, "播放历史上传未确认成功（保留累计值，退避重试）：$id")
+                            // 2026-12-17（A4，(d)）：旧条件 inBackoff() 是通道状态，这一拍没发也会打；
+                            // 且 $id 是当前采样曲目，切歌结账上一段失败时说的是错的曲目。
+                            // 改用本拍真实失败标记与失败段自己的 trackId。
+                            if (uploader.lastSampleAttemptFailed() && uploadLogGate.onUnconfirmed()) {
+                                val failedId = uploader.lastFailedTrackId() ?: id
+                                Diag.info(TAG, "播放历史上传未确认成功（保留累计值，退避重试）：$failedId")
                             }
+
                     }
                 }
                 // mx 无效：历史通道静默跳过——同一原因 CSCC 路径已打过一条 skip 日志
