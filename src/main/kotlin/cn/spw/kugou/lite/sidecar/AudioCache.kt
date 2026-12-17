@@ -869,7 +869,13 @@ object AudioCache {
      */
     fun writeLrcSidecar(audioFile: File, lyrics: String): Boolean {
         if (lyrics.isBlank()) return false
+        // 2026-12-17（P4/L）：非歌词文本（无时间戳的纯音乐提示 / 报错体）不落 .lrc / .krc 边车。
+        if (!KrcLyrics.isLyricText(lyrics)) {
+            Diag.info(TAG, "跳过写入非歌词文本（无时间戳/提示文本）：${lyrics.take(24)}")
+            return false
+        }
         // 队列预取线程与切歌线程可能同时为同一首歌写歌词：串行化，
+
         // 避免「A 刚写完、B 读到旧版本又重写」的互相覆盖。
         val lock = lrcWriteLocks.computeIfAbsent(audioFile.absolutePath) { Any() }
         return synchronized(lock) {

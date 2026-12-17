@@ -90,6 +90,9 @@ object CoverLoader {
      *   为空时按网址哈希命名
      * @param onLoaded 解码完成后回调（在主线程之外，写入 MutableState 是安全的）
      */
+    /** 保护 inFlight ↔ waitersByUrl 的交接：后来者挂 waiter 与首个请求收尾必须在同一把锁下排序。 */
+    private val waitersLock = Any()
+
     fun load(url: String, label: String? = null, onLoaded: (ImageBitmap?) -> Unit) {
         memoryCache[url]?.let { onLoaded(it); return }
 
@@ -97,28 +100,38 @@ object CoverLoader {
         //
         // 旧实现 `if (!inFlight.add(url)) return` —— 后来者直接返回且**不回调**，
         // 先到者若失败，后来者永远收不到 onLoaded，那一行封面就永久空白。
-        // 同专辑两行同封面、或重组让 LaunchedEffect 重跑，都会撞上这个分支。
-        // 现在：后来者挂到在途请求的 waiter 列表，在途结束时会**一并回调**。
-        if (inFlight.add(url)) {
-            ApiExec.run({ result ->
-                inFlight.remove(url)
-                val bmp = result.getOrNull()
-                if (bmp != null) memoryCache[url] = bmp
-                // **先**唤醒等这张图的后来者，再回调自己。
-                //
-                // 顺序很重要：BugProbeTest probe09 用 "首个回调完成" 作为观测点，
-                // 若先回调自己、后广播，测试线程可能在广播前就断言，看到 callbacks=1。
-                // 这不只是测试问题——真实场景里第一个订阅者就是 LaunchedEffect 的
-                // remember 状态，它一旦置位就会触发重组，重组时的后来者若还没被唤醒，
-                // 就会出现「同一张图有的行亮了有的行没亮」。
-                waitersByUrl.remove(url)?.forEach { runCatching { it(bmp) } }
-                onLoaded(bmp)
-            }) {
-                loadBlocking(url, label)
+        // 后来者改成挂到 waiter 列表后仍有一个微秒级窗口：先判 inFlight 为真 → 首个请求
+        // 刚好收尾（移除 waiters 与 inFlight）→ 后来者才把回调加进一个不会再被取走的列表。
+        // 2026-12-17（P4/C）：把「判 inFlight / 加 waiter」和「取 waiters / 清 inFlight」
+        // 都放进同一把 waitersLock：要么收尾方取到我们的 waiter，要么我们加完后因 inFlight
+        // 已被清掉而成为新的 owner（重新请求一次），绝不再丢失回调。
+        var owner = false
+        var cached: ImageBitmap? = null
+        synchronized(waitersLock) {
+            val now = memoryCache[url]
+            if (now != null) {
+                cached = now
+            } else if (inFlight.add(url)) {
+                owner = true
+            } else if (coverJoinInFlight(alreadyInFlight = true).attach) {
+                waitersByUrl.getOrPut(url) { java.util.concurrent.CopyOnWriteArrayList() }.add(onLoaded)
             }
-        } else if (coverJoinInFlight(alreadyInFlight = true).attach) {
-            // 绝不静默丢弃：挂上在途请求，跟着一起收结果。
-            waitersByUrl.getOrPut(url) { java.util.concurrent.CopyOnWriteArrayList() }.add(onLoaded)
+        }
+        cached?.let { onLoaded(it); return }
+        if (!owner) return
+        ApiExec.run({ result ->
+            val bmp = result.getOrNull()
+            var waiters: List<(ImageBitmap?) -> Unit> = emptyList()
+            synchronized(waitersLock) {
+                if (bmp != null) memoryCache[url] = bmp
+                waiters = waitersByUrl.remove(url).orEmpty()
+                inFlight.remove(url)
+            }
+            // **先**唤醒等这张图的后来者，再回调自己（顺序原因见旧注释 / BugProbeTest probe09）。
+            waiters.forEach { runCatching { it(bmp) } }
+            onLoaded(bmp)
+        }) {
+            loadBlocking(url, label)
         }
     }
 

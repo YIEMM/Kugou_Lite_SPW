@@ -237,8 +237,21 @@ object FlacTagWriter {
                 }
                 // 音频数据原样复制（按 64KB 分段，避免 36MB 整块进内存）
                 file.inputStream().use { input ->
-                    input.skip(audioStart)
+                    // 2026-12-17（P4/C）：InputStream.skip 允许只跳一部分；单次 skip 可能没跳过元数据块，
+                    // 会把 STREAMINFO/标签块当成音频数据再写一遍。循环跳过直到 audioStart 或 EOF。
+                    var skipped = 0L
+                    while (skipped < audioStart) {
+                        val n = input.skip(audioStart - skipped)
+                        if (n > 0L) {
+                            skipped += n
+                        } else if (input.read() < 0) {
+                            break
+                        } else {
+                            skipped++
+                        }
+                    }
                     val buf = ByteArray(64 * 1024)
+
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
