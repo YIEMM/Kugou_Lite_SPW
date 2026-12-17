@@ -1,5 +1,9 @@
 package cn.spw.kugou.lite.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
 /**
  * 「我的歌单」的本地剔除名单（2026-12-12，交接文档三轮 N4）。
  *
@@ -35,3 +39,54 @@ internal fun locallyRemovedAfterReload(
     unhideOnFresh: Boolean,
     awaitingVerify: Set<String> = emptySet(),
 ): Set<String> = if (freshResultArrived && unhideOnFresh) current.intersect(awaitingVerify) else current
+
+/**
+ * 进程级「本地剔除歌单」状态（2026-12-17，A4）。
+ *
+ * 旧实现在 [PlaylistPage] 里用 remember 保存 locallyRemoved / awaitingVerify：退出页面再进来
+ * （约 10 秒确认期尚未结束）新组合拿到的就是空名单，服务端读缓存里还没删掉的歌单会闪回来。
+ * 现在名单与确认中集合放在单例里：页面重建沿用同一份；所有读改写走同一把锁，
+ * 删除回包（线程池）/ 确认线程 / 重拉回调（主线程）并发时不会发生丢更新的理论竞态。
+ */
+internal object PlaylistLocalRemovalStore {
+    private val lock = Any()
+
+    /** 删除已受理、尚未由确认后的重拉解除的 listid；Compose 状态，页面直接读取触发重组。 */
+    var locallyRemoved by mutableStateOf(setOf<String>())
+        private set
+
+    /** 是否有一次「删除确认之后触发的重拉」正在路上（下次拿到结果时解除确认已结束的）。 */
+    var unhideOnFresh by mutableStateOf(false)
+        private set
+
+    /** 回读确认线程还在跑的 listid（只在锁内读写）。 */
+    private val awaitingVerify = HashSet<String>()
+
+    @Synchronized fun markRemoved(id: String) {
+        awaitingVerify.add(id)
+        locallyRemoved = locallyRemoved + id
+    }
+
+    @Synchronized fun finishVerify(id: String) {
+        awaitingVerify.remove(id)
+    }
+
+    @Synchronized fun requestUnhideOnFresh() {
+        unhideOnFresh = true
+    }
+
+    /** 新结果到了：只有「删除确认之后触发的重拉」才解除已结束确认的剔除项；仍在确认中的保留。 */
+    @Synchronized fun onFreshResult() {
+        locallyRemoved = locallyRemovedAfterReload(
+            locallyRemoved, freshResultArrived = true, unhideOnFresh = unhideOnFresh, awaitingVerify = awaitingVerify.toSet(),
+        )
+        unhideOnFresh = false
+    }
+
+    /** 仅测试用：避免单测之间互相污染。 */
+    @Synchronized fun resetForTest() {
+        locallyRemoved = emptySet()
+        unhideOnFresh = false
+        awaitingVerify.clear()
+    }
+}

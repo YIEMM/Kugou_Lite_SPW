@@ -108,21 +108,10 @@ fun PlaylistPage() {
     var notice by remember { mutableStateOf<String?>(null) }
     /** 等待二次确认删除的歌单 listid（null = 无待确认）。 */
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
-    /** 删除已受理、但服务端还没确认消失的歌单：先从界面上拿掉。 */
-    var locallyRemoved by remember { mutableStateOf(setOf<String>()) }
-    /**
-     * 「删除确认之后触发的那次重拉」正在路上。它拿到结果时以服务端为准，解除本地剔除
-     * （见 [locallyRemovedAfterReload]）—— 名单以前从不清空，删除其实没生效的歌单在本次打开期间
-     * 再也找不到了，想再删一次都没处点。
-     */
-    var unhideOnFresh by remember { mutableStateOf(false) }
-    /**
-     * 回读确认线程还在跑的 listid。别的删除触发的重拉拿到结果时，这些不能被解除
-     * （见 [locallyRemovedAfterReload]）。
-     * 用并发集合而不是 Compose 状态：删除回包（线程池）往里加、确认线程往外删，两边会同时写；
-     * 它只在处理重拉结果时被读，不需要触发重组。
-     */
-    val awaitingVerify = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
+    // 2026-12-17（A4）：本地剔除名单改为进程级 PlaylistLocalRemovalStore（同锁读写）。
+    // 页面 remember 退出再进会丢，约 10 秒确认期内旧歌单会从服务端缓存里闪回来；并发丢更新也一并消除。
+    val locallyRemoved = PlaylistLocalRemovalStore.locallyRemoved
+
     /** 最近一次成功拿到的结果：重拉期间继续显示它，列表不会闪成「正在加载」。 */
     var lastGood by remember { mutableStateOf<KugouApi.UserPlaylistsResult?>(null) }
 
@@ -130,10 +119,7 @@ fun PlaylistPage() {
         val fresh = (state.value as? Async.Success)?.value ?: return@LaunchedEffect
         lastGood = fresh
         // 每次拿到结果都走到这里（重拉会先经过 Loading，所以前后两份结果相同也会触发）
-        locallyRemoved = locallyRemovedAfterReload(
-            locallyRemoved, freshResultArrived = true, unhideOnFresh = unhideOnFresh, awaitingVerify = awaitingVerify,
-        )
-        unhideOnFresh = false
+        PlaylistLocalRemovalStore.onFreshResult()
     }
     LaunchedEffect(reload) { state.load { KugouApi.userPlaylistsResult() } }
 
@@ -316,8 +302,7 @@ fun PlaylistPage() {
                                                                                 }
                                                                                 if (ok) {
                                                                                     // 先本地剔除：服务端读缓存有 3–8 秒延迟，马上重拉会把它又拉回来
-                                                                                    locallyRemoved = locallyRemoved + id
-                                                                                    awaitingVerify.add(id)
+                                                                                    PlaylistLocalRemovalStore.markRemoved(id)
                                                                                     // 后台确认消失（读缓存延迟）。
                                                                                     // 注意：Sleep 在独立线程做，不占 ApiExec 池。
                                                                                     Thread {
@@ -329,12 +314,12 @@ fun PlaylistPage() {
                                                                                         } finally {
                                                                                             // 先移出「确认中」再触发重拉：这次重拉的结果只代表这个歌单的确认，
                                                                                             // 名单里别的还在确认中的歌单要靠这个标记继续剔除。
-                                                                                            awaitingVerify.remove(id)
+                                                                                            PlaylistLocalRemovalStore.finishVerify(id)
                                                                                         }
                                                                                         // 无论确认与否，最后都按服务端重拉一次（已标记绕过边车缓存），
                                                                                         // 让列表回到真实状态。这次重拉拿到结果后解除本地剔除：
                                                                                         // 服务端还留着它，就让它重新出现（见 locallyRemovedAfterReload）
-                                                                                        unhideOnFresh = true
+                                                                                        PlaylistLocalRemovalStore.requestUnhideOnFresh()
                                                                                         reload++
                                                                                     }.apply { isDaemon = true }.start()
                                                                                 }
