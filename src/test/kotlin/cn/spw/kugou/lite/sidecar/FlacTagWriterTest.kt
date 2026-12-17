@@ -94,6 +94,31 @@ class FlacTagWriterTest {
     }
 
     @Test
+    fun `写歌词保留重复键的多值 Vorbis Comment 字段`() {
+        val dir = java.nio.file.Files.createTempDirectory("flac-multi").toFile()
+        val vc = FlacTagWriter.buildVorbisCommentEntries(listOf(
+            "TITLE" to "Song", "ARTIST" to "Alice", "ARTIST" to "Bob", "ALBUM" to "专辑名",
+        ))
+        val f = File(dir, "m.flac")
+        java.io.ByteArrayOutputStream().use { out ->
+            out.write("fLaC".toByteArray(Charsets.US_ASCII))
+            out.write(byteArrayOf(0x00, 0x00, 0x00, 0x22)) // STREAMINFO 非 last
+            out.write(ByteArray(34))
+            out.write(byteArrayOf((0x80 or 0x04).toByte(), ((vc.size ushr 16) and 0xFF).toByte(), ((vc.size ushr 8) and 0xFF).toByte(), (vc.size and 0xFF).toByte()))
+            out.write(vc); out.write("AUDIO".toByteArray(Charsets.US_ASCII))
+            f.writeBytes(out.toByteArray())
+        }
+        assertTrue(FlacTagWriter.writeTags(f, picture = null, mime = null, lyrics = "[00:01.00]歌词"))
+        val vcBlock = FlacTagReader.readBlocks(f).single { it.type == 4 }
+        val entries = FlacTagReader.parseVorbisCommentEntries(vcBlock)
+        assertEquals(listOf("Alice", "Bob"), entries.filter { it.first == "ARTIST" }.map { it.second }, "两个 ARTIST 都要保留")
+        assertEquals("Song", entries.first { it.first == "TITLE" }.second)
+        assertEquals("专辑名", entries.first { it.first == "ALBUM" }.second)
+        assertEquals("[00:01.00]歌词", entries.first { it.first == "LYRICS" }.second)
+        assertTrue(File(dir, "m.flac").exists())
+    }
+
+    @Test
     fun `重复写入不产生重复块`() {
         val f = flacFile(java.nio.file.Files.createTempDirectory("flac").toFile())
         val jpeg = byteArrayOf(1, 2, 3)

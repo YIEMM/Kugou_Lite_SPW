@@ -177,7 +177,11 @@ internal fun sweepLegacyCache(
     lock: Any,
     protectedPaths: Set<String>,
     readTags: (File) -> AudioTags.TitleArtist?,
+    // 2026-12-17（A4/C）：长扫描期间宿主可能换队列/补地址（几十分钟的扫描尤其明显）。
+    // 传了 provider 就每个文件改名之前重新读一次当前保护名单（读不到按受保护处理，宁可不改）。
+    protectedPathsProvider: (() -> Set<String>?)? = null,
 ): LegacySweepResult {
+
     val files = dir.listFiles()?.filter { it.isFile } ?: return LegacySweepResult()
     val legacy = files
         .mapNotNull { f -> parseLegacyAudioName(f.name)?.let { f to it } }
@@ -194,10 +198,16 @@ internal fun sweepLegacyCache(
     var failed = 0
     var skipped = 0
     for ((f, info) in legacy) {
-        if (normalizeCachePath(f) in protectedPaths) {
+        val currentProtected: Set<String>? = if (protectedPathsProvider != null) {
+            runCatching { protectedPathsProvider.invoke() }.getOrNull()
+        } else {
+            protectedPaths
+        }
+        if (currentProtected == null || normalizeCachePath(f) in currentProtected) {
             protected++
             continue
         }
+
         if (index.find(info.key, info.quality) != null) {
             // 这首歌这一档已经登记在别的文件名下：这份是索引丢失时留下的重复，不碰
             skipped++

@@ -3,6 +3,7 @@ package cn.spw.kugou.lite.sidecar
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import cn.spw.kugou.lite.diag.Diag
 
@@ -29,41 +30,82 @@ internal class PictureInfo(val mime: String, val data: ByteArray)
  */
 internal object FlacTagReader {
 
-    /** 解析块链；非 FLAC 文件返回空列表。 */
-    fun readBlocks(file: File): List<FlacBlock> {
-        val bytes = file.readBytes()
-        if (bytes.size < 8 || String(bytes, 0, 4, Charsets.US_ASCII) != "fLaC") return emptyList()
-        val blocks = ArrayList<FlacBlock>()
-        var pos = 4
-        while (pos + 4 <= bytes.size) {
-            val h = bytes[pos].toInt() and 0xFF
-            val type = h and 0x7F
-            val isLast = (h and 0x80) != 0
-            val len = ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
-                ((bytes[pos + 2].toInt() and 0xFF) shl 8) or
-                (bytes[pos + 3].toInt() and 0xFF)
-            pos += 4
-            if (pos + len > bytes.size) break
-            blocks.add(FlacBlock(type, isLast, bytes.copyOfRange(pos, pos + len)))
-            pos += len
-            if (isLast) break
+    /** 读满 [len] 字节；EOF 提前返回 false（与 InputStream.read 的部分读区分开）。 */
+    private fun readFully(input: InputStream, buf: ByteArray, len: Int): Boolean {
+        var off = 0
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
+            if (n < 0) return false
+            off += n
         }
-        return blocks
+        return true
     }
 
-    /** 音频数据在文件中的起点（块链结束处）。 */
-    fun audioDataStart(file: File): Long {
-        val bytes = file.readBytes()
-        var pos = 4
-        while (pos + 4 <= bytes.size) {
-            val h = bytes[pos].toInt() and 0xFF
-            val len = ((bytes[pos + 1].toInt() and 0xFF) shl 16) or
-                ((bytes[pos + 2].toInt() and 0xFF) shl 8) or
-                (bytes[pos + 3].toInt() and 0xFF)
-            pos += 4 + len
-            if ((h and 0x80) != 0) break
+    /** 跳过 [n] 字节（skip 可以只跳一部分，返回实际跳过数；EOF 停止）。 */
+    private fun skipFully(input: InputStream, n: Long): Long {
+        var skipped = 0L
+        while (skipped < n) {
+            val k = input.skip(n - skipped)
+            if (k > 0L) {
+                skipped += k
+            } else if (input.read() < 0) {
+                break
+            } else {
+                skipped++
+            }
         }
-        return pos.toLong().coerceAtMost(bytes.size.toLong())
+        return skipped
+    }
+
+    /**
+     * 解析块链；非 FLAC 文件返回空列表。
+     * 2026-12-17（A4/C）：改流式读元数据块。以前 `file.readBytes()` 把全部音频读进内存只为拿元数据，
+     * 每首歌写标签时要整文件读两遍（块链一次、audioDataStart 一次）；现在内存只与元数据块大小相关。
+     */
+    fun readBlocks(file: File): List<FlacBlock> {
+        return runCatching {
+            file.inputStream().buffered().use { input ->
+                val magic = ByteArray(4)
+                if (!readFully(input, magic, 4) || String(magic, Charsets.US_ASCII) != "fLaC") return emptyList()
+                val blocks = ArrayList<FlacBlock>()
+                val h = ByteArray(4)
+                while (readFully(input, h, 4)) {
+                    val h0 = h[0].toInt() and 0xFF
+                    val type = h0 and 0x7F
+                    val isLast = (h0 and 0x80) != 0
+                    val len = ((h[1].toInt() and 0xFF) shl 16) or
+                        ((h[2].toInt() and 0xFF) shl 8) or
+                        (h[3].toInt() and 0xFF)
+                    val data = ByteArray(len)
+                    if (!readFully(input, data, len)) break
+                    blocks.add(FlacBlock(type, isLast, data))
+                    if (isLast) break
+                }
+                blocks
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    /** 音频数据在文件中的起点（块链结束处）；流式跳过元数据，不把整个文件读入内存。 */
+    fun audioDataStart(file: File): Long {
+        return runCatching {
+            file.inputStream().buffered().use { input ->
+                val magic = ByteArray(4)
+                if (!readFully(input, magic, 4) || String(magic, Charsets.US_ASCII) != "fLaC") return 0L
+                var pos = 4L
+                val h = ByteArray(4)
+                while (readFully(input, h, 4)) {
+                    val h0 = h[0].toInt() and 0xFF
+                    val len = ((h[1].toInt() and 0xFF) shl 16) or
+                        ((h[2].toInt() and 0xFF) shl 8) or
+                        (h[3].toInt() and 0xFF)
+                    pos += 4L + len
+                    skipFully(input, len.toLong())
+                    if ((h0 and 0x80) != 0) break
+                }
+                pos.coerceAtMost(file.length())
+            }
+        }.getOrElse { 0L }
     }
 
     /** PICTURE 块 → (mime, 图片数据)。 */
@@ -88,18 +130,16 @@ internal object FlacTagReader {
         return PictureInfo(mime, data)
     }
 
-    /** VORBIS_COMMENT 块 → 字段表（键统一大写）。 */
-    fun parseVorbisComment(block: FlacBlock): Map<String, String> {
+    /**
+     * VORBIS_COMMENT 块 → **原始条目列表**（键保持原大小写、保留重复键）。
+     * 2026-12-17（A4/C）：旧实现返回 Map，遇到多个同名 ARTIST / PERFORMER 时后一个覆盖前一个，
+     * 写回歌词就永久丢掉其它值；写路径改用本入口做条目级保留与 LYRICS 替换。
+     */
+    fun parseVorbisCommentEntries(block: FlacBlock): List<Pair<String, String>> {
         val d = block.data
         var p = 0
         // Vorbis Comment 的整数是**小端**（Xiph 规范：little-endian）。
-        //
-        // 早期这里按大端读，把 vendor 长度 32（字节 20 00 00 00）解析成
-        // 536870912，指针直接飞出块尾 —— 真机报错：
-        //
-        //     FLAC 元数据写入失败：Index 536870916 out of bounds for length 116
-        //
-        // 于是所有「已有 VORBIS_COMMENT 的 FLAC」都写不进去（封面/歌词都失败）。
+        // 早期这里按大端读，把 vendor 长度 32（字节 20 00 00 00）解析成 536870912，指针飞出块尾。
         fun i32(): Int {
             if (p + 4 > d.size) throw IllegalArgumentException("Vorbis Comment 截断 @$p/${d.size}")
             val v = (d[p].toInt() and 0xFF) or
@@ -110,17 +150,26 @@ internal object FlacTagReader {
             return v
         }
         val vendorLen = i32()
+        if (vendorLen < 0 || p + vendorLen > d.size) return emptyList()
         p += vendorLen
         val count = i32()
-        val out = LinkedHashMap<String, String>()
+        if (count < 0) return emptyList()
+        val out = ArrayList<Pair<String, String>>(minOf(count, 10_000))
         repeat(count) {
             val len = i32()
-            if (p + len > d.size) return out
+            if (len < 0 || p + len > d.size) return out
             val entry = String(d, p, len, Charsets.UTF_8)
             p += len
             val idx = entry.indexOf('=')
-            if (idx > 0) out[entry.substring(0, idx).uppercase()] = entry.substring(idx + 1)
+            if (idx > 0) out.add(entry.substring(0, idx) to entry.substring(idx + 1))
         }
+        return out
+    }
+
+    /** VORBIS_COMMENT 块 → 字段表（键统一大写；同名多值按旧契约后者生效，仅展示/查询用）。 */
+    fun parseVorbisComment(block: FlacBlock): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in parseVorbisCommentEntries(block)) out[k.uppercase()] = v
         return out
     }
 }
@@ -193,9 +242,9 @@ object FlacTagWriter {
 
             // ---- 幂等判定（在锁里读：等先到的线程写完之后，文件已是最新状态）
             val (needPicture, needLyrics) = whatIsMissing(blocks, picture, lyrics)
-            val existingVc = blocks.firstOrNull { it.type == TYPE_VORBIS_COMMENT }
-                ?.let { FlacTagReader.parseVorbisComment(it) }
-                ?: emptyMap()
+            val existingEntries = blocks.firstOrNull { it.type == TYPE_VORBIS_COMMENT }
+                ?.let { FlacTagReader.parseVorbisCommentEntries(it) }
+                ?: emptyList()
             if (!needPicture && !needLyrics) return true
 
             // ---- 重建块链：替换已有的 VC/PICTURE，缺失的补到末尾
@@ -205,11 +254,16 @@ object FlacTagWriter {
             for (b in blocks) {
                 when (b.type) {
                     TYPE_VORBIS_COMMENT -> {
-                        val merged = existingVc.toMutableMap()
-                        if (lyrics != null) merged["LYRICS"] = lyrics
-                        newBlocks.add(NewBlock(TYPE_VORBIS_COMMENT, buildVorbisComment(merged)))
+                        // 2026-12-17（A4/C）：条目级写回，只替换/追加 LYRICS；其它键（含重复 ARTIST）原样保留。
+                        if (lyrics == null) {
+                            newBlocks.add(NewBlock(TYPE_VORBIS_COMMENT, b.data))
+                        } else {
+                            val merged = existingEntries.filterNot { it.first.equals("LYRICS", ignoreCase = true) } + ("LYRICS" to lyrics)
+                            newBlocks.add(NewBlock(TYPE_VORBIS_COMMENT, buildVorbisCommentEntries(merged)))
+                        }
                         vcDone = true
                     }
+
                     // 已有封面且本次不更新 → 原样保留（幂等）
                     TYPE_PICTURE -> newBlocks.add(NewBlock(TYPE_PICTURE, b.data))
                     else -> newBlocks.add(NewBlock(b.type, b.data))
@@ -219,7 +273,7 @@ object FlacTagWriter {
                 newBlocks.add(NewBlock(TYPE_PICTURE, buildPicture(picture, mime ?: "image/jpeg")))
             }
             if (needLyrics && !vcDone && lyrics != null) {
-                newBlocks.add(NewBlock(TYPE_VORBIS_COMMENT, buildVorbisComment(mapOf("LYRICS" to lyrics))))
+                newBlocks.add(NewBlock(TYPE_VORBIS_COMMENT, buildVorbisCommentEntries(listOf("LYRICS" to lyrics))))
             }
 
             // ---- 流式写临时文件：magic + 块链 + 原样音频
@@ -298,7 +352,7 @@ object FlacTagWriter {
     private fun whatIsMissing(blocks: List<FlacBlock>, picture: ByteArray?, lyrics: String?): Pair<Boolean, Boolean> {
         val hasPicture = blocks.any { it.type == TYPE_PICTURE }
         val existingLyrics = blocks.firstOrNull { it.type == TYPE_VORBIS_COMMENT }
-            ?.let { FlacTagReader.parseVorbisComment(it)["LYRICS"] }
+            ?.let { b -> FlacTagReader.parseVorbisCommentEntries(b).lastOrNull { it.first.equals("LYRICS", ignoreCase = true) }?.second }
         return (picture != null && !hasPicture) to (lyrics != null && existingLyrics != lyrics)
     }
 
@@ -333,9 +387,14 @@ object FlacTagWriter {
     }
 
     /** 构造 VORBIS_COMMENT 块数据（vendor 固定，字段键保持传入时的大小写）。 */
-    fun buildVorbisComment(fields: Map<String, String>): ByteArray {
+    fun buildVorbisComment(fields: Map<String, String>): ByteArray =
+        buildVorbisCommentEntries(fields.map { it.key to it.value })
+
+    /** 构造 VORBIS_COMMENT 块数据：条目列表保留重复键（多值 ARTIST 等）。 */
+    fun buildVorbisCommentEntries(fields: List<Pair<String, String>>): ByteArray {
         val vendor = VENDOR.toByteArray(Charsets.UTF_8)
         val entries = fields.map { (k, v) -> "$k=$v".toByteArray(Charsets.UTF_8) }
+
         val size = 4 + vendor.size + 4 + entries.sumOf { 4 + it.size }
         // **必须小端**（Xiph 规范）：ByteBuffer 默认是大端，
         // 早期漏了 order() 导致写出的块长度字段全错，其它软件/宿主读不了。

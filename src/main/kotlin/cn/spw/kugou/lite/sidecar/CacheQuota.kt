@@ -30,12 +30,22 @@ object CacheQuota {
      * @param keepNames 豁免文件名集合（如正在播放的音频、索引文件），不参与淘汰也不计入必删
      * @return 被删除的文件（按淘汰顺序）
      */
-    fun enforce(dir: File, limitBytes: Long, keepNames: Set<String> = emptySet()): List<File> {
+    fun enforce(
+        dir: File,
+        limitBytes: Long,
+        keepNames: Set<String> = emptySet(),
+        // 2026-12-17（A4/C）：封面目录的文件名来自「曲名 - 歌手」标签，与邻位音频文件名只差扩展名/
+        // 可选 `[音质]` 后缀。传入邻位音频主干集合（小写、去后缀）即可让邻位曲目的封面一起豁免。
+        keepStems: Set<String> = emptySet(),
+    ): List<File> {
         val files = dir.listFiles()?.filter { it.isFile } ?: return emptyList()
         var total = files.sumOf { it.length() }
         if (total <= limitBytes) return emptyList()
-        val removable = files.filter { it.name !in keepNames }
-        val keep = files.filter { it.name in keepNames }.sumOf { it.length() }
+        fun isKept(f: File): Boolean = f.name in keepNames ||
+            (keepStems.isNotEmpty() && coverStemKey(f.name) in keepStems)
+        val removable = files.filter { !isKept(it) }
+        val keep = files.filter(::isKept).sumOf { it.length() }
+
         val evictable = removable.sortedBy { it.lastModified() }
         val removed = mutableListOf<File>()
         for (f in evictable) {
@@ -49,8 +59,17 @@ object CacheQuota {
         return removed
     }
 
+    /** 封面文件名的比较用主干：小写、去掉扩展名与末尾 `[128]`/`[flac]` 音质后缀。 */
+    internal fun coverStemKey(fileName: String): String {
+        var s = fileName.substringBeforeLast('.').lowercase(Locale.ROOT)
+        val suffix = Regex("\\s*\\[[^\\]]+\\]\\s*$").find(s)
+        if (suffix != null) s = s.substring(0, suffix.range.first)
+        return s
+    }
+
     /**
-     * G7 三件套②（2026-11-29）：音频缓存专用 LRU 淘汰——音频与同主干的
+     * G7 三件套②（2026-11-29）：音频缓存专用 LRU 淘汰
+——音频与同主干的
      * `.lrc`/`.krc`/封面原子同生共死。
      *
      * ## 为什么不能用 [enforce] 直接管 audio-cache

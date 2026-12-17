@@ -1348,7 +1348,10 @@ object AudioCache {
             }
             StartupSweepDecision.SWEEP -> Unit
         }
-        val result = sweepLegacyCache(cacheDir, idx, migrateLock, protectedPaths.orEmpty(), AudioTags::readTitleArtist)
+        val result = sweepLegacyCache(
+            cacheDir, idx, migrateLock, protectedPaths.orEmpty(), AudioTags::readTitleArtist,
+            protectedPathsProvider = provider,
+        )
         if (result.touched) {
             Diag.info(
                 TAG,

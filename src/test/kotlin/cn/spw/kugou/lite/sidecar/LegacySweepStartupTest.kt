@@ -112,7 +112,28 @@ class LegacySweepStartupTest {
     }
 
     @Test
+    fun `长扫描期间宿主队列换了：每个文件改名之前重新读取保护名单`() {
+        val d = setUp()
+        val first = legacySong("A")
+        val second = legacySong("B")
+        var reads = 0
+        AudioCache.hostQueuePaths = {
+            reads++
+            // 首读是启动判定（空）；之后扫描到第二个文件时，B 已被新队列引用。
+            if (reads >= 3) setOf(normalizeCachePath(File(d, second))) else emptySet()
+        }
+        val r = AudioCache.runLegacySweep()
+        assertNotNull(r)
+        assertEquals(1, r.renamed, "A 不在保护名单，应改名")
+        assertEquals(1, r.protectedCount, "B 在最新保护名单里，必须保留旧名")
+        assertTrue(File(d, second).isFile, "B 仍被宿主队列引用，不能改名")
+        assertFalse(File(d, first).exists(), "A 已收编改名")
+        assertTrue(reads >= 3, "扫描每个文件之前都要重读名单，实际读取 $reads 次")
+    }
+
+    @Test
     fun `启动首轮_队列出现了就按它的名单扫`() {
+
         val d = setUp()
         val name = legacySong()
         AudioCache.hostQueuePaths = { setOf(normalizeCachePath(File(d, name))) }
