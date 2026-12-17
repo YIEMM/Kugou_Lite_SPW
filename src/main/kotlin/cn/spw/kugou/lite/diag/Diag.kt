@@ -124,11 +124,16 @@ object Diag {
         if (t != null) write("ERROR", "[$tag] ${t.stackTraceToString()}")
     }
 
+    /** 仅测试：替换出口脱敏函数，用来验证脱敏自己抛异常时的兜底不会泄露原文。生产保持 null。 */
+    @Volatile
+    internal var redactForTest: ((String) -> String)? = null
+
     private fun write(level: String, msg: String) {
         // 出口兜底脱敏（见 redact）。脱敏自己出错时也不能把原文放出去 —— 会把脱敏搞挂的
         // 那一条，多半正是带着畸形数据的上游回复；日志出口又不能抛，所以整条换成占位。
-        val safe = runCatching { redact(msg) }
+        val safe = runCatching { redactForTest?.invoke(msg) ?: redact(msg) }
             .getOrElse { "<这条日志脱敏失败，整条不落盘：${it.javaClass.simpleName}>" }
+
         val line = "${LocalDateTime.now().format(FMT)} [$level] $safe"
         runCatching { println("[KUGOU-LITE] $safe") }
         runCatching { logFile.appendText(line + "\n") }
@@ -169,7 +174,7 @@ object Diag {
      * 规则写错本身由 DiagRedactTest 拦在构建期，不靠这里静默兜底。
      * （2026-12-13 写 JSON 那条时就真错过一次：Java 的字符类里 `[` 必须转义。）
      */
-    private fun patternOrNull(source: String): Regex? = runCatching { Regex(source) }.getOrNull()
+    internal fun patternOrNull(source: String): Regex? = runCatching { Regex(source) }.getOrNull()
 
     /**
      * 日志出口的兜底脱敏：认得出的凭证一律抹成 `***`，其余一字不动。
