@@ -45,6 +45,11 @@ const CSCC_APPKEY: &str = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";
 const QRYDID_SALT: &str = "pbKC7zn{4U*ydo2M1Rir";
 /// CSCC 上游主机。
 const CSCC_HOST: &str = "http://d.kugou.com";
+/// `/v2/post` 单段请求超时（秒）。
+/// 2026-12-17：原 10 秒在真机日志里反复 `stage=/v2/post … timed out reading response`，
+/// 放宽到 20 秒（与其它 CSCC 段 / 全局 Agent 默认一致），Kotlin 上报读超时同步放宽到 35 秒。
+const CSCC_POST_TIMEOUT_SECS: u64 = 20;
+
 /// 会话有效期（JS 30 分钟）。
 const SESSION_TTL_SECS: u64 = 30 * 60;
 /// 会话缓存容量上限（JS 256，超限淘汰最旧一条）。
@@ -574,7 +579,7 @@ pub fn handle_listen_report(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, Modu
         .bytes_body(encrypted.clone())
         .clear_default_params(true)
         .not_signature(true)
-        .timeout_secs(10);
+        .timeout_secs(CSCC_POST_TIMEOUT_SECS);
     opts.headers.insert("Content-Type".to_string(), "application/octet-stream".to_string());
     opts.headers.insert("KG-Rec".to_string(), "1".to_string());
     // G15 深度排查：/v2/post 同样必须带认证 Cookie（上游 request 层对每一段都发）。
@@ -1107,5 +1112,11 @@ mod tests {
         assert!(pick_mid(&missing).is_empty());
         assert!(!is_uuid32(&pick_uuid(&missing)));
     }
-}
 
+    /// 真机 2026-12-16：`/user/listen/report` 返回 502 `stage=/v2/post … timed out reading response`。
+    /// `/v2/post` 单段超时从 10 秒放宽到 20 秒，不得回退到比其它 CSCC 段更短。
+    #[test]
+    fn cscc_post_timeout_not_shorter_than_other_stages() {
+        assert!(CSCC_POST_TIMEOUT_SECS >= 20, "上报 post 段超时至少 20 秒，实际 {}", CSCC_POST_TIMEOUT_SECS);
+    }
+}

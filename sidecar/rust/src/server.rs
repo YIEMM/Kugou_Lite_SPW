@@ -369,6 +369,15 @@ struct Req {
     headers: std::collections::HashMap<String, String>,
 }
 
+/// apicache 只允许幂等读取（GET/HEAD）进入。
+///
+/// 2026-12-17：线上/审计发现 120 秒缓存按 host+url 命中，不含 HTTP 方法与请求体；
+/// POST 写请求若漏带 x-apicache-bypass 会读到旧响应，甚至被缓存 120 秒。
+/// Kotlin 侧写请求已补 header，这里在服务端兜底：非 GET/HEAD 一律绕过读写。
+fn method_uses_cache(method: &Method) -> bool {
+    matches!(method, Method::Get | Method::Head)
+}
+
 fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
     let method = request.method().clone();
     let url = request.url().to_string();
@@ -517,7 +526,8 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
         .map(|h| h.split(':').next().unwrap_or(h).to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let cache_key = format!("{}{}", hostname, url);
-    let bypass = headers.get("x-apicache-bypass").is_some()
+    let bypass = !method_uses_cache(&method)
+        || headers.get("x-apicache-bypass").is_some()
         || headers.get("x-apicache-force-fetch").is_some()
         // 登录轮询端点：响应就是「此刻的扫码状态」，缓存 120s 会让前端每轮都
         // 拿到同一个旧状态（实测酷狗/微信/QQ 三条链路都有此问题）。客户端虽然
@@ -1051,7 +1061,20 @@ mod request_capacity_tests {
     }
 
     #[test]
+    fn apicache_only_serves_get_and_head() {
+        // 2026-12-17：非 GET/HEAD（写请求）不能命中也不能写入 apicache；
+        // 即使调用方漏带 x-apicache-bypass 也由服务端兜底。
+        assert!(method_uses_cache(&Method::Get));
+        assert!(method_uses_cache(&Method::Head));
+        assert!(!method_uses_cache(&Method::Post));
+        assert!(!method_uses_cache(&Method::Put));
+        assert!(!method_uses_cache(&Method::Delete));
+        assert!(!method_uses_cache(&Method::Patch));
+    }
+
+    #[test]
     fn declared_oversized_request_is_rejected_before_body_read() {
+
         let headers = HashMap::from([("content-length".to_string(), "5".to_string())]);
         assert!(body_exceeds_declared_limit(&headers, 4));
         assert!(!body_exceeds_declared_limit(&headers, 5));

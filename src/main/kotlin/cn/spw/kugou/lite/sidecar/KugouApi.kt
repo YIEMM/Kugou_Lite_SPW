@@ -406,11 +406,14 @@ object KugouApi {
     fun lyricByHash(hash: String, title: String = "", singer: String = ""): String? {
         if (hash.isBlank()) return null
         val best = searchLyric(hash).firstOrNull() ?: return null
+        // 2026-12-17（P4/L）：上游对纯音乐/无填词的歌会回没有时间戳的提示文本或报错体。
+        // 它们不是歌词：不交给调用方，也就不会被 AudioCache 写进 .lrc / 音频标签（注册表 L1 已拒收，这里堵住落盘）。
         // 先试 KRC（逐字）
-        lyric(best, fmt = "krc")?.takeIf { it.isNotBlank() }?.let { return it }
-        // 退回 LRC（逐行）
-        return lyric(best, fmt = "lrc")
+        lyric(best, fmt = "krc")?.takeIf { KrcLyrics.isLyricText(it) }?.let { return it }
+        // 退回 LRC（逐行）；同样只收真正带时间戳的歌词文本
+        return lyric(best, fmt = "lrc")?.takeIf { KrcLyrics.isLyricText(it) }
     }
+
 
     /**
      * 取歌词用的 key：hash 优先，空白时退回 albumAudioId。
@@ -2203,8 +2206,12 @@ object KugouApi {
     /** 读超时的默认值（毫秒），见 [readTimeoutMs]。 */
     const val DEFAULT_READ_TIMEOUT_MS = 12_000L
 
-    /** 上报类请求（听歌上报 / 播放历史上传）专用的读超时，见 [reportReadTimeoutMs]。 */
-    const val REPORT_READ_TIMEOUT_MS = 22_000L
+    /**
+     * 上报类请求（听歌上报 / 播放历史上传）专用的读超时，见 [reportReadTimeoutMs]。
+     * 2026-12-17：边车 `/v2/post` 单段从 10 秒放宽到 20 秒；35 秒给「建会话已快速完成 + post 20 秒」留足余量。
+     */
+    const val REPORT_READ_TIMEOUT_MS = 35_000L
+
 
     /** [readTimeoutMs]：普通请求的读超时（毫秒）；单测调小以验证慢回包分支，不必真等十几秒。 */
     @Volatile
@@ -2218,7 +2225,7 @@ object KugouApi {
      * 这条请求该用多长的读超时（毫秒）。
      *
      * 上报类请求单独给（2026-12-13，CSCC）：边车处理 `/user/listen/report` 要先建会话，
-     * 两段各用全局 20 秒超时，`/v2/post` 是 10 秒；`/playhistory/upload` 是 20 秒。
+     * 三段各用 20 秒超时（`/v2/post` 2026-12-17 从 10 秒放宽）；`/playhistory/upload` 是 20 秒。
      * 普通的 12 秒读超时比边车建会话一段的最长等待还短 —— 边车空闲后第一个上游请求卡住时，
      * Kotlin 12 秒就报 `Read timed out` 走人，边车还在替它等到 20 秒，调用方 2 秒后的重试
      * 于是和上一发重叠在同一把会话上。这两条上报跑在专用单线程上，等久一点不会卡到任何人，
@@ -2804,6 +2811,12 @@ object KugouApi {
         allowRefresh: Boolean = true,
         canRetry: Boolean = true,
     ): Any? {
+        // 2026-12-17：lastNeedsLogin / lastRiskControl 永远只描述「最近一次调用」。
+        // 旧实现只在 checkAuth 里更新它们：本轮若是 IOException / 边车未就绪 / 运行时异常，
+        // checkAuth 根本不会跑，上一轮留下的 true 就会被 streamUrl 当成「这次登录失效」，
+        // 跳过收藏页解锁轮（甚至在取流时多判一次失败）。每个请求入口先清零本轮标记。
+        lastNeedsLogin = false
+        lastRiskControl = false
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = SIDECAR_DOWN_ERROR
@@ -2812,6 +2825,7 @@ object KugouApi {
         }
         // 这条请求发出去时带的 token：回来若报登录失效，刷新逻辑据此认出「之后已被别人换过」
         val tokenSent = AuthStore.token
+
         val full = buildUrl(http, path, params, noCache)
 
         var conn: HttpURLConnection? = null
@@ -2939,6 +2953,9 @@ object KugouApi {
         body: Map<String, String>,
         allowRefresh: Boolean = true,
     ): Any? {
+        // 与 get() 同口径（2026-12-17）：每次调用先清零上一轮的登录/风控标记。
+        lastNeedsLogin = false
+        lastRiskControl = false
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = SIDECAR_DOWN_ERROR
@@ -2946,6 +2963,7 @@ object KugouApi {
             return null
         }
         val full = buildUrl(http, path, body, noCache = true)
+
         // 与 get() 同理：记下发出时的 token，供登录失效时的刷新逻辑比对
         val tokenSent = AuthStore.token
 

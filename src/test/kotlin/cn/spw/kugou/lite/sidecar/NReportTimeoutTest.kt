@@ -53,6 +53,7 @@ class NReportTimeoutTest {
     @Test
     fun `上报类请求的读超时覆盖边车建会话一段的最长等待`() {
         assertTrue(KugouApi.readTimeoutMsFor("/user/listen/report") >= 20_000L, "边车建会话一段最长等 20 秒，Kotlin 不能比它先放弃")
+        assertTrue(KugouApi.REPORT_READ_TIMEOUT_MS >= 35_000L, "2026-12-17：边车 /v2/post 放宽到 20 秒后，上报读超时要给足余量（35 秒）")
         assertTrue(KugouApi.readTimeoutMsFor("/playhistory/upload") >= 20_000L)
         assertEquals(KugouApi.DEFAULT_READ_TIMEOUT_MS, KugouApi.readTimeoutMsFor("/search"), "普通请求维持 12 秒")
         assertEquals(KugouApi.DEFAULT_READ_TIMEOUT_MS, KugouApi.readTimeoutMsFor("/song/url"))
