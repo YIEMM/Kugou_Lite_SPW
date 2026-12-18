@@ -738,7 +738,8 @@ object TrackWatcher {
                     Diag.info(TAG, "当前曲目非酷狗来源（$currentId），已清外部播放源")
                 }
             }
-            BufferIndicator.clear()
+            // 旧曲是非酷狗本地文件时也要保留正在点的新歌 pending；无点歌时才按原逻辑整表 clear。
+            BufferIndicator.onNonKugouCurrent()
             // 2026-12-17（P4，(f)）：切到本地文件/非酷狗曲目后，lastPolledId 不能还停在上一首酷狗歌上。
             // 否则再切回同一首时会被当成「上一轮就已经是当前曲目」，首轮可能残留上一项的进度被采信。
             clearSamplingOwner()

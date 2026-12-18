@@ -675,7 +675,7 @@ internal fun playSongsFromQueue(
     // 缓冲条从点击这一刻开始管这首歌：下面整段（取流 → 下载 → 建队）都发生在切歌监听
     // 启动**之前**，不能靠轮询；各出口统一在 finally 里交回（end）。见 BufferIndicator.begin。
     val pickedTrackId = cn.spw.kugou.lite.sidecar.trackIdOf(song)
-    cn.spw.kugou.lite.host.BufferIndicator.begin(pickedTrackId)
+    cn.spw.kugou.lite.host.BufferIndicator.beginPicked(pickedTrackId)
     ApiExec.run({ result ->
         result.onFailure {
             Diag.warn("[page] 播放流程异常：${it.message}")

@@ -68,8 +68,13 @@ internal object BufferIndicator {
     @Volatile
     private var pendingTrackId: String? = null
 
+    /** [pendingTrackId] 是不是用户在界面点歌、但宿主还没切到的那一首（见 [beginPicked]）。 */
+    @Volatile
+    private var pendingIsPick = false
+
     @Volatile
     private var pendingSinceMs = 0L
+
 
     /** [end] 之后到这个时刻为止，轮询得出「不显示」也先不改（见 [poll]）。 */
     @Volatile
@@ -97,15 +102,34 @@ internal object BufferIndicator {
      *
      * 过了宽限期还在准备，就显示「等待」—— 取流慢、还没开始下载时也要看得到。
      */
-    fun begin(trackId: String) {
+    fun begin(trackId: String) = beginInternal(trackId, picked = false)
+
+    /**
+     * 2026-12-17：界面点歌开始时调用（[cn.spw.kugou.lite.ui.BrowsePages]）。
+     *
+     * 与 [begin] 的区别：点歌时旧曲的切歌监听线程还在跑，它的下一次 poll(旧曲) 不应该把
+     * 新点歌的 pending 当成「上一首遗留」结束掉；旧曲若是本地文件，非酷狗早退分支的整表 clear
+     * 也不能清掉这里已经显示的下载进度。此标记一直保持到这次点歌流程 finally 里 end(pickedId)。
+     */
+    fun beginPicked(trackId: String) = beginInternal(trackId, picked = true)
+
+    private fun beginInternal(trackId: String, picked: Boolean) {
         pendingTrackId = trackId
+        pendingIsPick = picked
         pendingSinceMs = System.currentTimeMillis()
         holdUntilMs = 0L
         runCatching {
             timer.schedule({
-                if (pendingTrackId == trackId) publish(BufferShow.Waiting)
+                // 仍处于这次「等待」才推 Waiting；已有下载百分比时别退回等待态
+                if (pendingTrackId == trackId && show.value == BufferShow.None) publish(BufferShow.Waiting)
             }, SHOW_AFTER_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
         }.onFailure { Diag.warn("[$TAG] 定时器调度失败：" + (it.message ?: it.javaClass.simpleName)) }
+    }
+
+    /** 旧曲监听读到非酷狗曲目时调用：用户正在点的新歌不能因旧曲本地文件被清掉。 */
+    fun onNonKugouCurrent() {
+        if (pendingIsPick && pendingTrackId != null) return
+        clear()
     }
 
     /**
@@ -152,6 +176,7 @@ internal object BufferIndicator {
         }
         if (pendingTrackId == trackId) {
             pendingTrackId = null
+            pendingIsPick = false
             // 建队刚完成时宿主还在加载，轮询会因「距切歌不足宽限期」得出不显示；
             // 再保留一个宽限期，等轮询自己判定出「还没播 → 等待」，中间就不会闪断
             holdUntilMs = System.currentTimeMillis() + SHOW_AFTER_MS
@@ -178,8 +203,13 @@ internal object BufferIndicator {
 
     /** 切歌监听线程：每轮轮询。 */
     fun poll(trackId: String, sinceSwitchMs: Long, isPlaying: Boolean?, positionMs: Long?) {
+        // 2026-12-17：用户点歌后宿主还没切过去时，旧曲监听线程的 poll(旧曲) 仍会按周期进来。
+        // 此时 pending 指向的是「未来要播的新曲」，既不能 end（会清掉宽限期起点导致下载进度永远 -1ms），
+        // 也不能继续用旧曲的检测结果 publish(None) 把新曲刚显示出来的百分比覆盖掉。
+        if (pendingIsPick && pendingTrackId != null && pendingTrackId != trackId) return
         if (pendingTrackId != null && pendingTrackId != trackId) end(pendingTrackId!!)
         val real = runCatching { detector.onPoll(trackId, sinceSwitchMs, isPlaying, positionMs) }
+
             .getOrDefault(BufferShow.None)
         if (real == BufferShow.None && show.value != BufferShow.None &&
             System.currentTimeMillis() < holdUntilMs
@@ -247,6 +277,8 @@ internal object BufferIndicator {
     /** 监听停止 / 当前不是酷狗的歌。 */
     fun clear() {
         pendingTrackId = null
+        pendingIsPick = false
+        pendingSinceMs = 0L
         holdUntilMs = 0L
         completionFrameTrackId = null
         downloadShownTrackId = null
