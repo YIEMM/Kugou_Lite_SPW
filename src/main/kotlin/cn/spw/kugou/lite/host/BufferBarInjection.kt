@@ -11,7 +11,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import cn.spw.kugou.lite.ui.BufferCapsule
+import cn.spw.kugou.lite.ui.CAPSULE_ENTER_MS
+import cn.spw.kugou.lite.ui.CAPSULE_EXIT_MS
+import cn.spw.kugou.lite.ui.capsulePresenceAlpha
+import cn.spw.kugou.lite.ui.capsulePresenceOffsetRatio
+import cn.spw.kugou.lite.ui.capsulePresenceScale
+
 import cn.spw.kugou.lite.ui.CAPSULE_HEIGHT
 import cn.spw.kugou.lite.ui.CAPSULE_WIDTH
 import cn.spw.kugou.lite.diag.Diag
@@ -371,6 +388,9 @@ internal object BufferBarInjection {
         MiniPlayerGlass.reset()
     }
 
+    /** 出现时从下方上浮的像素高度（dp 的数值；实际绘制在 graphicsLayer 里换算为 px）。 */
+    private const val CAPSULE_RISE_DP = 8f
+
     private class Hook(private val original: Method) : ComposableHook() {
         private val drewOnce = AtomicBoolean(false)
 
@@ -379,17 +399,41 @@ internal object BufferBarInjection {
             // 宿主没显式传 Modifier 时这里是 null；组件的默认值就是 Modifier 本身
             val modifier = call.arguments.getOrNull(0) as? Modifier ?: Modifier
             val composer = currentComposer
+            val incoming = BufferIndicator.show.value
+            // 2026-12-18：出现/消失动画。show 变成 None 后不能立刻移除子树——保留最后一次内容，
+            // 等退场动画（180ms）放完再移除；等待与下载百分比之间切换时 incoming 仍非 None，
+            // visible 不变所以 LaunchedEffect 不重启，不会重播进场动画。
+            var retained by remember { mutableStateOf<BufferShow>(BufferShow.None) }
+            val visible = incoming != BufferShow.None
+            // 不进组合期写状态：进场首帧直接显示 incoming，同时记下最后一份非空内容供退场继续画。
+            SideEffect { if (incoming != BufferShow.None) retained = incoming }
+            val presence = remember { Animatable(0f) }
+            LaunchedEffect(visible) {
+                if (visible) {
+                    presence.animateTo(1f, tween(CAPSULE_ENTER_MS.toInt(), easing = FastOutSlowInEasing))
+                } else {
+                    presence.animateTo(0f, tween(CAPSULE_EXIT_MS.toInt(), easing = LinearOutSlowInEasing))
+                }
+            }
+            val risePx = with(LocalDensity.current) { CAPSULE_RISE_DP.dp.toPx() }
             Box(modifier.fillMaxWidth()) {
                 // 掩码传 0：实参已经给全了，宿主不需要再读任何默认值
                 original.invoke(null, Modifier, composer, 0, 0)
-                val show = BufferIndicator.show.value
-                if (show != BufferShow.None) {
+                val p = presence.value
+                val display = if (visible) incoming else retained
+                if (display != BufferShow.None && (visible || p > 0f)) {
                     BufferCapsule(
-                        show = show,
+                        show = display,
                         modifier = Modifier
                             .requiredSize(CAPSULE_WIDTH, CAPSULE_HEIGHT)
                             .align(Alignment.TopEnd)
-                            .offset(x = CAPSULE_OFFSET_X, y = CAPSULE_OFFSET_Y),
+                            .offset(x = CAPSULE_OFFSET_X, y = CAPSULE_OFFSET_Y)
+                            .graphicsLayer {
+                                alpha = capsulePresenceAlpha(p)
+                                scaleX = capsulePresenceScale(p)
+                                scaleY = capsulePresenceScale(p)
+                                translationY = capsulePresenceOffsetRatio(p) * risePx
+                            },
                     )
                 }
             }

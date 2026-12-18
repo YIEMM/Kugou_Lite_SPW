@@ -45,6 +45,35 @@ internal fun capsuleDotLift(tMs: Long, index: Int): Float {
 /** 百分比文字：四舍五入到整数。 */
 internal fun capsulePercent(fraction: Float): Int = (fraction.coerceIn(0f, 1f) * 100f).roundToInt()
 
+// ------------------------------------------------ 出现 / 消失动画（2026-12-18）
+
+/** 出现时长：240ms（够看出淡入+上浮，又不拖慢 0% 下载进度）。 */
+internal const val CAPSULE_ENTER_MS = 240L
+/** 消失时长：280ms；给退场淡出+下沉足够可见的时间（真机 15fps 截帧也能抓到中间帧）。 */
+internal const val CAPSULE_EXIT_MS = 280L
+
+/** 出现进度 0→1：ease-out cubic（先快后慢），越界钳制。 */
+internal fun capsuleEnterProgress(elapsedMs: Long): Float {
+    val t = elapsedMs.coerceIn(0L, CAPSULE_ENTER_MS).toFloat() / CAPSULE_ENTER_MS
+    val inv = 1f - t
+    return 1f - inv * inv * inv
+}
+
+/** 退场进度 1→0：ease-in（先慢后快），越界钳制。与出现曲线共用同一组展示函数，退场即反向播放。 */
+internal fun capsuleExitProgress(elapsedMs: Long): Float {
+    val t = elapsedMs.coerceIn(0L, CAPSULE_EXIT_MS).toFloat() / CAPSULE_EXIT_MS
+    return 1f - t * t
+}
+
+/** 展示进度 → 透明度（0..1）。 */
+internal fun capsulePresenceAlpha(progress: Float): Float = progress.coerceIn(0f, 1f)
+
+/** 展示进度 → 轻微缩放（0.92→1）：出现时由小放大，消失时缩小淡出。 */
+internal fun capsulePresenceScale(progress: Float): Float = 0.92f + 0.08f * progress.coerceIn(0f, 1f)
+
+/** 展示进度 → 位移比例（1→0）：出现时从下方 8dp 上浮到位，消失时下沉淡出。 */
+internal fun capsulePresenceOffsetRatio(progress: Float): Float = 1f - progress.coerceIn(0f, 1f)
+
 private fun phase(tMs: Long, periodMs: Long): Float = ((tMs % periodMs + periodMs) % periodMs) / periodMs.toFloat()
 
 private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t.coerceIn(0f, 1f)

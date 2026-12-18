@@ -84,4 +84,57 @@ class CapsuleMotionTest {
         assertEquals(100, capsulePercent(1.4f))
         assertEquals(0, capsulePercent(-0.2f))
     }
+
+    // ------------------------------------------------ 出现 / 消失动画（2026-12-18）
+
+    @Test
+    fun `出现进度 ease-out 从 0 到 1 并在时长后停住`() {
+        assertEquals(0f, capsuleEnterProgress(0L))
+        assertClose(0.875f, capsuleEnterProgress(CAPSULE_ENTER_MS / 2), 0.002f)
+        assertEquals(1f, capsuleEnterProgress(CAPSULE_ENTER_MS))
+        assertEquals(0f, capsuleEnterProgress(-50L))
+        assertEquals(1f, capsuleEnterProgress(99_999L))
+        var prev = -1f
+        for (t in 0L..CAPSULE_ENTER_MS step 10L) {
+            val v = capsuleEnterProgress(t)
+            assertTrue(v >= prev, "进场进度必须单调不减 t=$t v=$v prev=$prev")
+            prev = v
+        }
+    }
+
+    @Test
+    fun `退场进度 ease-in 从 1 到 0 并在时长后归零`() {
+        assertEquals(1f, capsuleExitProgress(0L))
+        assertClose(0.75f, capsuleExitProgress(CAPSULE_EXIT_MS / 2), 0.002f)
+        assertEquals(0f, capsuleExitProgress(CAPSULE_EXIT_MS))
+        assertEquals(1f, capsuleExitProgress(-50L))
+        assertEquals(0f, capsuleExitProgress(99_999L))
+        var prev = 2f
+        for (t in 0L..CAPSULE_EXIT_MS step 10L) {
+            val v = capsuleExitProgress(t)
+            assertTrue(v <= prev, "退场进度必须单调不增 t=$t v=$v prev=$prev")
+            prev = v
+        }
+    }
+
+    @Test
+    fun `出现消失的透明度 缩放与位移比例`() {
+        assertEquals(0f, capsulePresenceAlpha(0f))
+        assertEquals(1f, capsulePresenceAlpha(1f))
+        assertEquals(0f, capsulePresenceAlpha(-0.3f))
+        assertEquals(1f, capsulePresenceAlpha(2f))
+        assertClose(0.92f, capsulePresenceScale(0f), 1e-5f)
+        assertClose(1f, capsulePresenceScale(1f), 1e-5f)
+        assertClose(0.96f, capsulePresenceScale(0.5f), 1e-5f)
+        assertClose(1f, capsulePresenceOffsetRatio(0f), 1e-5f)
+        assertClose(0f, capsulePresenceOffsetRatio(1f), 1e-5f)
+        assertClose(0.25f, capsulePresenceOffsetRatio(0.75f), 1e-5f)
+    }
+
+    @Test
+    fun `进出场时长在可见区间且退场足够看清`() {
+        assertTrue(CAPSULE_ENTER_MS in 160L..300L)
+        assertTrue(CAPSULE_EXIT_MS in 180L..360L)
+    }
+
 }
