@@ -595,3 +595,34 @@ R15 说明：第二轮之前没有专门的用例盯着 `ALWAYS_ON`（靠 `Buffe
   - 百分比态：`buffer-shots3-20261218/shot_008.png`（「加载中 14%」）、`shot_015.png`（「加载中 46%」）、`shot_018.png`（「加载中 55%」）。
   - 说明：CUA 单次 `getScreenshot` 约 4–10 秒抓不住 1–6 秒瞬态，所以瞬态截图用 Windows `CopyFromScreen` 对 SPW 窗口矩形连拍（只读）；输入/点击仍由 CUA 系统输入完成。
 - CUA 还完成了：点开酷狗「发现」页（私人FM/每日推荐/新歌速递/刷歌推荐/新碟上架正常）、设置页、搜索「情歌王 古巨基」结果页，以及多个未缓存点歌下载。结束时 SPW 在搜索页，当前队列为「劲金K歌」等，鼠标键盘已归还。未重新验证的实际真机交互项（断网、连续删歌单等）仍不在本次范围。
+
+---
+
+## 20. 缓存/缓冲进度条出现与消失动画（2026-12-18 晚）
+
+> 用户反馈：「无动画，出现与消失动画」。任务卡 v9 确认：只在既有 BufferCapsule 上增加进场/退场动画与回归验证，不改成常驻显示，不自动 push。
+
+### 20.1 实现
+
+- **根因/缺口**：`BufferBarInjection.Hook.Content` 只有 `if (show != None) BufferCapsule(...)`，`show` 一变成 None 子树立刻移除，退场没有时间；出现也是硬切。
+- `CapsuleMotion.kt` 增加纯动画参数：`CAPSULE_ENTER_MS=240`、`CAPSULE_EXIT_MS=280`；`capsuleEnterProgress` 为 ease-out cubic（1-(1-t)^3），`capsuleExitProgress` 为 ease-in（1-t²）；展示函数 `capsulePresenceAlpha(p)=p`、`capsulePresenceScale(p)=0.92+0.08p`、`capsulePresenceOffsetRatio(p)=1-p`（全部越界钳制）。
+- `BufferBarInjection.Hook.Content`：`retained`（`mutableStateOf<BufferShow>`）用 `SideEffect` 记住最后一份非空内容；`presence = remember { Animatable(0f) }`，`LaunchedEffect(visible)` 仅在 `visible`（incoming != None）变化时 `animateTo(1f, tween(240ms, FastOutSlowInEasing))` / `animateTo(0f, tween(280ms, LinearOutSlowInEasing))`。展示时 `display = if (visible) incoming else retained`，`visible || p>0` 期间保留 `BufferCapsule`，所以退场 280ms 仍继续画最后内容（含 100% 终帧）。
+- 通过 `Modifier.graphicsLayer` 应用 `alpha=capsulePresenceAlpha(p)`、`scaleX/scaleY=capsulePresenceScale(p)`、`translationY=capsulePresenceOffsetRatio(p) * 8dp`：出现为淡入 + 由小放大 + 从下方 8dp 上浮到位；消失为淡出 + 缩小 + 下沉 8dp。`Waiting ↔ Downloading` 切换时 `visible` 不变，`LaunchedEffect` 不重启——不会在等待转百分比时重播进场；`BufferCapsule` 内部呼吸/光带/百分比平滑插值保持不变。
+- **时长调整**：首版 220ms/180ms 在真机 15fps 截帧下退场中间帧恰好落在帧间隙（`f_254 == f_255` 哈希相同、随后直接空白）；调到 240ms/280ms 后真机 30fps 截帧清楚看到多帧淡出。调整只改 `CapsuleMotion.kt` 两个常量与测试断言，未改状态机/文字/进度数值。
+
+### 20.2 自动化测试与产物
+
+- `CapsuleMotionTest` 新增 4 项：出现进度 ease-out 边界/中点 0.875/单调/钳制；退场进度 ease-in 边界/中点 0.75/单调/钳制；透明度/缩放/位移比例（0→1、0.92→1、1→0）；进出场时长区间（进场 240ms、退场 280ms）。先写红（函数未实现）→ 实现后绿。
+- 定向：`CapsuleMotionTest` + `BufferCapsuleEdgeTest` + `BufferAlwaysOnGuardTest` + `BufferIndicatorPickRaceTest` → `BUILD SUCCESSFUL in 50s`（`r10-anim-test2.log`）。
+- **全量 Gradle**：`./gradlew.bat test plugin --console=plain` → `BUILD SUCCESSFUL in 2m 59s`，日志 `.dsh-import-tmp/bugfix4/logs/r10-full2.log`；`build/test-results/test` 共 **250 个测试类 / 1854 项 / 0 失败 / 0 错误 / 0 跳过**（较 §19 +4 项，均在 `CapsuleMotionTest`）。
+- **最终产物**：`build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod` 5,532,211 字节，sha256 **730E60D3B01E02659F7735924F12C5B092A7CDE269FC68094AB11BC5078D3EA7**。
+
+### 20.3 真机验证（R2 安装 + CUA 系统输入 + 高频小区域截屏）
+
+- 首版安装哈希 `22337B0C…`（旧备份 `r10-backup`）→ 调整时长后的最终包哈希 `730E60D3…`（备份 `r10b-backup`），安装处哈希均与构建产物一致；R2 关闭→删旧解压目录→复制→启动。
+- **观察项（如实记录）**：两次 R2 安装之间/之后，宿主有一次异常恢复提示「上次运行异常结束——插件导致界面持续无响应…相关插件：io.github.gaboron.amllspw」；点确认后同一构建稳定运行，随后完成了全部点击/搜索/下载/截屏验证；`logs.txt` 无崩溃栈、kugou-lite.log 无 ERROR/Exception；该提示点名的 `io.github.gaboron.amllspw` 是独立 AMLL 插件，不是本插件 id（`cn.spw.kugou.lite`）。未再复现，先记录为宿主/AMLL 兼容性观察，不把它归功或归咎于本动画改动。
+- **真机搜索与点歌**：CUA 系统点击酷狗音乐侧栏 → 发现页 → 搜索「浮夸 陈奕迅」→ 点第 1 行「浮夸」（未缓存，FLAC 31.8MB）；后续又搜索/点「下一个远方」。
+- **最终包真机日志（21:40，`下一个远方`）**：`21:40:32.558 点歌「下一个远方」- …（1/8）` → `21:40:32.609 取流成功 请求=flac 实际=无损` → `33.240 下载进度 0%（已开始 677ms，宽限期内）` → `33.366 缓冲条：等待宿主起播` → `34.264 77%（已开始 1703ms，当前显示=Downloading→推给界面）` → `35.313 94%` → `36.733 下载完成，补推 100% 终帧…（400ms 后撤下）` → `37.137 缓冲条消失`。
+- **进场帧证据**（`.dsh-import-tmp/bugfix4/buffer-anim-shots2-20261218/`，170×80 小区域、约 30fps）：`f_0123.png`（21:40:33.883，几乎空白/极淡）→ `f_0126.png`（34.004，淡入中、较小、0%）→ `f_0128.png`（34.072，14%）→ `f_0133.png`（34.288，69%）文件大小 4085 → 10156 → 10708 → 11287 字节逐步接近完整；视觉上由小到大、由透明到实心。
+- **退场帧证据**（同目录，`缓冲条消失` 21:40:37.137 之后）：`f_0212.png`（37.268，完整「加载中 99%」）→ `f_0214.png`（37.356，半透明「加载中 100%」残影）→ `f_0216.png`（37.437，几乎不可见）→ `f_0218.png`（37.511，空白/透明）；文件大小 11788 → 11286 → 6982 → 5126 → 4557 → 3388 字节连续下降。此前 220/180ms 版本在 `buffer-anim-shots-20261218` 中也可看到进场残影 `f_075.png`（半透明）→ `f_077.png`（完整）。
+- 真机验证中 CUA 单次 `getScreenshot` 约 4–10 秒抓不到 220–280ms 的过渡帧，所以瞬态帧由 Windows `CopyFromScreen` 只读截取胶囊小区域（普通桌面截屏，不合成输入）；点击/输入仍全部由 CUA 系统输入完成。结束时 SPW 正常运行，鼠标键盘已归还。
