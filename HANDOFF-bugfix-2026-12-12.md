@@ -554,3 +554,44 @@ R15 说明：第二轮之前没有专门的用例盯着 `ALWAYS_ON`（靠 `Buffe
 - **产物**：`build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod` 5,526,552 字节，sha256 **499AF4E630B787009F1D098825FDA4EEEEBCFAEAB672F3959B700057E42FE571**；`src/main/resources/native/kugou_server.dll` 未变（`AB09C075…`）。代码/测试变更尚未提交（下一节提交）。
 - **R2 再次安装与启动**：备份当前旧安装到 `.dsh-import-tmp/bugfix4/r8-backup/` → `close_spw.ps1`（CloseMainWindow 3 秒内未退出，脚本 kill，日志无 `=== stop ===`；本轮关闭钩子因此未能在这次进程上实际验证，只经过单测 `ResettableExecutorsTest`）→ 删除旧解压目录 → 复制新 spmod（安装处哈希 `499AF4E6…` 与构建产物一致）→ `start_spw.ps1`：`LAUNCHED pid=15984`、`STARTED_OK ids=10712,15984`。日志偏移 `18,388,783` 之后的启动段：`13:23:21.171 === start ===`、`pluginVersion=0.3.0`、`spwVersion=1.20.0`、`13:23:21.470 === start 完成 ===`、`13:23:22.420 接管宿主恢复的队列：30 首，当前「黄土谣」地址可用，不重建`、`13:23:25.454 [native] 已加载桥接库 …kugou_bridge.dll`、`13:23:25.456 桥接初始化完成，上游 dll=…kugou_server.dll`、`13:23:25.482 [sidecar] 边车就绪 http://127.0.0.1:35115`、`13:23:26.249 切歌预取歌词完成「黄土谣」（7818 字符）`；该段日志扫描无 ERROR/Exception。
 - **真机边界**：本轮没有再次尝试 CUA 截图（上一轮 `APP_ACCESS_TIMED_OUT` 后按 skill 需用户先授权）；没有逐项走查 §16.3 的视觉/断网/快速连切场景，仍按 18.3 记为未真机覆盖。新增的 16 项自动化用例与既有关联回归在 18.1/18.2 已列明；其中 `SpectrumCaptureIntegrationTest` 仍为 PASSED。
+
+---
+
+## 19. 缓存/缓冲进度条不显示：即日热修（2026-12-18）
+
+> 用户反馈：「我的缓存条呢」，并确认所指为「播放时显示缓存进度或“等待/缓冲百分比”的那条」。任务卡 v8 确认范围为排查并修复、全量测试、R2 装机、CUA 真机验证；不自动 push。
+
+### 19.1 根因（真机日志 + 调用链）
+
+- **现场**：旧安装包（`499AF4E6…`）日志 14:20:18 点歌「夏天的风」、14:20:25 点歌「妄想感傷代償連盟」：`[buffer] 收到下载进度 0%「kugou-…」（已开始 -1ms，当前显示=None → 宽限期内，先不推）`；随后 58%/88% 同样 `-1ms` 全被压制，从未显示。
+- `BrowsePages` 点歌时先 `BufferIndicator.begin(pickedTrackId)`；此时**上一首的切歌监听线程仍在跑**。它的下一轮 `poll(旧曲)` 在 [BufferIndicator] 顶部执行 `if (pendingTrackId != null && pendingTrackId != trackId) end(pendingTrackId)`，把新点歌的 pending 当成「上一首遗留」结束并清掉宽限期起点。若旧曲是非酷狗本地文件，`pollOnce` 的非酷狗早退分支还会直接 `BufferIndicator.clear()` 再清一次。
+- 结果：`end(新曲)` 后 `pendingTrackId == null`，后续 `download()` 计算 `sinceBegin = -1ms`，`visible = switched || sinceBegin >= 800 || show != None` 恒为假（show 仍 None），整个下载期间一条百分比都推不到界面；`end()` 也因 `show` 不是 Downloading 而不补 100% 终帧。
+
+### 19.2 修复（TDD：先写红用例再改）
+
+- `BufferIndicator` 增加 `pendingIsPick`：点歌流程用新的 **`beginPicked(trackId)`**（`BrowsePages` 改为调用它），表示 pending 是「用户已点、宿主还没切过去的新曲」。
+- `poll(trackId)`：若 `pendingIsPick && pendingTrackId != null && pendingTrackId != trackId` 直接 return——旧曲监听既不能 `end` 新点歌，也不能用旧曲的检测结论 `publish(None)` 覆盖新曲已显示的百分比。普通 `begin()`（非点歌）的 pending 仍按旧契约被其它曲目 poll 结束。
+- 新增 `onNonKugouCurrent()`：旧曲监听读到本地/非酷狗曲时，若正在点歌（`pendingIsPick`）则保留 pending 与显示，否则保持旧行为 `clear()`；`TrackWatcher.pollOnce` 的非酷狗分支改调它。
+- `end()`/`clear()` 负责清 `pendingIsPick`；800ms 定时器改为仅在 `show.value == None` 时推 Waiting，不再把已显示的下载百分比覆盖回等待态。
+- 同步修正两处：`BrowsePages` 点歌入口 `BufferIndicator.begin` → `beginPicked`；`TrackWatcher` 非酷狗早退的 `BufferIndicator.clear()` → `onNonKugouCurrent()`。
+
+### 19.3 自动化测试
+
+- 新增 `src/test/kotlin/cn/spw/kugou/lite/host/BufferIndicatorPickRaceTest.kt` 3 项：① `beginPicked(新)` 后 `poll(旧)`，等 900ms 后 `download(新, 58%)` 必须显示 `Downloading(0.58)`；② `beginPicked(新)` + `download(新, 30%)` 已显示后，`onNonKugouCurrent()` 不得清掉；③ 普通 `begin(旧)` 仍会被另一个曲目的 `poll` 结束（保持旧契约）。首轮 2 项红、1 项测试前提修正后 3 项全绿。
+- 相关回归：`BufferDetectorTest`、`BufferIndicatorCompletionTest`、`BufferIndicatorPausedSwitchGuardTest`、`BufferIndicatorRestoredTest`、`BufferIndicatorPickRaceTest` 共 29 项全绿（`r9-buffer-green2.log` 及前次运行）。
+- **全量 Gradle**：`./gradlew.bat test plugin --console=plain` → `BUILD SUCCESSFUL in 2m 38s`，日志 `.dsh-import-tmp/bugfix4/logs/r9-full1.log`；`build/test-results/test` 共 **250 个测试类 / 1850 项 / 0 失败 / 0 错误 / 0 跳过**。
+- **产物**：`build/libs/plugin-cn.spw.kugou.lite-0.3.0.spmod` 5,526,778 字节，sha256 **869153E6512A11715C00F032EF8DB673F5E81EADCFC16F9A549FAAF102F1759B**。
+
+### 19.4 真机验证（2026-12-18 19:43–20:14，R2 安装 + CUA）
+
+- **安装**：旧安装备份 `.dsh-import-tmp/bugfix4/r9-backup/`；`close_spw.ps1` → `CLOSED_OK` → 删除旧解压目录 → 复制新 spmod（安装处哈希 `869153E6…` 与产物一致）→ `start_spw.ps1`：`LAUNCHED pid=18660`、`STARTED_OK ids=18192,18660`。日志起点 `18,425,138` 字节；`19:43:38.973 === start ===`、`19:43:44.711 [native] 已加载桥接库`、`19:43:45.096 [sidecar] 边车就绪 http://127.0.0.1:40457`、`19:43:51.772 [buffer-bar] 进度条 target=…MiniTimeSeekbar…`、`19:43:51.864 replaceComposable 注册成功`、`19:43:52.007 进度条组件已接管`；启动段无 ERROR/Exception。
+- **修复后的真实日志**（新包，点击未缓存歌曲）：
+  - `19:51:20.778 点歌「喜欢」` → `19:51:21.404 下载进度 0%（已开始 622ms，宽限期内）` → `19:51:21.583 缓冲条：等待宿主起播` → `19:51:26.244 下载完成，补推 100% 终帧` → `19:51:26.648 缓冲条消失`。
+  - `19:56:56.114 点歌「生」` → `19:56:56.666 0%（已开始 550ms）` → `19:56:56.918 等待宿主起播` → `19:56:58.293 补推 100% 终帧` → `19:56:58.696 消失`。
+  - `19:58:22.199 点歌「爱得太深」` → `19:58:23.001 等待宿主起播` → `19:58:23.728 28%（已开始 1525ms，当前显示=Downloading(0.272)→推给界面）` → `19:58:25.614 54%` → `19:58:26.762 90%` → `19:58:28.402 补推 100% 终帧` → `19:58:28.835 消失`。
+  - `20:13:19.168 取流成功「劲金K歌」请求=flac 实际=无损（86,696,765 字节）` → `20:13:19.614 0%（已开始 552ms）` → `20:13:19.866 等待宿主起播` → `20:13:20.704 14%（1640ms，Downloading(0.145)→推给界面）` → `29% → 34% → 45% → 53% → 62% → 72%` → `20:13:29.512 补推 100% 终帧` → `20:13:29.916 消失`。
+- **截屏证据**（桌面只读截屏脚本连续抓 SPW 窗口区域；CUA 系统点击触发；图在 `.dsh-import-tmp/bugfix4/`，临时目录）：
+  - 等待态：`buffer-shots2-20261218/shot_018.png`（20:09:25）底部播放栏悬浮胶囊「蓝点 + 加载中 …」；`shot_024.png`（20:09:27）胶囊消失。
+  - 百分比态：`buffer-shots3-20261218/shot_008.png`（「加载中 14%」）、`shot_015.png`（「加载中 46%」）、`shot_018.png`（「加载中 55%」）。
+  - 说明：CUA 单次 `getScreenshot` 约 4–10 秒抓不住 1–6 秒瞬态，所以瞬态截图用 Windows `CopyFromScreen` 对 SPW 窗口矩形连拍（只读）；输入/点击仍由 CUA 系统输入完成。
+- CUA 还完成了：点开酷狗「发现」页（私人FM/每日推荐/新歌速递/刷歌推荐/新碟上架正常）、设置页、搜索「情歌王 古巨基」结果页，以及多个未缓存点歌下载。结束时 SPW 在搜索页，当前队列为「劲金K歌」等，鼠标键盘已归还。未重新验证的实际真机交互项（断网、连续删歌单等）仍不在本次范围。
