@@ -48,9 +48,12 @@ import java.util.concurrent.ConcurrentHashMap
  * 2. 能解析的帧 + 新帧，按同一版本重新编码成一个干净的标签；
  * 3. 标签之后的音频原样接回去。
  *
- * 解析不了的版本（v2.2 及未知的 v2.x）**整个跳过、一个字节都不改**：
- * v2.2 的帧头是 3 字符帧名 + 3 字节帧长，拿 4 + 4 的格式去读只能得到乱码帧，
- * 重写等于把用户的标签抹掉。没有内嵌封面只是少一张图，标签没了是丢数据。
+ * **v2.2 是例外**（2026-12-19 起）：它的帧头是 3 字符帧名 + 3 字节帧长，没有 4 + 4 的格式可用。
+ * 需要写封面或歌词时，先把整个标签升到 v2.3（[upgradeV22ToV23]：帧名换 4 字符、PIC 换 APIC），
+ * 再走 v2.3 的写入路径；自带 PIC 的 v2.2 文件本来就算「已有封面」，不会被改写。
+ *
+ * 其余解析不了的版本（未知的 v2.x）**整个跳过、一个字节都不改**：拿 4 + 4 的格式去读只能
+ * 得到乱码帧，重写等于把用户的标签抹掉。没有内嵌封面只是少一张图，标签没了是丢数据。
  *
  * ## 写入方式：临时文件 + 整体替换（2026-12-13）
  *
@@ -129,8 +132,8 @@ object Id3CoverWriter {
      * @param audioFile 本地 mp3（或其他支持 ID3 的格式）
      * @param coverBytes 封面图片字节（JPEG / PNG）
      * @param mimeType 图片 MIME，如 `image/jpeg`
-     * @return 成功写入或已存在返回 true；标签版本不支持写入（v2.2 等）返回 false，
-     *         此时文件原样不动
+     * @return 成功写入或已存在返回 true；标签版本不支持写入（未知的 v2.x，或 v2.2 标签
+     *         带压缩标志升不了级）返回 false，此时文件原样不动
      */
     fun writeCover(audioFile: File, coverBytes: ByteArray, mimeType: String): Boolean {
         if (!audioFile.isFile || audioFile.length() == 0L) return false
@@ -180,7 +183,9 @@ object Id3CoverWriter {
                 logUnsupported(audioFile, header, "封面")
                 Plan.Done(false)
             } else {
-                val parsed = parse(raf, header)
+                // v2.2：先整标签升到 v2.3，再按 v2.3 的规矩往下走（见 upgradeV22ToV23）。
+                // 升不了（压缩标志等）就照旧放弃，原文件不动。
+                val parsed = upgraded(raf, header, audioFile) ?: return@use Plan.Done(false)
                 // 已有 APIC 就不重复写（避免每次播放都重写文件）
                 if (hasFrame(parsed, "APIC")) {
                     Plan.Done(true)
@@ -229,8 +234,9 @@ object Id3CoverWriter {
 
     private fun readable(header: Header): Boolean = header.majorVersion in 2..4
 
+    /** v2.2 也能写：先经 [upgradeV22ToV23] 升到 v2.3 再走 v2.3 的路径。 */
     private fun writable(header: Header): Boolean =
-        header.majorVersion == 3 || header.majorVersion == 4
+        header.majorVersion == 2 || header.majorVersion == 3 || header.majorVersion == 4
 
     private fun readHeader(raf: RandomAccessFile): Header? {
         if (raf.length() < 10) return null
@@ -578,6 +584,179 @@ object Id3CoverWriter {
         return frame
     }
 
+    /**
+     * 解析标签；源是 v2.2 时先把整标签升到 v2.3（[upgradeV22ToV23]），调用方按 v2.3 的规矩往下走。
+     *
+     * 只在**需要写**封面 / 歌词时才走到这里：`hasApicFrame` 把 v2.2 自带的 PIC 算作「已有封面」，
+     * 所以自带封面的 v2.2 文件永远不会被改写（幂等）。返回时句柄已经关了。
+     *
+     * @return v2.3 / v2.4 的解析结果；v2.2 标签升不了（带压缩标志、头损坏）时 null —— 调用方放弃，原文件不动
+     */
+    private fun upgraded(raf: RandomAccessFile, header: Header, audioFile: File): Parsed? {
+        if (header.majorVersion != 2) return parse(raf, header)
+        return try {
+            // 纯函数：输入是标签本身的字节（10 字节头 + 帧区 + 填充），与文件读写无关，便于单测
+            val region = ByteArray(10 + header.tagSize)
+            raf.seek(0)
+            raf.readFully(region)
+            // 音频起点按【原 v2.2 标签】算：升级会丢帧，新标签比原标签短，拿新标签的长度当起点
+            // 就会从原标签中间开始拷音频（帧头字节的 55 54 54… 混进音频开头）
+            parseTag(upgradeV22ToV23(region), audioStart = 10L + header.tagSize)
+        } catch (e: Exception) {
+            Diag.warn(TAG, "ID3v2.2 标签升不到 v2.3，放弃写入：${e.javaClass.simpleName}: ${e.message}（${audioFile.name}）")
+            null
+        }
+    }
+
+    /** 把一个已经成形的 v2.3 标签（[upgradeV22ToV23] 的产物）再解析成帧，供 buildTag 追加新帧。 */
+    private fun parseTag(tag: ByteArray, audioStart: Long): Parsed {
+        val head = Header(3, syncsafe(tag, 6), 0)
+        return Parsed(head, walk(tag.copyOfRange(10, tag.size), 3, 0), audioStart)
+    }
+
+    /**
+     * ID3v2.2 → ID3v2.3 的整标签升级（纯函数）。
+     *
+     * ## 为什么是「整标签升级」
+     *
+     * v2.2 的封面帧叫 `PIC`，帧头是 3 字符帧名 + 3 字节帧长。往 v2.2 文件里写封面只有两条路：
+     * 按 v2.2 的帧格式追加一个 PIC，或者「保留 v2.2 标签 + 另加一个 v2.3 标签」—— 后者文件里
+     * 会出现两个 ID3 头，宿主的 jaudiotagger 只读第一个，新写的等于没写。所以选整标签升级：
+     * 帧名按对照表换成 4 字符，帧体布局相同的原样保留，PIC 的「3 字符图片格式」换成 MIME。
+     *
+     * ## v2.2 标志位
+     *
+     * v2.2 只有 0x40（整标签压缩）这一个有定义的标志位，而且规范没给解压方法 → 抛
+     * [IllegalArgumentException]，调用方放弃、原文件不动。
+     *
+     * ## 丢弃的帧
+     *
+     * 对照表里没有的帧、数值字段宽度在两版之间变了的帧**丢弃并记一条 DEBUG**，
+     * 不抛异常、不中止 —— 少一帧比整首歌写不进封面强。
+     *
+     * @param bytes 标签字节：`ID3` + 版本(2) + 标志(1) + 大小(4, syncsafe) + 帧区 + 填充
+     * @return 合法的 v2.3 标签（10 字节头 + 帧，无填充）
+     * @throws IllegalArgumentException 入参不是 v2.2 标签，或带压缩标志
+     */
+    internal fun upgradeV22ToV23(bytes: ByteArray): ByteArray {
+        if (bytes.size < 10 || String(bytes, 0, 3, Charsets.ISO_8859_1) != "ID3" || (bytes[3].toInt() and 0xFF) != 2) {
+            throw IllegalArgumentException("不是 ID3v2.2 标签")
+        }
+        val flags = bytes[5].toInt() and 0xFF
+        // v2.2 的 0x40 是「整标签压缩」，规范没有定义解压方法
+        if (flags and 0x40 != 0) throw IllegalArgumentException("ID3v2.2 标签带压缩标志（0x40），无法升级")
+        val declared = syncsafe(bytes, 6)
+        // 以实际字节为准：声明长度超出输入的部分（截断的标签）不当成帧
+        val bodyEnd = minOf(10 + declared, bytes.size)
+        val out = ArrayList<Frame>()
+        var pos = 10
+        while (pos + 6 <= bodyEnd) {
+            if (bytes[pos] == 0.toByte()) break
+            if (!validId(bytes, pos, 3)) break
+            val id = String(bytes, pos, 3, Charsets.ISO_8859_1)
+            val size = be24(bytes, pos + 3)
+            val end = pos + 6 + size
+            if (end > bodyEnd) break
+            val frameBody = bytes.copyOfRange(pos + 6, end)
+            val mapped = when (id) {
+                "PIC" -> picToApic(frameBody)
+                // 帧体布局与 v2.3 不同、不能原样搬的：丢弃（见函数注释）
+                "BUF", "EQU", "ETC", "MLL", "STC", "REV", "CRM", "IPL", "POP" -> null
+                else -> V22_TO_V23[id]?.let { Frame(it, 0, 0, frameBody) }
+            }
+            if (mapped == null) {
+                Diag.debug(TAG, "ID3v2.2 → v2.3 升级：帧 $id 无法转换，已丢弃")
+            } else {
+                out += mapped
+            }
+            pos = end
+        }
+        return buildTag(Parsed(Header(3, 0, 0), out, 0L), out)
+    }
+
+    /**
+     * v2.2 的 PIC 帧体转成 v2.3 的 APIC 帧体。
+     *
+     * PIC：encoding(1) + 图片格式(3，如 "JPG") + 图片类型(1) + 描述 + 图片数据
+     * APIC：encoding(1) + MIME(0 结尾) + 图片类型(1) + 描述 + 图片数据
+     *
+     * 描述的终止符宽度取决于 encoding：ISO-8859-1 是 1 个 0，UTF-16 是 2 个 0，所以按对应步长去找。
+     * 按错步长找只会把切点挪到别的位置，而「描述 + 终止符 + 图片」是同一段字节原样重排，
+     * 输出逐字节相同（变异自检实测：这个变异不可杀）。步长只影响日志里字段的拆分，不影响产物。
+     *
+     * @return APIC 帧；帧体畸形（描述没有终止符）时 null（调用方丢弃该帧）
+     */
+    private fun picToApic(pic: ByteArray): Frame? {
+        // encoding(1) + 格式(3) + 类型(1) + 至少一个终止符
+        if (pic.size < 6) return null
+        val encoding = pic[0].toInt() and 0xFF
+        if (encoding != 0 && encoding != 1) return null
+        val format = String(pic, 1, 3, Charsets.ISO_8859_1)
+        val mime = when (format.uppercase()) {
+            "JPG" -> "image/jpeg"
+            "PNG" -> "image/png"
+            // 其他格式：规范写的是 3 字符的文件扩展名，直接拼成 MIME
+            else -> "image/" + format.lowercase()
+        }
+        var at = 5
+        val term = if (encoding == 1) 2 else 1
+        while (at + term <= pic.size) {
+            val zero = (0 until term).all { pic[at + it] == 0.toByte() }
+            if (zero) break
+            at += term;
+        }
+        if (at + term > pic.size) return null
+        val description = pic.copyOfRange(5, at)
+        // 描述后面的终止符原样带过去：宽度由同一个 encoding 决定，两版一致。
+        // 第一版漏算了它 —— 帧体少 1 字节而声明长度按「体长度」写，结果音频的第一字节被当成帧体读走。
+        val terminator = pic.copyOfRange(at, at + term)
+        val image = pic.copyOfRange(at + term, pic.size)
+        val mimeBytes = mime.toByteArray(Charsets.ISO_8859_1)
+        val body = ByteArray(1 + mimeBytes.size + 1 + 1 + description.size + terminator.size + image.size)
+        body[0] = encoding.toByte()
+        mimeBytes.copyInto(body, 1)
+        var p = 1 + mimeBytes.size
+        body[p++] = 0
+        body[p++] = pic[4]
+        description.copyInto(body, p)
+        p += description.size
+        terminator.copyInto(body, p)
+        p += terminator.size
+        image.copyInto(body, p)
+        return Frame("APIC", 0, 0, body)
+    }
+
+    /**
+     * v2.2 的 3 字符帧名 → v2.3 的 4 字符帧名。只列**帧体可以原样搬**的。
+     *
+     * 依据是实证而不是推测（2026-12-19）：对每个 v2.2 帧，用宿主自带的解析器
+     * （jaudiotagger 3.0.1）做它自己的转换 —— `new ID3v23Frame(ID3v22Frame)` —— 再比对帧体原始字节。
+     * 表里的帧宿主转换后帧体逐字节相同；URL 帧（WAF→WOAF 等）在 v2.2 里带 1 字节 encoding，
+     * 宿主转换时也保留，所以原样搬是对的。
+     *
+     * 不在表里的一律丢弃，各有各的原因：
+     * - BUF / RVA / ETC / MLL / STC / REV / EQU / CRA / SLT / CRM：宿主解析这些帧时直接抛异常；
+     * - POPM：v2.2 的播放次数是定长 4 字节、v2.3 是变长，宿主转换时会去掉前导 0，原样搬是错的；
+     * - IPLS：宿主转换时会在末尾补一个终止符，布局不同。
+     */
+    private val V22_TO_V23: Map<String, String> = mapOf(
+        "TT1" to "TIT1", "TT2" to "TIT2", "TT3" to "TIT3",
+        "TP1" to "TPE1", "TP2" to "TPE2", "TP3" to "TPE3", "TP4" to "TPE4",
+        "TAL" to "TALB", "TRK" to "TRCK", "TRC" to "TSRC", "TPA" to "TPOS",
+        "TPB" to "TPUB", "TCO" to "TCON", "TYE" to "TYER", "TCP" to "TCMP", "TPS" to "TSST",
+        "TDA" to "TDAT", "TOR" to "TORY", "TRD" to "TRDA", "TMT" to "TMED", "TIM" to "TIME",
+        "TFT" to "TFLT", "TBP" to "TBPM", "TCM" to "TCOM", "TCR" to "TCOP", "TXT" to "TEXT",
+        "TLA" to "TLAN", "TKE" to "TKEY", "TLE" to "TLEN", "TDY" to "TDLY", "TSI" to "TSIZ",
+        "TOA" to "TOPE", "TOF" to "TOFN", "TOL" to "TOLY", "TOT" to "TOAL",
+        "TSS" to "TSSE", "TEN" to "TENC", "TXX" to "TXXX", "GP1" to "GRP1",
+        "MVI" to "MVIN", "MVN" to "MVNM",
+        "TST" to "TSOT", "TSP" to "TSOP", "TSA" to "TSOA", "TS2" to "TSO2", "TSC" to "TSOC",
+        "COM" to "COMM", "ULT" to "USLT", "CNT" to "PCNT",
+        "GEO" to "GEOB", "UFI" to "UFID", "MCI" to "MCDI", "LNK" to "LINK", "CRA" to "AENC", "RVA" to "RVAD",
+        "WAF" to "WOAF", "WAR" to "WOAR", "WAS" to "WOAS", "WCM" to "WCOM", "WCP" to "WCOP",
+        "WPB" to "WPUB", "WRS" to "WORS", "WXX" to "WXXX",
+    )
+
     /** 按图片头判断 MIME。 */
     fun detectMime(bytes: ByteArray): String = when {
         bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
@@ -669,7 +848,7 @@ object Id3CoverWriter {
                     Plan.Done(false)
                 }
                 else -> {
-                    val parsed = parse(raf, header)
+                    val parsed = upgraded(raf, header, audioFile) ?: return@use Plan.Done(false)
                     // 已有歌词就不重复写
                     if (hasFrame(parsed, "USLT")) {
                         Plan.Done(true)

@@ -11,6 +11,9 @@ import kotlin.test.assertTrue
 /**
  * [Id3CoverWriter] 对 ID3v2.4 / v2.2 标签的处理（2026-12-12，交接文档遗留缺陷 probe06）。
  *
+ * v2.2 部分的契约在 2026-12-19 变过（T-D②）：以前「整个跳过」，现在需要写封面 / 歌词时
+ * 先整标签升到 v2.3。升级本身的细节见 Id3v22CoverTest，这里只留两条端到端用例。
+ *
  * 旧实现只认 ID3v2.3 一种帧头：帧长一律按 32 位大端读、帧区从第 10 字节开始、
  * 不认 unsynchronisation。拿它改 v2.4 标签的后果是「把用户的标签写坏」：
  *
@@ -198,20 +201,35 @@ class Id3CoverWriterV24Test {
     // ============================================================ v2.2
 
     @Test
-    fun `v2_2 标签不被改动：没有封面时放弃写入，原标签一字节不动`() {
-        val original = tag(
-            2, 0,
-            frame22("TT2", byteArrayOf(0) + "Hello".toByteArray(Charsets.ISO_8859_1)),
-            frame22("TP1", byteArrayOf(0) + "Someone".toByteArray(Charsets.ISO_8859_1)),
-            padding = 12,
-        )
+    fun `v2_2 标签写封面：整标签升到 v2_3，原文本帧保留，音频一字节不差`() {
+        // 2026-12-19 起的契约（T-D②）：以前 v2.2 整个跳过、如实返回失败，代价是没有 PIC 的 v2.2 文件
+        // 永远写不进封面。现在先整标签升到 v2.3 再写。
+        val title = byteArrayOf(0) + "Hello".toByteArray(Charsets.ISO_8859_1)
+        val artist = byteArrayOf(0) + "Someone".toByteArray(Charsets.ISO_8859_1)
+        val f = temp(tag(2, 0, frame22("TT2", title), frame22("TP1", artist), padding = 12), audio)
+
+        assertFalse(Id3CoverWriter.hasApicFrame(f), "前置条件：没有封面")
+        assertTrue(Id3CoverWriter.writeCover(f, cover(), "image/jpeg"), "v2.2 没有封面时要升级后写入")
+
+        assertTrue(Id3CoverWriter.hasApicFrame(f), "写入后必须识别到 APIC，否则每次播放都重写文件")
+        val t = assertNotNull(readTag(f))
+        assertEquals(3, t.major, "必须是 v2.3 标签")
+        assertEquals(listOf("TIT2", "TPE1", "APIC"), t.frames.map { it.id })
+        assertContentEquals(title, t.frames[0].body, "文本帧体原样")
+        assertContentEquals(artist, t.frames[1].body, "文本帧体原样")
+        assertContentEquals(audio, t.tail, "音频一字节不差")
+    }
+
+    @Test
+    fun `v2_2 标签升不了级时整体放弃，文件一字节不动`() {
+        // v2.2 的 0x40 是「整标签压缩」，规范没有定义解压方法：这时不能碰文件。
+        val original = tag(2, 0x40, frame22("TT2", byteArrayOf(0, 0x41)))
         val f = temp(original, audio)
         val before = f.readBytes()
 
-        assertFalse(Id3CoverWriter.hasApicFrame(f))
-        assertFalse(Id3CoverWriter.writeCover(f, cover(), "image/jpeg"), "v2.2 不支持写入，必须如实返回失败")
-        assertFalse(Id3CoverWriter.writeLyrics(f, "[00:01.00]hi"), "v2.2 不支持写入歌词")
-        assertContentEquals(before, f.readBytes(), "v2.2 标签按 v2.3 解析会得到乱码帧，必须整个跳过")
+        assertFalse(Id3CoverWriter.writeCover(f, cover(), "image/jpeg"), "升不了级必须如实返回失败")
+        assertFalse(Id3CoverWriter.writeLyrics(f, "[00:01.00]hi"))
+        assertContentEquals(before, f.readBytes(), "原文件一字节不动")
     }
 
     @Test
@@ -219,8 +237,11 @@ class Id3CoverWriterV24Test {
         val pic = byteArrayOf(0, 'J'.code.toByte(), 'P'.code.toByte(), 'G'.code.toByte(), 3, 0) + ByteArray(200)
         val f = temp(tag(2, 0, frame22("TT2", ByteArray(40)), frame22("PIC", pic)), audio)
         assertTrue(Id3CoverWriter.hasApicFrame(f), "v2.2 的封面帧叫 PIC，不是 APIC")
+        // 对宿主而言 PIC 本来就显示得出来：算「已有封面」，于是不会被升级改写
+        val before = f.readBytes()
+        assertTrue(Id3CoverWriter.writeCover(f, cover(), "image/jpeg"))
+        assertContentEquals(before, f.readBytes(), "自带 PIC 的 v2.2 标签保持原样")
     }
-
     // ============================================================ 歌词
 
     @Test

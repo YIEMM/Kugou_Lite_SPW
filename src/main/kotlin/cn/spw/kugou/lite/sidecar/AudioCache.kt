@@ -156,6 +156,28 @@ internal fun cacheName(stem: String, quality: String, ext: String): String {
 internal fun trackIdOf(song: Song): String =
     "kugou-${song.hash.ifBlank { song.albumAudioId }}"
 
+/**
+ * 下载流的**结束方式**：完整性判定的第三个输入（[AudioCache.downloadLooksComplete]）。
+ *
+ * ## 为什么需要它
+ *
+ * 响应带 Content-Length 时，「收到多少字节」足够判断完整与否；chunked 响应没有长度，取流接口
+ * 也可能没声明文件大小 —— 这时唯一的信号是流**怎么结束的**：
+ *
+ * - [CLEAN_EOF]：`read` 返回 -1。对端正常收尾（chunked 的终止块、定长响应读满）；
+ * - [ABORTED]：没读到流尾就结束了。读异常、超过大小上限都算。
+ *
+ * JDK 的 chunked 输入流在终止块之前断开会抛 `IOException: Premature EOF`（graalvm-25 实测，
+ * 断在块边界也一样），不会静默返回 -1 —— 所以「长度未知 + 读到 -1」确实是正常收尾。
+ */
+internal enum class StreamEnd {
+    /** `read` 返回 -1，对端正常收尾。 */
+    CLEAN_EOF,
+
+    /** 没读到流尾：读异常或超过大小上限。 */
+    ABORTED,
+}
+
 object AudioCache {
 
     internal const val TAG = "cache"
@@ -379,14 +401,23 @@ object AudioCache {
      * - 服务端未给长度：退回取流接口声明的文件尺寸对照（真机缺陷 2026-12-11：
      *   《我撕裂我的身体 (0.8降速版)》走 sidecar 流式响应无 Content-Length，
      *   30KB 截断 FLAC 被旧实现判「完整」落盘 → 永久坏缓存、播放死循环）
-     * - 两个长度都没有（chunked / -1 / 0）：无法校验，退回「至少有内容」
+     * - 两个长度都没有（chunked / -1 / 0）：无法按长度校验，只能看流的结束方式 ——
+     *   正常读到流尾（[StreamEnd.CLEAN_EOF]）才算完整；被中止的一律不完整
+     *   （2026-12-19：以前这里退回「至少有内容」，半截文件判完整靠的是「读异常没人吞」这条
+     *   隐含约定，[download] 之外谁调用都踩坑，见 [StreamEnd]）
      *
      * @param received 实际收到并写盘的字节数
      * @param contentLength 服务端声明的 Content-Length（`conn.contentLengthLong`）
      * @param declaredStreamSize 取流接口声明的文件大小（`StreamInfo.fileSize`），
      *   0 或负数表示未声明
+     * @param streamEnd 流的结束方式；有长度基准时不参与判定，两个基准都没有时它是唯一依据
      */
-    internal fun downloadLooksComplete(received: Long, contentLength: Long, declaredStreamSize: Long = 0L): Boolean {
+    internal fun downloadLooksComplete(
+        received: Long,
+        contentLength: Long,
+        declaredStreamSize: Long = 0L,
+        streamEnd: StreamEnd = StreamEnd.CLEAN_EOF,
+    ): Boolean {
         if (received <= 0L) return false
         // 响应头长度优先：最直接的对照基准。
         if (contentLength > 0L) return received == contentLength
@@ -394,14 +425,19 @@ object AudioCache {
         // 文件尺寸做第二基准。响应头 == -1 且取流声明 > 0 时不能直接放行，
         // 否则流式链路上的截断响应（真机 30KB 坏缓存）会被判完整。
         if (declaredStreamSize > 0L) return received == declaredStreamSize
-        // 两个基准都没有：没有对照就不能因「长度未知」把所有下载判死，
-        // 退回「至少有内容」。
-        return true
+        // 两个基准都没有：按长度没法校验，只能看流的结束方式。对端正常收尾（读到 -1）
+        // 的才算完整 —— 大部分 chunked 下载都是这样，不能因为「长度未知」把它们全判死；
+        // 中途断开的（Premature EOF 被谁接住、没走到 catch）在这里被拦下。
+        return streamEnd == StreamEnd.CLEAN_EOF
     }
 
-    /** 测试可见别名：单测直接驱动三参判据。 */
-    internal fun downloadLooksCompleteForTest(received: Long, contentLength: Long, declaredStreamSize: Long): Boolean =
-        downloadLooksComplete(received, contentLength, declaredStreamSize)
+    /** 测试可见别名：单测直接驱动判据。[streamEnd] 不传 = 正常读到流尾。 */
+    internal fun downloadLooksCompleteForTest(
+        received: Long,
+        contentLength: Long,
+        declaredStreamSize: Long,
+        streamEnd: StreamEnd = StreamEnd.CLEAN_EOF,
+    ): Boolean = downloadLooksComplete(received, contentLength, declaredStreamSize, streamEnd)
 
     /** 按容器类型校验文件头。 */
     private fun hasAudioMagic(head: ByteArray, read: Int, ext: String): Boolean {
@@ -1050,12 +1086,19 @@ object AudioCache {
                 runCatching { onProgress(total.toFloat() / declaredLength.toFloat()) }
             }
             var total = 0L
+            // 流怎么结束的：读到 -1 才是正常收尾。循环因为别的原因退出（下面目前只有超限）都算中止。
+            var streamEnd = StreamEnd.ABORTED
             conn.inputStream.use { input ->
                 target.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val n = input.read(buf)
-                        if (n <= 0) break
+                        if (n < 0) {
+                            streamEnd = StreamEnd.CLEAN_EOF
+                            break
+                        }
+                        // read 约定只在流尾返回 <0；返回 0 不是正常的结束方式，按中止处理，别把它当成 EOF
+                        if (n == 0) break
                         total += n
                         report(total)
                         if (total > MAX_BYTES) {
@@ -1070,9 +1113,13 @@ object AudioCache {
             // 旧实现只判 total > 0，网络中断的截断下载会被当成成功写进缓存
             // （isPlausibleAudio 也能通过：8KB + 魔数足够），于是永久坏缓存。
             val declared = conn.contentLengthLong
-            val complete = downloadLooksComplete(total, declared, declaredStreamSize)
+            val complete = downloadLooksComplete(total, declared, declaredStreamSize, streamEnd)
             if (!complete) {
-                Diag.warn(TAG, "下载不完整，丢弃：" + target.name + "（收到 " + total + " / 声明 " + declared + " 字节）")
+                Diag.warn(
+                    TAG,
+                    "下载不完整，丢弃：" + target.name + "（收到 " + total + " / 声明 " + declared +
+                        " 字节，流" + (if (streamEnd == StreamEnd.CLEAN_EOF) "正常收尾" else "中途断开") + "）",
+                )
                 runCatching { target.delete() }
             }
             complete
