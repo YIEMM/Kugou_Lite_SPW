@@ -73,10 +73,77 @@ object KugouApi {
      * 用户照做也没用。UI 看到本标记时应提示 [RISK_CONTROL_MESSAGE]。
      *
      * 与 [lastNeedsLogin] 一样只描述**最近一次**调用，下一次成功即清零。
+     *
+     * ## 只给界面读，取流逻辑不许拿它当判断依据（2026-12-19）
+     *
+     * 「最近一次调用」是**整个进程**的最近一次，不是「你那次调用」。ApiExec 有 3 个线程，
+     * TrackWatcher / 预载也在调这里：另一次调用的入口清零或失败置真，随时会插在本次调用的
+     * 两步之间。[streamUrl] 早先靠读这两个全局量决定「要不要打收藏页解锁轮」，于是别的调用
+     * 留下的标记会让本次跳过解锁轮，或反过来把本次已判定的登录失效 / 风控抹掉、在风控期间
+     * 多挨一刀。判断本次调用，用 [AuthOutcome]（随调用走线程本地，见 [withAuthOutcome]）；
+     * 这两个全局量的写法不变（仍是「最近一次请求」，界面只认这个），只是取流逻辑不再读它们。
      */
     @Volatile
     var lastRiskControl: Boolean = false
         private set
+
+    /**
+     * 一次公开调用自己的登录态结论，与别的线程、别的同时在飞的调用无关。
+     *
+     * [needsLogin] / [riskControl] 为真表示**这次调用**被登录态拦下：调用方不必再试，
+     * 也不该把失败说成「无版权」。界面仍读全局的 [lastNeedsLogin] / [lastRiskControl]（见上）。
+     */
+    internal class AuthOutcome {
+        @Volatile var needsLogin: Boolean = false
+        @Volatile var riskControl: Boolean = false
+
+        /** 登录失效与风控任一为真：这次调用被登录态拦下了。 */
+        val blocked: Boolean get() = needsLogin || riskControl
+    }
+
+    /**
+     * 本次调用的结论放哪。每条公开入口（[withAuthOutcome]）在**调用线程**上换上一个新的，
+     * 里面的请求只写这一个；别的线程有它自己的。
+     *
+     * 没有公开入口兜着时为 null（兄弟 API 对象直接走 [getRaw]、测试直接打 [getRaw]）：
+     * 那时只写全局标记。取流逻辑不在那条路径上，不受影响。
+     */
+    private val currentOutcome = ThreadLocal<AuthOutcome?>()
+
+    /**
+     * 公开入口的壳：给这次调用换一份干净的结论，跑完 [block]。只管线程本地，**不碰全局标记**。
+     *
+     * 收尾时不要把结论回写进 [lastNeedsLogin] / [lastRiskControl]（试过，已删）：全局量在每条请求里
+     * 已经由 [recordAuthFailure] 写过。收尾再写一遍，唯一的区别是「另一线程在本轮最后一条请求之后
+     * 写了自己的结论」时会被本轮的结论盖掉 —— 先起步的后结束，界面就看不到那次调用的风控了。
+     * 全局量保持「最近一次请求」的原语义不动，是界面读的那一半；本次调用的结论只活在 [AuthOutcome] 里。
+     */
+    private inline fun <T> withAuthOutcome(block: () -> T): T {
+        val outcome = AuthOutcome()
+        currentOutcome.set(outcome)
+        return try {
+            block()
+        } finally {
+            currentOutcome.remove()
+        }
+    }
+
+    /**
+     * 取流逻辑用：本次调用的结论；没有就当「没被拦下」。
+     *
+     * 取不到的情形是取流逻辑没包在公开入口里（不该发生）—— 那时返回一个全假的，不读全局量。
+     */
+    private fun callOutcome(): AuthOutcome = currentOutcome.get() ?: AuthOutcome()
+
+    /** 写标记的唯一去处：这次调用的结论 + 界面读的全局标记，两处一起写。 */
+    private fun recordAuthFailure(needsLogin: Boolean, riskControl: Boolean) {
+        currentOutcome.get()?.let { o ->
+            o.needsLogin = needsLogin
+            o.riskControl = riskControl
+        }
+        lastNeedsLogin = needsLogin
+        lastRiskControl = riskControl
+    }
 
     /** 风控时的统一文案（也是 [lastError] 的值）。 */
     const val RISK_CONTROL_MESSAGE = "酷狗要求安全验证：请在酷狗官方客户端完成验证后重试"
@@ -93,8 +160,7 @@ object KugouApi {
      * 网络层自身的登录态判定走 [get] 内部（见 [classifyAuthBody]）。
      */
     internal fun markNeedsLogin() {
-        lastNeedsLogin = true
-        lastRiskControl = false
+        recordAuthFailure(needsLogin = true, riskControl = false)
         lastError = if (AuthStore.isLoggedIn) "登录已失效，请重新扫码登录" else "需要登录酷狗账号"
     }
 
@@ -141,11 +207,11 @@ object KugouApi {
      * @param song 要播放的歌曲
      * @return 成功返回 [StreamInfo]；付费/无权限/未登录返回 null
      */
-    fun streamUrl(song: Song, allowFallback: Boolean = true): StreamInfo? {
+    fun streamUrl(song: Song, allowFallback: Boolean = true): StreamInfo? = withAuthOutcome {
         val query = song.streamQuery
         if (query.isEmpty()) {
             lastError = "该歌曲缺少取流标识"
-            return null
+            return@withAuthOutcome null
         }
 
         val chain = Settings.resolveQualityChain()
@@ -153,18 +219,18 @@ object KugouApi {
             // 第一轮：常规取流
             streamUrlByQuery(query, quality, pageId = null)?.let {
                 Diag.info(TAG, "取流成功「${song.title}」请求=${quality} 实际=${it.qualityText}")
-                return it
+                return@withAuthOutcome it
             }
             // 登录失效 / 风控：换音质档位、换入口都是白打，还可能在风控期间多挨几刀
-            if (lastNeedsLogin || lastRiskControl) return null
+            if (callOutcome().blocked) return@withAuthOutcome null
 
             // 第二轮：收藏页解锁（针对受限曲目）
             streamUrlByQuery(query, quality, pageId = COLLECT_PAGE_ID)?.let {
                 Diag.info(TAG, "收藏页解锁成功「${song.title}」请求=${quality} 实际=${it.qualityText}")
-                return it
+                return@withAuthOutcome it
             }
 
-            if (lastNeedsLogin || lastRiskControl) return null
+            if (callOutcome().blocked) return@withAuthOutcome null
         }
 
         // 两轮（常规 + 收藏页解锁）都失败：可能是云歌单里用户自己上传的
@@ -182,12 +248,12 @@ object KugouApi {
                     ?: streamUrlByQuery("hash=${fallback.hash}", "128", COLLECT_PAGE_ID)
                 if (retry != null) {
                     lastError = null
-                    return retry
+                    return@withAuthOutcome retry
                 }
             }
         }
 
-        return null
+        return@withAuthOutcome null
     }
 
     /**
@@ -240,27 +306,27 @@ object KugouApi {
      *
      * @param quality 形如 `128` / `320` / `flac`
      */
-    fun streamUrl(song: Song, quality: String): StreamInfo? {
+    fun streamUrl(song: Song, quality: String): StreamInfo? = withAuthOutcome {
         val query = song.streamQuery
         if (query.isEmpty()) {
             lastError = "该歌曲缺少取流标识"
-            return null
+            return@withAuthOutcome null
         }
-        streamUrlByQuery(query, quality, pageId = null)?.let { return it }
+        streamUrlByQuery(query, quality, pageId = null)?.let { return@withAuthOutcome it }
         // 2026-12-13：与 [streamUrl]（allowFallback 重载）同口径。此前第一轮因登录失效 / 风控失败后
         // 仍接着打「收藏页解锁」那一轮：那一轮又带着 allowRefresh=true 再判一次登录失效，
         // 于是同一个已死的 token 被刷新两次；刷新在途时用户退出登录 / 换了账号的，
         // 这一轮还会以「已退出」或「新账号」的身份把歌取出来。
-        if (lastNeedsLogin || lastRiskControl) return null
-        return streamUrlByQuery(query, quality, pageId = COLLECT_PAGE_ID)
+        if (callOutcome().blocked) return@withAuthOutcome null
+        return@withAuthOutcome streamUrlByQuery(query, quality, pageId = COLLECT_PAGE_ID)
     }
 
     /** 按 hash 取流（保留给只有 hash 的调用方）。 */
-    fun streamUrl(hash: String, quality: String = "128"): StreamInfo? {
-        streamUrlByQuery("hash=$hash", quality, pageId = null)?.let { return it }
+    fun streamUrl(hash: String, quality: String = "128"): StreamInfo? = withAuthOutcome {
+        streamUrlByQuery("hash=$hash", quality, pageId = null)?.let { return@withAuthOutcome it }
         // 2026-12-13：同上，登录失效 / 风控后不再打「收藏页解锁」那一轮。
-        if (lastNeedsLogin || lastRiskControl) return null
-        return streamUrlByQuery("hash=$hash", quality, pageId = COLLECT_PAGE_ID)
+        if (callOutcome().blocked) return@withAuthOutcome null
+        return@withAuthOutcome streamUrlByQuery("hash=$hash", quality, pageId = COLLECT_PAGE_ID)
     }
 
     private fun streamUrlByQuery(streamQuery: String, quality: String, pageId: String?): StreamInfo? {
@@ -665,7 +731,7 @@ object KugouApi {
         }
         if (!AuthStore.isLoggedIn) {
             lastError = "需要登录酷狗账号"
-            lastNeedsLogin = true
+            recordAuthFailure(needsLogin = true, riskControl = false)
             return false
         }
 
@@ -1339,7 +1405,7 @@ object KugouApi {
         }
         if (!AuthStore.isLoggedIn) {
             lastError = "需要登录酷狗账号"
-            lastNeedsLogin = true
+            recordAuthFailure(needsLogin = true, riskControl = false)
             return null
         }
         val params = buildCreatePlaylistParams(trimmed, private)
@@ -2026,8 +2092,7 @@ object KugouApi {
         when (classifyAuthBody(body)) {
             AuthFailure.RiskControl -> {
                 if (AuthStore.isLoggedIn) {
-                    lastRiskControl = true
-                    lastNeedsLogin = false
+                    recordAuthFailure(needsLogin = false, riskControl = true)
                     lastError = RISK_CONTROL_MESSAGE
                     Diag.warn(TAG, "$path 触发酷狗风控（HTTP $code），上游回复：${redactForLog(body)}")
                 } else {
@@ -2043,15 +2108,13 @@ object KugouApi {
                     Diag.info(TAG, "$path 登录态已自动刷新，重试原请求")
                     return AuthCheck.Refreshed(retry())
                 }
-                lastNeedsLogin = true
-                lastRiskControl = false
+                recordAuthFailure(needsLogin = true, riskControl = false)
                 lastError = "登录已失效，请重新扫码登录"
                 Diag.warn(TAG, "$path 登录态已失效（HTTP $code），自动刷新未成功")
                 return AuthCheck.Blocked
             }
             AuthFailure.None -> {
-                lastNeedsLogin = false
-                lastRiskControl = false
+                recordAuthFailure(needsLogin = false, riskControl = false)
                 return AuthCheck.Pass
             }
         }
@@ -2331,7 +2394,7 @@ object KugouApi {
         // 日志里的「用户 X」也跟着错。
         val keptNickname = AuthStore.nickname.takeIf { AuthStore.userId == userId.trim() }
         AuthStore.save(refreshed.token, userId.trim(), keptNickname, refreshed.vipToken)
-        lastNeedsLogin = false
+        recordAuthFailure(needsLogin = false, riskControl = false)
         lastError = null
         Diag.info(TAG, "手动导入 token 已通过校验并保存：用户 ${AuthStore.nickname ?: userId}")
         return userId.trim()
@@ -2815,8 +2878,12 @@ object KugouApi {
         // 旧实现只在 checkAuth 里更新它们：本轮若是 IOException / 边车未就绪 / 运行时异常，
         // checkAuth 根本不会跑，上一轮留下的 true 就会被 streamUrl 当成「这次登录失效」，
         // 跳过收藏页解锁轮（甚至在取流时多判一次失败）。每个请求入口先清零本轮标记。
-        lastNeedsLogin = false
-        lastRiskControl = false
+        //
+        // 2026-12-19：清的同时也清「本次调用的结论」（[AuthOutcome]）。只清全局量是不够的 ——
+        // 那正是这次的缺陷：另一个线程的这次清零会把正在飞的那次调用已判定的登录失效 / 风控抹掉。
+        // 每条请求都清（含 5xx 重试、刷新后重发的递归）：上一条请求的结论不该留给下一条；
+        // 公开入口（[withAuthOutcome]）收尾时才把结论同步给全局量。
+        recordAuthFailure(needsLogin = false, riskControl = false)
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = SIDECAR_DOWN_ERROR
@@ -2953,9 +3020,8 @@ object KugouApi {
         body: Map<String, String>,
         allowRefresh: Boolean = true,
     ): Any? {
-        // 与 get() 同口径（2026-12-17）：每次调用先清零上一轮的登录/风控标记。
-        lastNeedsLogin = false
-        lastRiskControl = false
+        // 与 get() 同口径（2026-12-17）：每次请求先清零上一条请求的登录/风控结论（见 get() 里的说明）。
+        recordAuthFailure(needsLogin = false, riskControl = false)
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = SIDECAR_DOWN_ERROR
