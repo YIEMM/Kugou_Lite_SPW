@@ -236,6 +236,38 @@ class PlayHistoryUploaderTest {
         assertEquals(0, f.calls.size)
     }
 
+    @org.junit.jupiter.api.Test
+    fun `reset 后在途旧采样不得污染新段的计数与退避`() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.CopyOnWriteArrayList<Triple<String, Long, Long>>()
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val uploader = PlayHistoryUploader(
+            uploadFn = { mxid, ot, played ->
+                calls.add(Triple(mxid, ot, played))
+                if (mxid == "111") {
+                    entered.countDown()
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    false
+                } else true
+            },
+            clock = { now.get() },
+        )
+        val old = Thread { uploader.onSample("kugou-old", "111", playing = true, deltaMs = 16_000) }
+        old.start()
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS), "旧段上传应已进入阻塞")
+        uploader.reset()
+        assertEquals(PlayHistoryUploader.Result.IDLE, uploader.onSample("kugou-new", "222", playing = true, deltaMs = 5_000))
+        release.countDown()
+        old.join(5_000)
+        assertFalse(old.isAlive, "旧 onSample 应在释放后结束")
+        assertFalse(uploader.inBackoff(), "旧会话在途上传失败不得把新会话推进退避")
+        now.addAndGet(2_000L)
+        val r = uploader.onSample("kugou-new", "222", playing = true, deltaMs = 10_000)
+        assertEquals(PlayHistoryUploader.Result.UPLOADED, r)
+        assertEquals(15_000L, calls.last { it.first == "222" }.third, "新段只累计自己的 5s+10s，不能把旧 onSample 的 16s 再计入")
+    }
+
     private fun assertTrue(v: Boolean, msg: String? = null) = org.junit.jupiter.api.Assertions.assertTrue(v, msg)
     private fun assertFalse(v: Boolean, msg: String? = null) = org.junit.jupiter.api.Assertions.assertFalse(v, msg)
     private fun assertEquals(e: Any?, a: Any?, msg: String? = null) = org.junit.jupiter.api.Assertions.assertEquals(e, a, msg)

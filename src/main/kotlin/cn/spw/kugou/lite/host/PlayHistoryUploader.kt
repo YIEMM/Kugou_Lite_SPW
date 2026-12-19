@@ -82,54 +82,100 @@ class PlayHistoryUploader(
     fun lastFailedTrackId(): String? = lastFailedTrackIdValue
 
 
+    /** 保护 reset() 与 onSample() 的状态提交；上传网络调用必须在锁外，避免 stop 等网络超时。 */
+    private val stateLock = Any()
+
+    /** 会话代际：reset() 递增；在途 onSample 上传返回后发现代际变了就整拍作废。受 [stateLock] 保护。 */
+    private var generation = 0L
+
+    private enum class Attempt { UPLOADED, FAILED, SKIPPED, STALE }
+
     /** 会话重启：清空当前段、积压与退避态。 */
     fun reset() {
-        current = null
-        pending.clear()
-        consecutiveFailures = 0
-        nextAttemptAtMs = 0L
+        synchronized(stateLock) {
+            // 先抬代际：在途 onSample 的网络上传返回后据此丢弃旧段，不许改新会话的计数/退避。
+            generation++
+            current = null
+            pending.clear()
+            consecutiveFailures = 0
+            nextAttemptAtMs = 0L
+            lastSampleAttemptFailed = false
+            lastFailedTrackIdValue = null
+        }
     }
 
     /**
      * 喂一次播放采样。返回 [Result] 供调用方打日志（UPLOADED/DROPPED 各至多一条）。
      * [mxid] 必须是有效数字串（调用方已按 Song 层解析）；本类不做校验。
+     *
+     * 2026-12-18 修复 reset/onSample 竞态：旧实现在 uploadFn 阻塞期间被 reset() 后，
+     * 上传失败会继续改下一会话的 consecutiveFailures/nextAttemptAtMs，并把旧拍的 deltaMs
+     * 加到新会话的 current（真机协议：stop→start 后旧一拍污染新段）。现在每拍开头记下代际，
+     * 所有网络上传在锁外进行；返回后锁内复核代际，不是同一代就立刻返回 IDLE，既不加时长也不动退避。
      */
     fun onSample(trackId: String, mxid: String, playing: Boolean, deltaMs: Long): Result {
-        // 每一拍先清：只有本拍真的发过且失败才置真（日志按这个说真话）
-        lastSampleAttemptFailed = false
-        lastFailedTrackIdValue = null
+        val gen = synchronized(stateLock) {
+            // 每一拍先清：只有本拍真的发过且失败才置真（日志按这个说真话）
+            lastSampleAttemptFailed = false
+            lastFailedTrackIdValue = null
+            generation
+        }
         var uploaded = false
         var dropped = false
-        val cur = current
+
+        val cur = synchronized(stateLock) { if (generation != gen) return Result.IDLE; current }
         if (cur == null || cur.trackId != trackId) {
             // 切歌：先结账上一段（MD3 同序——先结账再开新段），再登记新段
             if (cur != null && !cur.uploaded && cur.accumulatedMs >= minUploadMs) {
-                if (tryUpload(cur)) uploaded = true
-                else if (enqueue(cur)) dropped = true
+                when (attemptUpload(cur, gen)) {
+                    Attempt.UPLOADED -> uploaded = true
+                    Attempt.FAILED, Attempt.SKIPPED -> synchronized(stateLock) {
+                        if (generation != gen) return Result.IDLE
+                        if (enqueueLocked(cur)) dropped = true
+                    }
+                    Attempt.STALE -> return Result.IDLE
+                }
             }
             // 不足 15s 的上一段直接丢弃：快速切歌扫过不刷历史（MD3 同款）
-            current = Segment(trackId, mxid, clock() / 1000)
+            synchronized(stateLock) {
+                if (generation != gen) return Result.IDLE
+                current = Segment(trackId, mxid, clock() / 1000)
+            }
         }
         // 积压补传：退避放行时每次采样最多一条（成功说明网络可用，下轮继续）
-        // 并发队列 + peek：即使另一线程 reset() 刚把队列清空，这里也只是拿不到 head，不会抛 NoSuchElementException。
-        val head = pending.peekFirst()
-        if (head != null && clock() >= nextAttemptAtMs) {
-            if (uploadFn(head.mxid, head.otSec, head.accumulatedMs)) {
-                pending.remove(head)
-                consecutiveFailures = 0
-                nextAttemptAtMs = 0L
-                uploaded = true
-            } else {
-                consecutiveFailures++
-                nextAttemptAtMs = clock() + backoffMs()
+        val head = synchronized(stateLock) { if (generation != gen) return Result.IDLE; pending.peekFirst() }
+        if (head != null) {
+            val due = synchronized(stateLock) { if (generation != gen) return Result.IDLE; clock() >= nextAttemptAtMs }
+            if (due) {
+                val ok = uploadFn(head.mxid, head.otSec, head.accumulatedMs)
+                synchronized(stateLock) {
+                    if (generation != gen) return Result.IDLE
+                    if (ok) {
+                        pending.remove(head)
+                        consecutiveFailures = 0
+                        nextAttemptAtMs = 0L
+                        uploaded = true
+                    } else {
+                        consecutiveFailures++
+                        nextAttemptAtMs = clock() + backoffMs()
+                    }
+                }
             }
         }
 
         if (playing && deltaMs > 0) {
-            val seg = current ?: return Result.IDLE
-            seg.accumulatedMs += deltaMs
-            if (!seg.uploaded && seg.accumulatedMs >= minUploadMs) {
-                if (tryUpload(seg)) uploaded = true
+            val seg = synchronized(stateLock) { if (generation != gen) return Result.IDLE; current } ?: return Result.IDLE
+            val shouldUpload = synchronized(stateLock) {
+                if (generation != gen) return Result.IDLE
+                seg.accumulatedMs += deltaMs
+                !seg.uploaded && seg.accumulatedMs >= minUploadMs
+            }
+            if (shouldUpload) {
+                when (attemptUpload(seg, gen)) {
+                    Attempt.UPLOADED -> uploaded = true
+                    Attempt.STALE -> return Result.IDLE
+                    Attempt.FAILED, Attempt.SKIPPED -> {}
+                }
             }
         }
         return when {
@@ -139,25 +185,36 @@ class PlayHistoryUploader(
         }
     }
 
-    /** 尝试上传一段；退避窗口内直接跳过（时长不受影响，攒够后再按窗口放行）。 */
-    private fun tryUpload(seg: Segment): Boolean {
-        if (clock() < nextAttemptAtMs) return false
-        if (uploadFn(seg.mxid, seg.otSec, seg.accumulatedMs)) {
-            seg.uploaded = true
-            consecutiveFailures = 0
-            nextAttemptAtMs = 0L
-            return true
+    /**
+     * 尝试上传一段；退避窗口内直接跳过（时长不受影响，攒够后再按窗口放行）。
+     * 返回值区分「退避跳过」「真实失败」「代际过期」：只有前两者不能入积压/不能继续累计。
+     */
+    private fun attemptUpload(seg: Segment, gen: Long): Attempt {
+        val now = clock()
+        synchronized(stateLock) {
+            if (generation != gen) return Attempt.STALE
+            if (now < nextAttemptAtMs) return Attempt.SKIPPED
         }
-        // 失败：指数退避推迟下次尝试（2s→4s→8s→15s 封顶），与 ListenReporter 同策略
-        consecutiveFailures++
-        nextAttemptAtMs = clock() + backoffMs()
-        lastSampleAttemptFailed = true
-        lastFailedTrackIdValue = seg.trackId
-        return false
+        val ok = uploadFn(seg.mxid, seg.otSec, seg.accumulatedMs)
+        synchronized(stateLock) {
+            if (generation != gen) return Attempt.STALE
+            if (ok) {
+                seg.uploaded = true
+                consecutiveFailures = 0
+                nextAttemptAtMs = 0L
+                return Attempt.UPLOADED
+            }
+            // 失败：指数退避推迟下次尝试（2s→4s→8s→15s 封顶），与 ListenReporter 同策略
+            consecutiveFailures++
+            nextAttemptAtMs = clock() + backoffMs()
+            lastSampleAttemptFailed = true
+            lastFailedTrackIdValue = seg.trackId
+            return Attempt.FAILED
+        }
     }
 
-    /** 段入积压队列；满了丢最旧。返回是否发生了丢弃。 */
-    private fun enqueue(seg: Segment): Boolean {
+    /** 段入积压队列；满了丢最旧。返回是否发生了丢弃。调用方必须持有 [stateLock]。 */
+    private fun enqueueLocked(seg: Segment): Boolean {
         var dropped = false
         while (pending.size >= pendingMax) {
             if (pending.pollFirst() == null) break
