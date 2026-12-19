@@ -118,6 +118,9 @@ object LyricsRegistry {
         val coverUrl: String = "",
     )
 
+    /** 仅测试：观察元信息是否为本轮写入（null = 未登记）。 */
+    internal fun metaTitleForTest(trackId: String): String? = metaById[trackId]?.title
+
     /** 登记曲目元信息（切歌时调用，供外部播放源推送）。 */
     fun putMeta(
         trackId: String,

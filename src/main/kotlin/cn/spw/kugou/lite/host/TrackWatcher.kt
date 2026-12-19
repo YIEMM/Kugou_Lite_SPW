@@ -259,6 +259,10 @@ object TrackWatcher {
     @Volatile
     internal var lyricForTest: ((Song) -> String?)? = null
 
+    /** 仅测试：写 LyricsRegistry 元信息/当前指针之前的闸门（验证停用后旧轮次不再写登记表）；null = 不拦。 */
+    @Volatile
+    internal var beforeLyricsRegistryWriteForTest: (() -> Unit)? = null
+
     /** 仅测试：桩掉切歌取流；null = 真取。 */
     @Volatile
     internal var streamUrlForTest: ((Song) -> StreamInfo?)? = null
@@ -835,35 +839,50 @@ object TrackWatcher {
             }
             return
         }
-        // 2026-12-17（P4，(b)）：在这一轮开始写歌词登记表之前先确认它仍属于当前会话。
-        // 后面还有一把「判定存活 + 写已处理」的原子门禁；这里提前挡住已停用/已重启的旧轮次，
-        // 不让它在 stop 之后继续往 LyricsRegistry 写元信息/当前曲目指针。
-        if (!roundAlive(gen)) return
-        // G6（A-1）：元信息补登提到「同一曲目」早退**之前**，且每轮幂等覆盖。
-        // 点歌首播那首的时序是 playQueue.markCurrent → （700ms 内）本轮询：
-        // 旧代码直接 return，putMeta 永远不跑 → feedBridge 推的是全空 Snapshot
-        //（G6MetaGapTest 的根因）。幂等覆盖无副作用；已经切走（currentId!=当前）
-        // 的旧数据会被下一次真正切歌覆盖。
-        runCatching {
-            LyricsRegistry.putMeta(
-                trackId = currentId,
-                title = song.title,
-                artist = song.singer,
-                album = song.albumName.orEmpty(),
-                // B-1：引擎真实时长（Pisces 采样）优先于接口元数据；0 = 尚未采到，回退接口值
-                durationMs = (engineDurationMs.takeIf { it > 0 } ?: song.durationSec.toLong() * 1000L),
-                coverUrl = song.coverUrl(500),
-            )
+        // 2026-12-17（P4，(b)）+ 2026-12-19（r11）：写歌词登记表（元信息 / 当前曲目指针）之前先确认这一轮
+        // 仍属于当前会话，而且**判定与写入必须在同一把锁里**（stop 全程持有它）。
+        // 上一版只有一句裸的 roundAlive：判定通过之后、putMeta 之前被抢占，stop() 整个跑完再回来，
+        // 照样把元信息和「当前曲目」指针写回已经停用的会话 —— 与下方「判定存活 + 写已处理」那把
+        // 原子门禁同一个空档（2026-12-13 修过一次），只是那时漏了这三行写入。
+        // 持锁期间只做纯内存写入，没有任何阻塞调用：markCurrent 会经 feedBridge 同步走到
+        // publishExternal，后者也不取 TrackWatcher 的对象锁，不会与 stop() 互相等。
+        // 同曲早退的轮次每 700ms 都会进这里一次：未换曲时两步都是幂等的空操作。
+        // 测试钩子放在锁**外**：用例靠它把这一轮停在「判定之前」，期间 stop() 才拿得到锁；
+        // 放进锁里的话钩子一阻塞，stop() 就被挡在门外，用例自己也收不了场。
+        beforeLyricsRegistryWriteForTest?.invoke()
+        val wroteMeta = synchronized(this) {
+            if (generation.get() == gen) {
+                // G6（A-1）：元信息补登提到「同一曲目」早退**之前**，且每轮幂等覆盖。
+                // 点歌首播那首的时序是 playQueue.markCurrent → （700ms 内）本轮询：
+                // 旧代码直接 return，putMeta 永远不跑 → feedBridge 推的是全空 Snapshot
+                //（G6MetaGapTest 的根因）。幂等覆盖无副作用；已经切走（currentId!=当前）
+                // 的旧数据会被下一次真正切歌覆盖。
+                runCatching {
+                    LyricsRegistry.putMeta(
+                        trackId = currentId,
+                        title = song.title,
+                        artist = song.singer,
+                        album = song.albumName.orEmpty(),
+                        // B-1：引擎真实时长（Pisces 采样）优先于接口元数据；0 = 尚未采到，回退接口值
+                        durationMs = (engineDurationMs.takeIf { it > 0 } ?: song.durationSec.toLong() * 1000L),
+                        coverUrl = song.coverUrl(500),
+                    )
+                }
+                // G19 附带修复（2026-11-29 12:03「花曇り」案例，R15）：markCurrent 提到同曲
+                // 早退之前。updateQueue 会把建队首曲预标记为「已处理」，同曲轮询在下面
+                // 直接早退；markCurrent 原先只在完整绑定链里执行 → 首曲 LyricsRegistry.current
+                // 恒为 null（AMLL 每 500ms 一条「当前=无」永不提交）。旧实现靠 30s 窗口
+                // 过期假阳性重绑兜底，窗口废除后必须把这条幂等登记提前——markCurrent 仅
+                // 更新「当前曲目」指针，无取流/写盘/重绑副作用。
+                runCatching { LyricsRegistry.markCurrent(currentId) }
+                true
+            } else {
+                false
+            }
         }
-        // G19 附带修复（2026-11-29 12:03「花曇り」案例，R15）：markCurrent 提到同曲
-        // 早退之前。updateQueue 会把建队首曲预标记为「已处理」，同曲轮询在下面
-        // 直接早退；markCurrent 原本只在完整绑定链里执行 → 首曲 LyricsRegistry.current
-        // 恒为 null（AMLL 每 500ms 一条「当前=无」永不提交）。旧实现靠 30s 窗口
-        // 过期假阳性重绑兜底，窗口废除后必须把这条幂等登记提前——markCurrent 仅
-        // 更新「当前曲目」指针，无取流/写盘/重绑副作用。
-        runCatching { LyricsRegistry.markCurrent(currentId) }
+        if (!wroteMeta) return
         // 接管恢复的队列之后，当前曲目的歌词可能一直没登记（接管那一刻边车没起来，见 ensureLyricsEventually）
-        ensureLyricsEventually(song, currentId)
+        ensureLyricsEventually(song, currentId, gen)
         // G19（真机 2026-11-29 02:29「小星球RE」案例，R15）：30s 重绑冷却原本只看
         // 「该曲目上次绑定时间」，把「切走又切回」误判成同曲抖振拦截——回跳
         // 曲目不执行 putMeta/markCurrent，AMLL 歌词选择滞留上一首（日志每
@@ -959,7 +978,7 @@ object TrackWatcher {
         // 切歌瞬间就把歌词准备好：宿主随后来问 updateLyrics 时就能命中，
         // 不必等音频下载完（下载要几百毫秒到数秒，宿主早就问过了）。
         // 已经有就跳过，避免重复请求接口。
-        ensureLyricsReady(song, currentId)
+        ensureLyricsReady(song, currentId, gen)
 
         // 快速路径：队列补齐时已经下载好本地文件，直接用它，不再取流。
         // 这能显著减少切歌延迟（尤其对需要收藏页解锁的受限曲目，
@@ -1225,7 +1244,7 @@ object TrackWatcher {
                 // 还没开播不算卡住：它是停在那儿等用户点播放（见 BufferIndicator.restoredIdle）
                 BufferIndicator.restoredIdle(currentId)
                 Diag.info(TAG, "接管宿主恢复的队列：${plan.songs.size} 首，当前「${current.title}」地址可用，不重建")
-                if (sidecarRunning()) ensureLyricsReady(current, currentId)
+                if (sidecarRunning()) ensureLyricsReady(current, currentId, gen)
             }
             RestoredQueuePolicy.CurrentAction.FILL_PLACEHOLDER -> {
                 Diag.info(TAG, "接管宿主恢复的队列：${plan.songs.size} 首，当前「${current.title}」没有可用地址，补上后不起播")
@@ -1279,7 +1298,8 @@ object TrackWatcher {
             streamRetry.onResolved()
             // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
             val lrc = fetchLyric(song)
-            if (!lrc.isNullOrBlank()) LyricsRegistry.put(currentId, lrc)
+            // 取词是网络调用，可能阻塞数秒：期间监听停了，这一轮就不许再往登记表写（见 writeLyricsIfAlive）
+            writeLyricsIfAlive(gen) { if (!lrc.isNullOrBlank()) LyricsRegistry.put(currentId, lrc) }
             val local = ensureLocal(song, stream, lrc) { fraction ->
                 BufferIndicator.download(currentId, fraction)
             }
@@ -1327,22 +1347,33 @@ object TrackWatcher {
      *
      * 失败不致命：返回 null 时宿主会回退到文件读取。
      */
-    private fun ensureLyricsReady(song: Song, trackId: String) {
+    private fun ensureLyricsReady(song: Song, trackId: String, gen: Int) {
         if (LyricsRegistry.get(trackId) != null) return
         // 边车没起来就先起：监听现在从插件一启动就在跑，用户可能还没打开过插件页（见 ensureSidecar）
         // 起不来就不算「试过」：边车可用之后这一首还有机会（见 ensureLyricsEventually）
         if (!ensureSidecar()) return
-        lyricsTried.add(trackId)
+        // 「试过」的登记同样受代际门禁保护（见 writeLyricsIfAlive）：
+        // ensureSidecar 在真机上会同步解压/加载原生库，期间监听可能已经停了。stop() 会清 lyricsTried，
+        // 但若旧一轮在 stop() 清完**之后**才把这一首加回去，重新启用后同一首就被当成「试过了」而永远不补词
+        // —— 正是 N3 当初要修的「整首没歌词」。门禁没过就不登记、也不取词。
+        val allowed = writeLyricsIfAlive(gen) { lyricsTried.add(trackId) }
+        if (!allowed) return
         runCatching {
             val lrc = fetchLyric(song)
-            if (lrc.isNullOrBlank()) {
-                Diag.info(TAG, "切歌预取歌词为空「${song.title}」")
-                // 明确告知等待者：这首确实没有歌词，别再等
-                LyricsRegistry.markNoLyrics(trackId)
-                return@runCatching
+            // 取词是网络调用（真机上见过数秒）：期间插件停用了，取回来的东西就不能再落地 ——
+            // 写进 LyricsRegistry 的歌词/「无歌词」判定会留给下一个会话（宿主按 id 精确查，
+            // 下一次启用后同一首会被当成「已经有词 / 确实没词」）。
+            // 判定与写入放在同一把锁里（stop 全程持有它），不留「判完存活、写入之前被 stop 插队」的空档。
+            writeLyricsIfAlive(gen) {
+                if (lrc.isNullOrBlank()) {
+                    Diag.info(TAG, "切歌预取歌词为空「${song.title}」")
+                    // 明确告知等待者：这首确实没有歌词，别再等
+                    LyricsRegistry.markNoLyrics(trackId)
+                } else {
+                    LyricsRegistry.put(trackId, lrc)
+                    Diag.info(TAG, "切歌预取歌词完成「${song.title}」（${lrc.length} 字符）")
+                }
             }
-            LyricsRegistry.put(trackId, lrc)
-            Diag.info(TAG, "切歌预取歌词完成「${song.title}」（${lrc.length} 字符）")
         }.onFailure {
             Diag.warn(TAG, "切歌预取歌词失败「${song.title}」：${it.javaClass.simpleName}")
         }
@@ -1368,11 +1399,31 @@ object TrackWatcher {
      *
      * 「试过」只在实际取过之后才算（见 [ensureLyricsReady]）：边车起不来而没取成的，不算。
      */
-    private fun ensureLyricsEventually(song: Song, trackId: String) {
+    private fun ensureLyricsEventually(song: Song, trackId: String, gen: Int) {
         if (trackId in lyricsTried || LyricsRegistry.get(trackId) != null) return
         val playing = (hostPlayingOverrideForTest?.invoke() ?: PlaybackBridge.isHostPlaying()) == true
         if (!sidecarRunning() && !playing) return
-        ensureLyricsReady(song, trackId)
+        ensureLyricsReady(song, trackId, gen)
+    }
+
+    /**
+     * 监听这一轮还活着才执行 [write]（歌词相关的内存写入用：往 LyricsRegistry 登记、记 lyricsTried，2026-12-19 r11）。
+     *
+     * 判定与写入在同一把对象锁里完成：[stop] 全程持有同一把锁，所以 stop 返回之后不会再有旧一轮
+     * 把歌词写回来，也不存在「判完存活、还没写就被 stop 插队」的空档。与 [pollOnce] 里
+     * 「判定存活 + 写已处理」那把门禁是同一个做法。
+     *
+     * 只许放纯内存写入：持锁期间不能有网络 / 宿主调用，否则 [stop] 会被拖住。
+     *
+     * @return true = 这一轮还活着、[write] 已执行
+     */
+    private inline fun writeLyricsIfAlive(gen: Int, write: () -> Unit): Boolean = synchronized(this) {
+        if (generation.get() == gen) {
+            write()
+            true
+        } else {
+            false
+        }
     }
 
     /**

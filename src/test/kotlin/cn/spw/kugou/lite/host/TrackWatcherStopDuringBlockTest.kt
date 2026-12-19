@@ -4,11 +4,14 @@ import cn.spw.kugou.lite.sidecar.Song
 import cn.spw.kugou.lite.sidecar.StreamInfo
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -80,6 +83,7 @@ class TrackWatcherStopDuringBlockTest {
         TrackWatcher.lyricForTest = null
         TrackWatcher.ensureLocalForTest = null
         TrackWatcher.bindForTest = null
+        TrackWatcher.beforeLyricsRegistryWriteForTest = null
     }
 
     private fun item(id: String, path: String = "") = FakeItem(
@@ -194,5 +198,151 @@ class TrackWatcherStopDuringBlockTest {
 
         stopWhileBlocked(gate)
         assertTrue(binds.isEmpty(), "监听都停了还去动宿主：$binds")
+    }
+
+    @Test
+    fun `补歌词途中监听停了：旧轮次不得把歌词写进登记表`() {
+        val hash = "7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A7A"
+        val trackId = "kugou-$hash"
+        LyricsRegistry.remove(trackId)
+        val gate = Gate()
+        TrackWatcher.ensureSidecarForTest = { true }
+        TrackWatcher.sidecarRunningForTest = { true }
+        TrackWatcher.hostPlayingOverrideForTest = { false }
+        TrackWatcher.lyricForTest = { gate.hold(); "[00:01.00]旧会话歌词" }
+        hostQueue(listOf(item(trackId)), 0)
+        TrackWatcher.updateQueue(listOf(song(hash)), startIndex = 0)
+        try {
+            TrackWatcher.start()
+            stopWhileBlocked(gate)
+            assertEquals(null, LyricsRegistry.get(trackId), "停用后在途旧轮次不得再写歌词登记（否则会污染下一会话）")
+        } finally {
+            LyricsRegistry.remove(trackId)
+            TrackWatcher.sidecarRunningForTest = null
+        }
+    }
+
+    @Test
+    fun `停用时在途轮次不得再写元信息与当前曲目指针`() {
+        val hash = "6B6B6B6B6B6B6B6B6B6B6B6B6B6B6B6B"
+        val trackId = "kugou-$hash"
+        val keep = "kugou-KEEP-OTHER-SESSION"
+        LyricsRegistry.remove(trackId)
+        LyricsRegistry.remove(keep)
+        LyricsRegistry.markCurrent(keep)
+        val gate = Gate()
+        TrackWatcher.beforeLyricsRegistryWriteForTest = { gate.hold() }
+        TrackWatcher.ensureSidecarForTest = { true }
+        TrackWatcher.sidecarRunningForTest = { true }
+        TrackWatcher.hostPlayingOverrideForTest = { false }
+        TrackWatcher.lyricForTest = { "[00:01.00]不应落到旧轮次" }
+        hostQueue(listOf(item(trackId)), 0)
+        TrackWatcher.updateQueue(listOf(song(hash)), startIndex = 0)
+        try {
+            TrackWatcher.start()
+            stopWhileBlocked(gate)
+            assertEquals(keep, LyricsRegistry.currentTrackId, "停用后旧轮次不得改当前曲目指针")
+            assertEquals(null, LyricsRegistry.get(trackId), "旧轮次也不得继续写歌词")
+            assertEquals(null, LyricsRegistry.metaTitleForTest(trackId), "停用后旧轮次不得补写元信息")
+        } finally {
+            TrackWatcher.beforeLyricsRegistryWriteForTest = null
+            TrackWatcher.sidecarRunningForTest = null
+            LyricsRegistry.remove(trackId)
+            LyricsRegistry.remove(keep)
+        }
+    }
+
+    /** 同上，取回来是空的：旧轮次也不得把「这首没有歌词」的判定留给下一个会话（否则那边一问就按无歌词返回）。 */
+    @Test
+    fun `补歌词取回是空的途中监听停了：旧轮次不得写「无歌词」判定`() {
+        val hash = "7C7C7C7C7C7C7C7C7C7C7C7C7C7C7C7C"
+        val trackId = "kugou-$hash"
+        LyricsRegistry.remove(trackId)
+        val gate = Gate()
+        TrackWatcher.ensureSidecarForTest = { true }
+        TrackWatcher.sidecarRunningForTest = { true }
+        TrackWatcher.hostPlayingOverrideForTest = { false }
+        TrackWatcher.lyricForTest = { gate.hold(); null }
+        hostQueue(listOf(item(trackId)), 0)
+        TrackWatcher.updateQueue(listOf(song(hash)), startIndex = 0)
+        try {
+            TrackWatcher.start()
+            stopWhileBlocked(gate)
+            assertFalse(LyricsRegistry.noLyricsContainsForTest(trackId), "停用后在途旧轮次不得写「无歌词」判定（否则会污染下一会话）")
+        } finally {
+            LyricsRegistry.remove(trackId)
+            TrackWatcher.sidecarRunningForTest = null
+        }
+    }
+
+    /** 同上，走的是「接管恢复的队列 → 给空占位的当前曲目补地址」那条路：取词之后同样有一句写登记表。 */
+    @Test
+    fun `给恢复的队列项取词的途中监听停了：不得把歌词写进登记表`() {
+        val file = newFile()
+        val trackId = "kugou-$hashB"
+        LyricsRegistry.remove(trackId)
+        val gate = Gate()
+        TrackWatcher.ensureSidecarForTest = { true }
+        TrackWatcher.hostPlayingOverrideForTest = { false }
+        TrackWatcher.streamUrlForTest = { stream }
+        TrackWatcher.lyricForTest = { gate.hold(); "[00:01.00]旧会话歌词" }
+        TrackWatcher.ensureLocalForTest = { _, _, _ -> file }
+        try {
+            // 宿主重启后停在恢复出来的 B 上，而 B 是空占位：接管后要取流、取词（停在这里）
+            hostQueue(listOf(item("kugou-$hashA"), item(trackId)), 1)
+            TrackWatcher.start()
+
+            stopWhileBlocked(gate)
+            assertEquals(null, LyricsRegistry.get(trackId), "停用后在途旧轮次不得再写歌词登记（否则会污染下一会话）")
+        } finally {
+            LyricsRegistry.remove(trackId)
+        }
+    }
+
+    /**
+     * 残余类：旧一轮在 stop() 清空 lyricsTried **之后**才把这一首记成「试过」。
+     *
+     * 后果是下一会话的：重新启用后同一首被当成「已经试过取词」而永远不补 —— 正是 N3 当初修的「整首没歌词」。
+     * 所以这里不停在取词上，而是停在取词**之前**的 ensureSidecar 里，停用后放行，再启用新会话看它还取不取。
+     *
+     * 踩坑：新会话必须**重新登记队列**（stop 会清空它）。不登记的话这一首是「未知曲目」，走的是接管 →
+     * 空占位补地址那条路，根本不经过 ensureLyricsEventually —— 用例会因为路径不对而红，证明不了任何事。
+     */
+    @Test
+    fun `停用后才走到取词前的旧轮次：不得登记「试过」、也不得再去取词`() {
+        val hash = "7D7D7D7D7D7D7D7D7D7D7D7D7D7D7D7D"
+        val trackId = "kugou-$hash"
+        LyricsRegistry.remove(trackId)
+        val gate = Gate()
+        // 旧一轮停在这里（取词之前）。放行后它返回 true，旧一轮接着往下走。
+        var holdOnce = true
+        TrackWatcher.ensureSidecarForTest = {
+            if (holdOnce) {
+                holdOnce = false
+                gate.hold()
+            }
+            true
+        }
+        TrackWatcher.sidecarRunningForTest = { true }
+        TrackWatcher.hostPlayingOverrideForTest = { false }
+        val lyricRequests = AtomicInteger()
+        TrackWatcher.lyricForTest = { lyricRequests.incrementAndGet(); "[00:01.00]词" }
+        hostQueue(listOf(item(trackId)), 0)
+        TrackWatcher.updateQueue(listOf(song(hash)), startIndex = 0)
+        try {
+            TrackWatcher.start()
+            // 走到「试过」登记之前就停用：这一轮不许把这一首记成试过
+            stopWhileBlocked(gate)
+            assertEquals(0, lyricRequests.get(), "停用后才放行的旧一轮不许再去取词")
+
+            // 立刻重新启用（新会话）：与真实场景一致 —— 重新登记同一条队列，宿主还停在原来那一首上
+            TrackWatcher.updateQueue(listOf(song(hash)), startIndex = 0)
+            TrackWatcher.start()
+            await("新会话补取歌词") { lyricRequests.get() >= 1 }
+            assertEquals("[00:01.00]词", LyricsRegistry.get(trackId), "旧一轮留下的「试过」登记不许让新会话以为这首取过了")
+        } finally {
+            LyricsRegistry.remove(trackId)
+            TrackWatcher.sidecarRunningForTest = null
+        }
     }
 }
