@@ -626,3 +626,38 @@ R15 说明：第二轮之前没有专门的用例盯着 `ALWAYS_ON`（靠 `Buffe
 - **进场帧证据**（`.dsh-import-tmp/bugfix4/buffer-anim-shots2-20261218/`，170×80 小区域、约 30fps）：`f_0123.png`（21:40:33.883，几乎空白/极淡）→ `f_0126.png`（34.004，淡入中、较小、0%）→ `f_0128.png`（34.072，14%）→ `f_0133.png`（34.288，69%）文件大小 4085 → 10156 → 10708 → 11287 字节逐步接近完整；视觉上由小到大、由透明到实心。
 - **退场帧证据**（同目录，`缓冲条消失` 21:40:37.137 之后）：`f_0212.png`（37.268，完整「加载中 99%」）→ `f_0214.png`（37.356，半透明「加载中 100%」残影）→ `f_0216.png`（37.437，几乎不可见）→ `f_0218.png`（37.511，空白/透明）；文件大小 11788 → 11286 → 6982 → 5126 → 4557 → 3388 字节连续下降。此前 220/180ms 版本在 `buffer-anim-shots-20261218` 中也可看到进场残影 `f_075.png`（半透明）→ `f_077.png`（完整）。
 - 真机验证中 CUA 单次 `getScreenshot` 约 4–10 秒抓不到 220–280ms 的过渡帧，所以瞬态帧由 Windows `CopyFromScreen` 只读截取胶囊小区域（普通桌面截屏，不合成输入）；点击/输入仍全部由 CUA 系统输入完成。结束时 SPW 正常运行，鼠标键盘已归还。
+
+## 21. 第十一轮（2026-12-19）：停用竞态收口 + 网络陈旧标记 + 缓存边界（4 子代理并行）
+
+> 执行方式：lead 分派 4 个子代理（OpenYI / yiemm / yi_ip / None），各自独立 Gradle home + 独立 build 目录 + 隔离变异副本；lead 统一做最终权威验证与拆提交。**全部未真机验证，未 push。**
+
+### 21.1 修了什么（提交 a31daca → e044014）
+- **a31daca fix(playback)**：`volumeForwarder()` 只读缓存不触发 `ensureController()`，启动后首次在 AMLL 页按播放键全部落进「控制器未就绪」。改为借用时懒解析。测试 +2。
+- **233d1b8 fix(playback)**：`PlayHistoryUploader.reset()` 与在途 `onSample` 无同步，上传失败会把旧拍 deltaMs 加到新会话并推进新会话退避。改为会话代际 + 状态锁，网络上传在锁外。测试 +1。
+- **fbd7e14 fix(host)**（§14 P2 (b) 及同类）：写歌词登记表前代际判定与写入不在同一把锁；取歌词回来后没再过门禁；`lyricsTried.add` 在门禁外（重新启用后同一首永不补词 = N3）。判定 + 写入同走原子门禁。StopDuringBlockTest 5→8 条。同提交含 §14 P2 (a)(f)：经红验证确认第七轮已修，仅补 `TrackWatcherEnrichSampleTest` 2 条。
+- **aa9d77c fix(sidecar)**（§14 N）：`lastNeedsLogin/lastRiskControl` 跨线程竞态——顺序调用下不存在，残留的是另一线程调用插在两步之间 (a) 拦下解锁轮 (b) 抹掉本轮结论。修法：线程本地 `AuthOutcome` + `recordAuthFailure()`。实证「退避清零用例锁不住」= 刷新后换 token、退避键跟着变。新用例 8 条，变异 M1 6 杀 / M2 1 杀 / M3 3 杀 / M4′ 10 杀。
+- **bd71e04 feat(cache)**（§18.3 两个边界）：① `StreamEnd` 第三判据（**防御性**：ABORTED 分支当前在 `download()` 内不可达，不是修复当下可复现缺陷）；② ID3v2.2 → v2.3 升级（PIC→APIC，对照表依据 jaudiotagger 3.0.1 逐帧实测，非规范文本）。新用例 6 + 12 条，变异 5 杀 1 等价。
+- **e044014 docs**：README 格式。
+
+### 21.2 验证（lead 最终权威，2026-12-19 21:38–21:46，冷构建，期间 16 文件指纹零变化）
+- `./gradlew.bat test plugin`（隔离 build，`-Pkotlin.incremental=false`）→ **BUILD SUCCESSFUL in 8m02s**，JUnit XML **254 类 / 1891 项 / 0 失败 / 0 错误 / 0 跳过**。日志 `.dsh-import-tmp/bugfix4/logs/r11-final-verify.log`。
+- 三位子代理各自独立全量亦为 1891 / 0（`r11-a-full-iso.log`、`r11-c-full-iso.log`、`r11-d2-final-full.log`）。
+- spmod（dirty 版，提交前）：5,544,917 B，sha256 `A9D849628443371BC662CA9D6F5494EEC49C655A13F18F13AE924C34B9808FEC`。**提交后未重新打包**；装机前需在 e044014 上重打。
+
+### 21.3 未做 / 残余（如实）
+- **真机全部未验**。重点：`markCurrent→feedBridge→publishExternal` 现在在持锁下执行，AMLL 启用时首次会同步注册 MBean，持锁时长未量（已审计无死锁）；若真机 `stop()` 有可感卡顿先查这里。
+- `AuthOutcome` 只包了 3 个 `streamUrl`，未推广到其余 ~30 个公开入口；`lastError` 仍是全局「最近一次请求」，UI 与 `probePlayability` 读它有同类理论竞态。
+- `enrichPending` 仍是无代际 Set（未见害处，无专用用例）。`lyricsTriedForTest` 观察钩子未加（第 8 条用例证明门禁生效而非污染后果）。
+- ID3v2.2 对照表：POPM/IPLS 帧体不同被丢弃；BUF/EQU/ETC/MLL/STC/REV/SLT/CRM 丢弃。
+- 下载失败后索引条目不回滚（既有行为；`existingFile` 会清掉，不会误命中）。
+- 新用例 `KugouApiStaleFlagTest` 依赖日志文案片段作拦截点，改文案需同步改用例（以前提断言失败报出，不会假绿）。
+
+### 21.4 过程教训（并行子代理必须遵守，已写入第二阶段计划）
+1. **主源集只写当下能编译的代码**：在途中间态（未声明符号、注释未闭合）会让所有人的构建失败，本轮发生 3 次。
+2. **变异自检只在隔离副本做**：共享区变异遗留了两个窗口（19:02–19:05 M2、19:09–19:22 M1）。
+3. 每个子代理独立 Gradle home + 独立 build（`-I isolate-build.gradle`）+ 独立 mutation-src；隔离 build 偶发增量产物损坏（class 文件缺失 → NoClassDefFoundError）清目录冷跑即恢复。
+4. 红用例必须「可编译」（行为断言失败，而非引用不存在的符号）。
+5. 单次工具调用 < 10 分钟；长构建用后台任务 + 轮询。
+
+### 21.5 第二阶段（已调研、待用户确认）
+计划草案：`.superpowers/sdd/phase2-md3-runtime/plan.md`。结论：Rust 边车与 MD3 `kugou_api_server` 模块一一对应（路由 208 ⊇ 159），**差距 100% 在 Kotlin 承接层**（MD3 `kugou_provider` 89 方法，插件仅接约 35 个）。Runtime 迁移：插件已依赖 spw-media-sdk 0.2.1 但仅用 Playback 做 MV；可迁项为 AudioAnalysis（频谱未接 UI）、Metadata（Id3/Flac 手写标签）、WebEngine（扫码登录）、Processing（转码）。
