@@ -1,6 +1,6 @@
 # Kugou Lite
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)  
 [![Sidecar: AGPL-3.0](https://img.shields.io/badge/Sidecar-AGPL--3.0-orange.svg)](sidecar/LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)]()
 [![SPW](https://img.shields.io/badge/Salt%20Player-1.19.3-green.svg)]()
@@ -15,8 +15,8 @@
 ## 特性
 
 | 能力 | 状态 |
-|---|---|
-| _(图例：✅ 已真机验证 ／ 🧪 代码完成待真机验证)_ | |
+| --- | --- |
+| *(图例：✅ 已真机验证 ／ 🧪 代码完成待真机验证)* |  |
 | 标题栏入口（原生 caption 按钮） | ✅ |
 | 导航内页面（原生 Salt 组件） | ✅ |
 | **发现页（1:1 复刻 MD3Music）** | ✅ 已真机验证 · 5 区块 + 快捷磁贴行 + 自动列数瀑布流 + 编辑面板 |
@@ -72,7 +72,7 @@
 ### 许可证分层
 
 | 范围 | 许可证 |
-|---|---|
+| --- | --- |
 | 仓库根目录（Kotlin 插件、构建脚本、文档） | **MIT** |
 | `sidecar/`（Rust 服务 + JNI 桥接） | **AGPL-3.0** |
 
@@ -89,7 +89,7 @@
 ### 前置要求
 
 | 组件 | 版本 | 用途 |
-|---|---|---|
+| --- | --- | --- |
 | JDK | 25 | 编译 Kotlin 插件 |
 | Gradle | 9.8（用 `gradlew` 即可） | 构建 |
 | Rust | ≥ 1.85（stable-msvc） | 编译边车 |
@@ -110,6 +110,7 @@ kugou_bridge.dll     132 KB   JNI 桥接层（MIT）
 ```
 
 > **首次构建 Rust 可能遇到两个环境问题**（脚本里已处理）：
+>
 > - `cargo` 装到 `C:\Users\<u>\.cargo` 被安全策略拒绝 → 脚本改用工作区目录
 > - MSVC 链接器报 `LNK1104`（`%TEMP%` 不可写）→ 脚本重定向 `TEMP`
 
@@ -168,7 +169,7 @@ Copy-Item build\libs\*.spmod $dst -Force
 ### 已踩过的坑
 
 | 坑 | 现象 | 结论 |
-|---|---|---|
+| --- | --- | --- |
 | `fillMaxSize()` | 页面不能滚动 | 外框自带滚动容器，内容高度要由内容决定 |
 | 外层加水平 padding | 分组标题比卡片文字多缩进 16px | `ItemOuterTitle` 自带 16dp、`Card` 不带，留白要下放到组件 |
 | 负 padding 抵消 | `Padding must be non-negative`，宿主 `PLUGIN_FATAL` 终止进程 | 只能调结构，不能抵消 |
