@@ -72,6 +72,65 @@ class AmllTransportProgressTest {
         }
     }
 
+    /** 宿主控制器：第一次转发前还没被任何播放动作解析过（真机启动后首次在 AMLL 页按播放）。 */
+    class LazyTransportHost {
+        val calls = mutableListOf<String>()
+        fun prepare() { calls += "prepare" }
+        fun play() { calls += "play" }
+        fun pause() { calls += "pause" }
+        fun previous() { calls += "previous" }
+        fun next() { calls += "next" }
+        @Suppress("unused") fun changeVolume(value: Float) { calls += "volume:$value" }
+    }
+
+    @Test
+    fun `控制器尚未解析时 transport 必须懒解析后转发成功`() {
+        // 真机缺陷（2026-12-18）：启动后还没播过歌，volumeForwarder() 只读缓存的 controller=null，
+        // 从 AMLL 页按播放键全部落进「控制器未就绪或方法缺失」DEBUG；应在转发时 ensureController 一次。
+        PlaybackBridge.resetHostSeamsForTest()
+        val host = LazyTransportHost()
+        try {
+            AmllExternalPlayback.start()
+            AmllExternalPlayback.publish("kugou-T2", "t", "a", "al", 1000, 0, true)
+            // 未注入控制器：安全降级不抛，也不能算转发成功
+            server.invoke(NAME, "play", emptyArray<Any>(), emptyArray<String>())
+            assertTrue(host.calls.isEmpty())
+            // 宿主控制器就绪：下一次调用必须自动解析并真正调用宿主方法
+            PlaybackBridge.controllerForTest = host
+            for (op in listOf("play", "pause", "previous", "next")) {
+                server.invoke(NAME, op, emptyArray<Any>(), emptyArray<String>())
+            }
+            assertEquals(listOf("play", "pause", "previous", "next"), host.calls, "四个 transport 操作都必须懒解析并转发到宿主控制器")
+        } finally {
+            PlaybackBridge.resetHostSeamsForTest()
+        }
+    }
+
+    @Test
+    fun `控制器暂缺方法时安全降级 补全后下一次恢复`() {
+        PlaybackBridge.resetHostSeamsForTest()
+        class PartialHost {
+            val calls = mutableListOf<String>()
+            fun prepare() { calls += "prepare" }
+            fun play() { calls += "play" }
+        }
+        val partial = PartialHost()
+        val full = LazyTransportHost()
+        try {
+            PlaybackBridge.controllerForTest = partial
+            AmllExternalPlayback.start()
+            AmllExternalPlayback.publish("kugou-T3", "t", "a", "al", 1000, 0, true)
+            server.invoke(NAME, "play", emptyArray<Any>(), emptyArray<String>())
+            server.invoke(NAME, "pause", emptyArray<Any>(), emptyArray<String>()) // 缺 pause：忽略不抛
+            assertEquals(listOf("play"), partial.calls)
+            PlaybackBridge.controllerForTest = full
+            server.invoke(NAME, "pause", emptyArray<Any>(), emptyArray<String>())
+            assertEquals(listOf("pause"), full.calls, "控制器补齐方法后下一次转发恢复")
+        } finally {
+            PlaybackBridge.resetHostSeamsForTest()
+        }
+    }
+
     // ------------------------------------------------------------ ④ 进度
 
     @Test

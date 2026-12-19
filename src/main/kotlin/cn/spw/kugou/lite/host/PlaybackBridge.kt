@@ -1850,8 +1850,13 @@ private const val QUEUE_FILL_AHEAD = 3
      * 为什么不直接把 controller 设为 public：桥的控制器句柄有自己的生命周期
      * （ensureController 失败返回 null、切歌时可能重建），外部只读借用即可；
      * 为测试与降级留 null 出口（宿主未就绪时 AMLL 侧记日志降级，R22）。
+     *
+     * 2026-12-18 修复：原实现只返回缓存的 `controller`，从不触发 `ensureController()`。
+     * 启动后还没播过歌时缓存必为 null，用户第一次在 AMLL 页按播放键全部落进
+     * 「转发 play 失败：控制器未就绪或方法缺失」DEBUG（真机 2026-12-18）。现在借用时
+     * 懒解析一次；解析失败（宿主未就绪/方法暂缺）仍返回 null，下次调用再试即可恢复。
      */
-    fun volumeForwarder(): Any? = runCatching { controller }.getOrNull()
+    fun volumeForwarder(): Any? = runCatching { controller ?: ensureController() }.getOrNull()
 
     // ---------------------------------------------------------------- 反射
 
