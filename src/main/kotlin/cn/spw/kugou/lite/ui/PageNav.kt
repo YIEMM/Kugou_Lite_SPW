@@ -276,6 +276,9 @@ object PageNav {
         get() = current.audiobookAlbum
         internal set(value) { current = current.copy(audiobookAlbum = value) }
 
+    /** 打开听歌数据页。 */
+    fun openUserStats() = go(KugouLiteTab.UserStats)
+
     /** 打开有声书（长音频）首页。 */
     fun openAudiobook() = go(KugouLiteTab.Audiobook)
 
@@ -371,4 +374,7 @@ enum class KugouLiteTab {
 
     /** 听书专辑详情（AudiobookPage 进入；专辑 id 复用 albumId）。 */
     AudiobookAlbum,
+
+    /** 听歌数据（等级/排行/偏好/月度 VIP 记录/已购/动态）。MD3 适配 T-G。 */
+    UserStats,
 }

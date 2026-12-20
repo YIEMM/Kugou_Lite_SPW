@@ -45,6 +45,7 @@ class SaltControlsTest {
             "history" to KugouLiteTab.History,
             "welfare" to KugouLiteTab.Welfare,
             "audiobook" to KugouLiteTab.Audiobook,
+            "userstats" to KugouLiteTab.UserStats,
             "settings" to KugouLiteTab.Settings,
         )
         assertEquals(

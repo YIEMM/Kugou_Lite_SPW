@@ -389,6 +389,27 @@ fun PlaylistPage() {
                             }
                         }
 
+                        // 听歌数据入口（T-G，MD3 适配）：与签到日历同级——都是「账号在酷狗那边的记录」。
+                        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { PageNav.openUserStats() }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text3("听歌数据", color = KugouTheme.colors.text)
+                                    Text3(
+                                        text = "听歌等级 · 排行 · 音乐偏好 · 已购 · 动态",
+                                        color = KugouTheme.colors.muted,
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    )
+                                }
+                                Text3("›", color = KugouTheme.colors.faint)
+                            }
+                        }
+
             }
         }
     }

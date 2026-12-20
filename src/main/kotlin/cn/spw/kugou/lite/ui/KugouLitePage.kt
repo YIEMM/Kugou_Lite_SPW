@@ -94,6 +94,7 @@ internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().low
     "mv" -> KugouLiteTab.Mv
     "audiobook" -> KugouLiteTab.Audiobook
     "audiobookalbum" -> KugouLiteTab.AudiobookAlbum
+    "userstats" -> KugouLiteTab.UserStats
     else -> KugouLiteTab.Home // home / discover 别名 / 未知值
 }
 
@@ -183,6 +184,11 @@ private fun KugouLiteBody() {
             onBack = { PageNav.backHome() },
         ) {
             AlbumPage()
+        }
+
+        // 听歌数据（T-G）：等级/排行/偏好/月度 VIP 记录/已购/动态；未登录时整页提示登录。
+        KugouLiteTab.UserStats -> SubPage(title = "听歌数据", onBack = { PageNav.backHome() }) {
+            UserStatsPage()
         }
 
         // 有声书首页（T-H）：标签筛选 + 四个推荐区块 + 免费库；点专辑进详情页。
