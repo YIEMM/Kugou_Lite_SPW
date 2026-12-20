@@ -297,6 +297,8 @@ internal fun DataTableRow(
      * 不能在每行组合时同步查。
      */
     onMv: (() -> Unit)? = null,
+    /** 传入时该行右键菜单多一项「查看评论」（T-E，MD3 适配）。默认 null，现有调用点零改动。 */
+    onComments: (() -> Unit)? = null,
 ) {
     val c = KugouTheme.colors
     var hovered by remember { mutableStateOf(false) }
@@ -305,7 +307,7 @@ internal fun DataTableRow(
     // 零网络请求。media_privilege 与实际可播性无相关性（Models.playabilityOf
     // 反证），所以声明受限只标弱提示「受限」，不标死「无版权」；点击后
     // probePlayability 回写 probed，effectiveBadge 自动升级/降级修正。
-    // 右键菜单是否展开（只有传了 onMv 才会用到）
+    // 右键菜单是否展开（只有传了 onMv / onComments 的行才会用到）
     var menuOpen by remember { mutableStateOf(false) }
 
     val resolvedBadge = badge ?: favorite?.let { song ->
@@ -325,13 +327,13 @@ internal fun DataTableRow(
             .clickable { onRowClick() }
             .onPointerEvent(PointerEventType.Enter) { hovered = true }
             .onPointerEvent(PointerEventType.Exit) { hovered = false }
-            // 右键：只有调用方声明了 onMv 才拦截。
+            // 右键：只有调用方声明了 onMv 或 onComments 才拦截。
             //
             // 宿主没有 ContextMenu 扩展点（SaltUi 未暴露右键菜单包装），
             // 所以插件自绘 Popup。这里只负责「识别右键并打开菜单」，
             // 菜单内容由本组件在下方 Popup 里渲染。
             .onPointerEvent(PointerEventType.Press) { event ->
-                if (onMv != null && event.button == PointerButton.Secondary) {
+                if ((onMv != null || onComments != null) && event.button == PointerButton.Secondary) {
                     menuOpen = true
                 }
             }
@@ -422,7 +424,7 @@ internal fun DataTableRow(
     // （只用 compose foundation + 宿主 SaltUI），引入它会在宿主类路径上
     // 多一份 Material 主题，与宿主外观冲突。所以用基础 Popup 自绘，
     // 配色全部走 [KugouColors]，与菜单外的界面同一套色。
-    if (onMv != null && menuOpen) {
+    if ((onMv != null || onComments != null) && menuOpen) {
         Popup(
             popupPositionProvider = remember {
                 object : PopupPositionProvider {
@@ -453,17 +455,33 @@ internal fun DataTableRow(
                     .width(120.dp)
                     .padding(vertical = 4.dp),
             ) {
-                Text3(
-                    text = "播放 MV",
-                    color = c.text,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            menuOpen = false
-                            onMv.invoke()
-                        }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                )
+                if (onMv != null) {
+                    Text3(
+                        text = "播放 MV",
+                        color = c.text,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                menuOpen = false
+                                onMv.invoke()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+                // 「查看评论」：菜单项恒显示（任何歌都有评论区），弹层内自带加载失败/空态。
+                if (onComments != null) {
+                    Text3(
+                        text = "查看评论",
+                        color = c.text,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                menuOpen = false
+                                onComments.invoke()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
             }
         }
     }

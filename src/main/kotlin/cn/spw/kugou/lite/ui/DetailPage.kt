@@ -135,6 +135,12 @@ fun DetailPage() {
     // 行内入口与弹层 onDismiss 共用同一份状态，规则不会在两处漂移。
     val showRankingFor = remember { DetailRankingSheetState() }
 
+    // T-E 评论弹层：current = 要看评论的那首歌；null = 关闭。开关规则与成绩单弹层同形态
+    // （打开覆盖旧值、关闭归 null、null 入参忽略），行内入口与弹层 onClose 共用一份状态。
+    val showCommentsFor = remember { DetailCommentsSheetState() }
+    // 歌单 / 专辑评论：整页级弹层（评论对象是列表本身而不是某一首歌）。
+    var showPlaylistComments by remember { mutableStateOf(false) }
+    var showAlbumComments by remember { mutableStateOf(false) }
     LaunchedEffect(type, rankId, playlistId, sectionId, albumId) {
         // G17：重进详情页/切区块 = 新会话。清掉上一批的错误与「流干涸」标记，
         // 否则上一会话的失败文案/干涸态会错误地带到新批次上。
@@ -550,6 +556,13 @@ fun DetailPage() {
                     if (type == "playlist" || type == "square") {
                         ActionChip("♥ 收藏") { Diag.info("[detail] 收藏歌单（入口占位）") }
                     }
+                    // T-E：歌单 / 专辑评论区入口（榜单、每日推荐没有对应的评论对象，不挂）
+                    if (type == "playlist" && playlistId.isNotBlank()) {
+                        ActionChip("💬 评论") { showPlaylistComments = true }
+                    }
+                    if (type == "album" && albumId.isNotBlank()) {
+                        ActionChip("💬 评论") { showAlbumComments = true }
+                    }
                 }
 
                 // ---------------------------------------------- 内容
@@ -594,6 +607,8 @@ fun DetailPage() {
                             },
                             // T6b：行内「榜」点击接到弹层状态（开关规则见 DetailRankingSheetState）
                             onRanking = { showRankingFor.open(it) },
+                            // T-E：右键「查看评论」→ 评论弹层
+                            onComments = { showCommentsFor.open(it) },
                         )
                         // 手动「加载更多」（与自动续拉共用同一个 requestNextPage）
                         if (hasMore && (type == "playlist" || type == "square" || type == "album" || type == "rank")) {
@@ -646,6 +661,25 @@ fun DetailPage() {
                         visible = true,
                         albumAudioId = rankingId,
                         onDismiss = { showRankingFor.close() },
+                    )
+                }
+
+                // T-E 评论弹层：与成绩单弹层同一挂载点（页面内容末尾）。
+                showCommentsFor.current?.let { song ->
+                    CommentsSheet(song = song, onClose = { showCommentsFor.close() })
+                }
+                if (showPlaylistComments) {
+                    CommentsSheetForPlaylist(
+                        playlistId = playlistId,
+                        title = title,
+                        onClose = { showPlaylistComments = false },
+                    )
+                }
+                if (showAlbumComments) {
+                    CommentsSheetForAlbum(
+                        albumId = albumId,
+                        title = title,
+                        onClose = { showAlbumComments = false },
                     )
                 }
             }
@@ -747,6 +781,8 @@ private fun SongTableBlock(
      * [rankingEntryFor] 判定（album_audio_id 非空才有），这里只管上抛。
      */
     onRanking: (String) -> Unit = {},
+    /** T-E：右键「查看评论」，参数是该行的歌；DetailPage 接到 [DetailCommentsSheetState] 开弹层。 */
+    onComments: (Song) -> Unit = {},
 ) {
     when (val s = state) {
         is Async.Idle, is Async.Loading -> DetailStatus("正在加载…")
@@ -802,6 +838,7 @@ private fun SongTableBlock(
                             // 点击把该行 id 上抛给 DetailPage 开弹层；与 favorite=null 隐藏
                             // 收藏按钮是同一可选参数模式，未接线时零改动。
                             onRanking = rankingEntryFor(song)?.let { id -> { onRanking(id) } },
+                            onComments = { onComments(song) },
                             // 右键「播放 MV」：详情页是主要入口（歌单/榜单/每日推荐的歌都在这）
                             onMv = { requestMv(song) },
                         )
@@ -892,6 +929,23 @@ private fun DetailStatus(text: String) {
  */
 internal fun rankingEntryFor(song: Song): String? =
     song.albumAudioId.trim().takeIf { it.isNotEmpty() }
+
+/**
+ * 评论弹层状态：[current] = 要看评论的那首歌；null = 关闭。
+ * 开关规则与 [DetailRankingSheetState] 同款——打开覆盖旧值、关闭归 null、null 入参忽略。
+ */
+class DetailCommentsSheetState {
+    var current: Song? by mutableStateOf<Song?>(null)
+        private set
+
+    fun open(song: Song?) {
+        if (song != null) current = song
+    }
+
+    fun close() {
+        current = null
+    }
+}
 
 /**
  * 成绩单弹层开关状态机（SDD T6b）。
