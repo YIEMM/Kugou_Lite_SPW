@@ -92,6 +92,8 @@ internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().low
     "discoverdetail" -> KugouLiteTab.DiscoverDetail
     "discovereditor" -> KugouLiteTab.DiscoverEditor
     "mv" -> KugouLiteTab.Mv
+    "audiobook" -> KugouLiteTab.Audiobook
+    "audiobookalbum" -> KugouLiteTab.AudiobookAlbum
     else -> KugouLiteTab.Home // home / discover 别名 / 未知值
 }
 
@@ -181,6 +183,22 @@ private fun KugouLiteBody() {
             onBack = { PageNav.backHome() },
         ) {
             AlbumPage()
+        }
+
+        // 有声书首页（T-H）：标签筛选 + 四个推荐区块 + 免费库；点专辑进详情页。
+        KugouLiteTab.Audiobook -> SubPage(title = "有声书", onBack = { PageNav.backHome() }) {
+            AudiobookPage(
+                onOpenAlbum = { PageNav.openAudiobookAlbum(it) },
+                onSearch = { PageNav.go(KugouLiteTab.Search) },
+            )
+        }
+
+        // 听书专辑详情：albumId / albumCover 随帧带来；详情接口返回后由页面自己覆盖封面占位。
+        KugouLiteTab.AudiobookAlbum -> SubPage(
+            title = PageNav.detailTitle.ifBlank { "有声书" },
+            onBack = { PageNav.backHome() },
+        ) {
+            AudiobookAlbumPage(albumId = PageNav.albumId, albumHint = PageNav.audiobookAlbum)
         }
 
         // MV 页：帧里带着歌；万一帧丢了（理论上不会）也不崩，给一句提示。

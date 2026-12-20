@@ -399,6 +399,7 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
                     "歌手",
                     "专辑" + (albumTotal?.let { " $it" } ?: ""),
                     "歌单" + (specialTotal?.let { " $it" } ?: ""),
+                    "有声书",
                 )
                 SlidingTabBar(tabs = tabs, selected = selectedTab, onSelect = { selectedTab = it })
 
@@ -456,6 +457,13 @@ fun SearchPage(onPick: (Song, List<Song>, Int) -> Unit) {
                     1 -> ArtistGrid(artistState.value)
                     2 -> AlbumGrid(albumState.value)
                     3 -> SpecialGrid(specialState.value)
+                    // 有声书分区（T-H）：自带懒加载（active 且关键词非空才发请求），不进上面的 LaunchedEffect。
+                    4 -> AudiobookSearchSection(
+                        keyword = submitted,
+                        active = selectedTab == 4,
+                        requestKey = submitted.hashCode(),
+                        onOpenAlbum = { PageNav.openAudiobookAlbum(it) },
+                    )
                 }
             }
         }

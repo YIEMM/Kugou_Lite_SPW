@@ -1,5 +1,6 @@
 package cn.spw.kugou.lite.ui
 
+import cn.spw.kugou.lite.sidecar.LongaudioApi.LongaudioAlbum
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -94,5 +95,26 @@ class PageNavTest {
         assertEquals(batch, PageNav.discoverBatch, "详情帧携带区块当前批次")
         PageNav.pop()
         assertEquals(emptyList(), PageNav.discoverBatch, "弹栈随帧清空，不残留")
+    }
+    /**
+     * 有声书专辑详情是「详情类」帧：带 albumId / detailType / 整张专辑对象，pop 后回到来源页且详情状态不残留。
+     * 整张专辑对象随帧带走（[PageNav.audiobookAlbum]，与 MV 帧带整首 Song 同理），随帧恢复。
+     */
+    @Test
+    fun `有声书专辑详情帧带专辑与封面且弹栈后不残留`() {
+        PageNav.reset()
+        PageNav.openAudiobook()
+        assertEquals(KugouLiteTab.Audiobook, PageNav.tab)
+        val album = LongaudioAlbum(id = "778899", name = "三体广播剧", coverTemplate = "{size}?id=cover", author = "刘慈欣", audioCount = 12, intro = null)
+        PageNav.openAudiobookAlbum(album)
+        assertEquals(KugouLiteTab.AudiobookAlbum, PageNav.tab)
+        assertEquals("778899", PageNav.albumId, "专辑 id 进帧，供页面按 id 拉详情")
+        assertEquals("三体广播剧", PageNav.detailTitle)
+        assertEquals(album, PageNav.audiobookAlbum, "整张专辑随帧带走，详情页首屏用它占位、不反查")
+        PageNav.pop()
+        assertEquals(KugouLiteTab.Audiobook, PageNav.tab)
+        assertEquals("", PageNav.albumId, "弹栈恢复上一层帧，详情状态不残留")
+        assertEquals(null, PageNav.audiobookAlbum)
+        PageNav.reset()
     }
 }

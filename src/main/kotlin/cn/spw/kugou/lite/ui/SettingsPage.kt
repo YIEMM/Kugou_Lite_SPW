@@ -85,6 +85,8 @@ fun SettingsPage() {
     var preloadText by remember { mutableStateOf<String?>(null) }
     // G15 播放历史上报：开关 + 阈值（10~300s，0 关闭；即时生效）
     var listenReportOn by remember { mutableStateOf(Settings.listenReportEnabled) }
+    // 弹幕开关（T-F，默认关）：镜像 Settings.danmakuEnabled。
+    var danmakuOn by remember { mutableStateOf(Settings.danmakuEnabled) }
     var listenThreshold by remember { mutableStateOf(Settings.listenReportThresholdSec) }
     var autoSign by remember { mutableStateOf(WelfareApi.autoSignIn) }
     // 待二次确认的缓存目录变更（null = 无；存储层文档要求迁移/删除二选一后才落盘）
@@ -278,8 +280,22 @@ fun SettingsPage() {
                 }
             }
 
-            // 发现页编辑入口：编辑面板是 push 进来的独立帧，返回时发现页自动刷新
-            //（PageNav.pop 对 DiscoverEditor 递增 discoverRefresh）
+            // 弹幕（T-F，MD3 适配）：歌曲弹幕的拉取、时间轴、叠加层与发送已实现（DanmakuApi /
+            // DanmakuTimeline / DanmakuOverlay），但**叠加位置尚未接入**——本插件没有自己的
+            // 全屏歌词页（歌词经 LyricsRegistry 投喂给宿主 / AMLL），叠加要挂宿主歌词区，待定。
+            // 默认关闭（R23 保守默认：改变宿主界面观感的增强，用户主动打开才生效）。
+            // 文案如实说明"暂未生效"，避免用户开了以为坏了。
+            SaltSwitchRow(
+                title = "弹幕（接入中）",
+                subtitle = "歌曲弹幕功能已实现但显示位置尚未接入，当前打开不会有可见效果",
+                checked = danmakuOn,
+                onCheckedChange = { next ->
+                    Settings.setDanmakuEnabled(next)
+                    danmakuOn = next
+                },
+            )
+
+            // 发现页编辑入口：编辑面板是 push 进来的独立帧，返回时发现页自动刷新            //（PageNav.pop 对 DiscoverEditor 递增 discoverRefresh）
             SaltSettingRow(
                 "发现页编辑",
                 subtitle = "自定义发现页的区块显示、顺序与数量",

@@ -229,6 +229,14 @@ fun DiscoverPage() {
                     EntryTile(label = "播放历史", icon = KugouIcons.History, onClick = { PageNav.openHistory() }, modifier = Modifier.weight(1f))
                     EntryTile(label = "设置", icon = KugouIcons.Settings, onClick = { PageNav.go(KugouLiteTab.Settings) }, modifier = Modifier.weight(1f))
                 }
+                // 第二行磁贴：MD3 适配新增的顶层页（T-H 有声书）。单独一行而不是挤进上面 6 个——
+                // 一行 7 个等宽磁贴文字会截断；后续新增顶层页放这一行。
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    EntryTile(label = "有声书", icon = KugouIcons.Music, onClick = { PageNav.openAudiobook() }, modifier = Modifier.weight(1f))
+                }
 
                 // ------------------------------------------------------ 私人 FM（永远独占整行）
                 if ("fm" in config.visible) {

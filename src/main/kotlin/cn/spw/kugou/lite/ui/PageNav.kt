@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import cn.spw.kugou.lite.sidecar.LongaudioApi.LongaudioAlbum
 import cn.spw.kugou.lite.sidecar.Song
 
 /**
@@ -59,6 +60,13 @@ object PageNav {
          * 按 id 反查要么再打一次接口、要么依赖某个列表驻留，都不如随帧带走。
          */
         val mvSong: Song? = null,
+
+        /**
+         * 听书专辑页要展示的专辑（T-H）。与 [mvSong] 同理：直接放对象而不是只放 id——
+         * 详情页首屏用它占位封面/作者/简介，等详情接口返回再覆盖；按 id 反查要么再打
+         * 一次接口、要么依赖某个列表驻留。
+         */
+        val audiobookAlbum: LongaudioAlbum? = null,
     )
 
     /** 导航栈：`stack[0]` 是 Home 帧之下被压住的帧，最后一个元素是当前帧之下的一层。 */
@@ -263,6 +271,30 @@ object PageNav {
         pushDetail(Frame(KugouLiteTab.Mv, title = "${song.title} MV", mvSong = song))
     }
 
+    /** 听书专辑页要展示的专辑（随帧走；帧里没有则为 null，页面只按 albumId 拉详情）。 */
+    var audiobookAlbum: LongaudioAlbum?
+        get() = current.audiobookAlbum
+        internal set(value) { current = current.copy(audiobookAlbum = value) }
+
+    /** 打开有声书（长音频）首页。 */
+    fun openAudiobook() = go(KugouLiteTab.Audiobook)
+
+    /**
+     * 打开听书专辑详情。专辑 id 复用 [albumId]、标题复用帧 title；封面模板单独走
+     * [albumCover]——详情请求返回前页面先用它占位，避免首屏空白。
+     */
+    fun openAudiobookAlbum(album: LongaudioAlbum) {
+        pushDetail(
+            Frame(
+                KugouLiteTab.AudiobookAlbum,
+                title = album.name,
+                albumId = album.id,
+                audiobookAlbum = album,
+                detailType = "audiobook",
+            ),
+        )
+    }
+
     /** 打开发现页编辑面板。 */
     fun openDiscoverEditor() {
         pushDetail(Frame(KugouLiteTab.DiscoverEditor))
@@ -333,4 +365,10 @@ enum class KugouLiteTab {
 
     /** MV 播放页（歌曲行右键进入）。 */
     Mv,
+
+    /** 有声书（长音频）首页。MD3 适配 T-H。 */
+    Audiobook,
+
+    /** 听书专辑详情（AudiobookPage 进入；专辑 id 复用 albumId）。 */
+    AudiobookAlbum,
 }

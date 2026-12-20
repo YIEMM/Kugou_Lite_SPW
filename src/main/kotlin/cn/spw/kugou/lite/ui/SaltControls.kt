@@ -100,6 +100,7 @@ val startupTabOptions: List<StartupTabOption> = listOf(
     StartupTabOption("square", "歌单广场"),
     StartupTabOption("history", "播放历史"),
     StartupTabOption("welfare", "签到日历"),
+    StartupTabOption("audiobook", "有声书"),
     StartupTabOption("settings", "设置"),
 )
 
