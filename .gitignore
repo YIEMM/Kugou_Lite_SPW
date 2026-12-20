@@ -73,3 +73,6 @@ cm.txt
 cm2.txt
 rv.txt
 docs/
+
+# 并行子代理的独立工作树（lead 2026-12-20）
+.worktrees/
