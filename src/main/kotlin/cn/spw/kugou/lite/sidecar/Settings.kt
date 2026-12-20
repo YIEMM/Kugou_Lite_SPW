@@ -42,6 +42,7 @@ object Settings {
     private const val KEY_PRELOAD_AHEAD_COUNT = "preloadAheadCount"
     private const val KEY_LISTEN_REPORT_ENABLED = "listenReportEnabled"
     private const val KEY_LISTEN_REPORT_THRESHOLD = "listenReportThresholdSec"
+    private const val KEY_DANMAKU_ENABLED = "danmakuEnabled"
 
     /** 标题栏按钮开关的键名。**已发布，不可更改**（用户配置文件里已有此键）。 */
     internal const val KEY_TITLE_BUTTON = "titleButton"
@@ -146,6 +147,18 @@ object Settings {
 
     /** G15 上报阈值（秒），0=禁用；合法域 10..300，默认 60。 */
     var listenReportThresholdSec: Int = 60
+        private set
+
+    /**
+     * 弹幕开关，键 `danmakuEnabled`，**默认 false（关闭）**。
+     *
+     * 对齐 R23 的保守默认：弹幕要叠在全屏歌词 / 播放页上，属于「改变宿主界面观感」的增强，
+     * 不该装上就开。用户主动打开才显示，出问题也知道是在这里关。
+     * 解析走 [danmakuEnabledFrom] 的「严格 true」语义：老配置文件里没有这一项、
+     * 空串、手改乱的值一律回退 false。
+     */
+    @Volatile
+    var danmakuEnabled: Boolean = false
         private set
 
     // ------------------------------------------------ 纯函数解析（供测试与 load 复用）
@@ -261,6 +274,7 @@ object Settings {
         preloadAheadCount = 7
         listenReportEnabled = true
         listenReportThresholdSec = 60
+        danmakuEnabled = false
         // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
         Diag.debugEnabled = false
     }
@@ -290,6 +304,7 @@ object Settings {
             preloadAheadCount = preloadAheadCountFrom(props.getProperty(KEY_PRELOAD_AHEAD_COUNT))
             listenReportEnabled = listenReportEnabledFrom(props.getProperty(KEY_LISTEN_REPORT_ENABLED))
             listenReportThresholdSec = listenReportThresholdFrom(props.getProperty(KEY_LISTEN_REPORT_THRESHOLD))
+            danmakuEnabled = danmakuEnabledFrom(props.getProperty(KEY_DANMAKU_ENABLED))
             // 推送调试日志开关（Diag 不反向读 Settings，依赖方向 sidecar → diag）
             Diag.debugEnabled = logDebug
             Diag.info(
@@ -403,6 +418,17 @@ object Settings {
     fun listenReportThresholdFrom(raw: String?): Int =
         raw?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(10, 300) } ?: 60
 
+    /** 弹幕开关解析：仅明确写了 true 才算开（与 [amllBridgeFrom] 同向，默认关）。 */
+    fun danmakuEnabledFrom(raw: String?): Boolean =
+        raw?.trim()?.equals("true", ignoreCase = true) == true
+
+    /** 保存弹幕开关并落盘；下次组合即生效（overlay 每次重组都读 [danmakuEnabled]）。 */
+    fun setDanmakuEnabled(v: Boolean) {
+        danmakuEnabled = v
+        save()
+        Diag.info(TAG, "弹幕已${if (v) "开启" else "关闭"}")
+    }
+
     fun setPreload(ahead: Boolean, count: Int) {
         preloadAhead = ahead
         preloadAheadCount = count.coerceIn(0, 20)
@@ -430,6 +456,7 @@ object Settings {
             setProperty(KEY_PRELOAD_AHEAD_COUNT, preloadAheadCount.toString())
                 setProperty(KEY_LISTEN_REPORT_ENABLED, listenReportEnabled.toString())
                 setProperty(KEY_LISTEN_REPORT_THRESHOLD, listenReportThresholdSec.toString())
+                setProperty(KEY_DANMAKU_ENABLED, danmakuEnabled.toString())
             }
             // 2026-12-13 起经 NAtomicProps 落盘（先写临时文件再整体替换）：直接写目标文件的话，
             // 写到一半被打断，磁盘上就是个空文件或半截文件，下次启动设置全丢或读到一半。
