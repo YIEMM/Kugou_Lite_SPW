@@ -3,6 +3,7 @@ package cn.spw.kugou.lite.ui
 import cn.spw.kugou.lite.sidecar.ListenStatsApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -117,5 +118,166 @@ class UserStatsLogicTest {
     @Test
     fun `排行类型文案`() {
         assertEquals(listOf("最近一周", "全部累计"), RANKING_TYPES.map { it.second })
+    }
+    // ------------------------------------------------------------ 已购分页状态机（PurchasedPaging）
+    //
+    // HANDOFF §18 / U2：续拉失败**页码不动**、按钮变「第 N 页加载失败，点击重试」；
+    // 首屏失败给「加载失败 + 点击重试」。这些规则以前散在 Composable 的 if 里（且重试写成
+    // page++，失败那页永远丢了），抽成纯状态机钉死。
+
+    /** 进入页面：要请求的是第 1 页，处于空闲。 */
+    @Test
+    fun `分页_初始状态请求第1页`() {
+        val p = purchasedPagingInitial<String>()
+        assertEquals(1, p.nextPageToLoad)
+        assertEquals(PurchasedPaging.Phase.IDLE, p.phase)
+        assertTrue(p.visible.isEmpty())
+        assertFalse(p.canLoadMore, "还没拿到数据，不能触发「加载更多」")
+    }
+
+    /** 首屏成功：替换列表、记下 total；还有更多则可继续，要请求的页前进到 2。 */
+    @Test
+    fun `分页_首屏成功_替换列表并前进`() {
+        val p = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a", "b"), 5)
+        assertEquals(listOf("a", "b"), p.visible)
+        assertEquals(5, p.total)
+        assertEquals(PurchasedPaging.Phase.IDLE, p.phase)
+        assertTrue(p.canLoadMore)
+        assertEquals(2, p.nextPageToLoad)
+    }
+
+    /** 续页成功：追加而不是替换，页码继续前进。 */
+    @Test
+    fun `分页_续页成功_追加并前进`() {
+        val p = purchasedPagingInitial<String>()
+            .beginLoad().onPageLoaded(1, listOf("a", "b"), 6)
+            .beginLoad().onPageLoaded(2, listOf("c", "d"), 6)
+        assertEquals(listOf("a", "b", "c", "d"), p.visible)
+        assertEquals(3, p.nextPageToLoad)
+        assertTrue(p.canLoadMore)
+        assertEquals(PurchasedPaging.Phase.IDLE, p.phase)
+    }
+
+    /**
+     * 核心规则：续拉失败后页码**不动**，重试仍请求同一页；成功后才前进。
+     * （lead 点名；变异自检抓过早期实现的重试 page++）
+     */
+    @Test
+    fun `分页_续拉失败_页码不动_重试仍请求同一页_成功后才前进`() {
+        val before = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a", "b"), 10)
+        val failed = before.beginLoad().onPageFailed("boom")
+        assertEquals(2, failed.nextPageToLoad, "失败后要重拉的仍是第 2 页")
+        assertTrue(failed.moreFailed, "按钮应变成「第 2 页加载失败，点击重试」")
+        assertEquals(listOf("a", "b"), failed.visible, "已加载的不丢")
+        assertFalse(failed.canLoadMore, "失败态下走的是「重试」而不是「加载更多」")
+        assertEquals(PurchasedPaging.Phase.IDLE, failed.phase)
+        // 重试：仍请求第 2 页
+        val retrying = failed.beginLoad()
+        assertEquals(2, retrying.nextPageToLoad)
+        assertEquals(PurchasedPaging.Phase.LOADING_MORE, retrying.phase)
+        assertFalse(retrying.moreFailed, "重试中清除失败标记（按钮变「正在加载…」）")
+        // 再失败一次：页码还是 2
+        assertEquals(2, retrying.onPageFailed("again").nextPageToLoad)
+        // 成功：才前进到第 3 页
+        val recovered = retrying.onPageLoaded(2, listOf("c"), 10)
+        assertEquals(listOf("a", "b", "c"), recovered.visible)
+        assertEquals(3, recovered.nextPageToLoad)
+        assertFalse(recovered.moreFailed)
+    }
+
+    /**
+     * 并发重复触发不重复请求：已在加载中时 beginLoad() 返回原状态（页码、phase 都不变）。
+     * 真机上 Compose 重组 / 连点会让同一个回调触发两次，没有这道闸就会同一页拉两遍、列表重复。
+     */
+    @Test
+    fun `分页_加载中重复触发不重复请求`() {
+        val loading = purchasedPagingInitial<String>().beginLoad()
+        assertEquals(PurchasedPaging.Phase.LOADING_FIRST, loading.phase)
+        // 必须是**引用**相等，不能只比值：状态机是值对象，去掉闸后 copy 出来的实例所有字段
+        // 都相同、equals 照样过（变异自检抓到过）。UI 的 loadMore() 正是靠 `target === paging`
+        // 判断「这次没有真的发起」，所以「原样返回」是契约的一部分。
+        assertSame(loading, loading.beginLoad(), "首屏在飞时再触发：原样返回，不重复发起")
+        assertEquals(1, loading.nextPageToLoad)
+
+        val more = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a"), 9).beginLoad()
+        assertEquals(PurchasedPaging.Phase.LOADING_MORE, more.phase)
+        assertSame(more, more.beginLoad(), "续页在飞时再触发：原样返回，不重复发起")
+        assertEquals(2, more.nextPageToLoad)
+        assertFalse(more.canLoadMore, "在飞时「加载更多」按钮不显示")
+    }
+
+    /** 边界：到达 total 停；上游没给 total（0）退化为无更多，不无限加载；total 比已加载还小也停。 */
+    @Test
+    fun `分页_total边界_到达则停_缺失则无更多`() {
+        val done = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a", "b"), 2)
+        assertFalse(done.canLoadMore, "已加载 = total → 到底")
+        assertEquals(2, done.nextPageToLoad, "到底后页码停在第 1 页成功态（不再触发）")
+
+        val noTotal = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a"), 0)
+        assertFalse(noTotal.canLoadMore, "上游没给 total → 无更多，不无限加载")
+
+        val weird = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a", "b"), 1)
+        assertFalse(weird.canLoadMore, "total 比已加载还小（口径漂移）也不许继续")
+
+        // total 在后到的页面才出现：以最新为准
+        val late = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, listOf("a"), 0)
+        assertFalse(late.canLoadMore)
+        val lateMore = late.beginLoad().onPageLoaded(2, listOf("b"), 99)
+        assertEquals(99, lateMore.total)
+        assertTrue(lateMore.canLoadMore)
+    }
+
+    /** 首屏失败：整块显示失败 + 重试；重试回到干净的第 1 页，并递增 epoch 驱动 effect 重拉。 */
+    @Test
+    fun `分页_首屏失败_重试从第1页重来`() {
+        val failed = purchasedPagingInitial<String>().beginLoad().onPageFailed("boom")
+        assertTrue(failed.firstScreenFailed)
+        assertFalse(failed.moreFailed, "首屏失败不是「续拉失败」")
+        assertEquals("boom", failed.error)
+        assertFalse(failed.canLoadMore)
+        assertEquals(PurchasedPaging.Phase.IDLE, failed.phase)
+        val retried = failed.retryFirstScreen()
+        assertEquals(1, retried.nextPageToLoad)
+        assertFalse(retried.firstScreenFailed)
+        assertEquals(listOf<String>(), retried.visible, "重试首屏清空旧数据（不给半截列表）")
+        assertEquals(0, retried.total)
+        assertEquals(1, retried.epoch, "epoch 递增，驱动 LaunchedEffect 重新拉首屏")
+        assertEquals(PurchasedPaging.Phase.IDLE, retried.phase)
+    }
+
+    /**
+     * 迟到的旧结果（页码不是当前在等的那一页）被丢弃，不污染列表。
+     *
+     * 这里也钉住了「首屏重拉不翻倍」在真实时序下的表现：列表已有 2 页、正在等第 3 页时，
+     * 一个迟到的第 1 页结果回来 —— 必须丢弃，而不是追加成 [a, b, c, x, y] 或覆盖成 [x, y]。
+     * （状态机的不变式：没有页成功过 ⟹ visible 为空，所以「第 1 页结果 vs 非空 visible」
+     * 只可能是迟到结果，走丢弃而不是替换分支。）
+     */
+    @Test
+    fun `分页_迟到结果不污染列表`() {
+        val twoPages = purchasedPagingInitial<String>()
+            .beginLoad().onPageLoaded(1, listOf("a", "b"), 9)
+            .beginLoad().onPageLoaded(2, listOf("c"), 9)
+        assertEquals(listOf("a", "b", "c"), twoPages.visible)
+
+        val loading3 = twoPages.beginLoad()
+        assertEquals(PurchasedPaging.Phase.LOADING_MORE, loading3.phase)
+        assertEquals(3, loading3.nextPageToLoad)
+        // 迟到的第 1 页结果：页码 1 ≠ 正在等的 3 → 丢弃
+        assertSame(loading3, loading3.onPageLoaded(1, listOf("x", "y"), 9), "丢弃 = 原样返回")
+        assertEquals(listOf("a", "b", "c"), loading3.visible, "列表不变，不翻倍也不被覆盖")
+        assertEquals(3, loading3.nextPageToLoad, "页码不动")
+        // 超前的第 4 页同理丢弃
+        assertSame(loading3, loading3.onPageLoaded(4, listOf("z"), 9), "丢弃 = 原样返回")
+        // 失败的迟到回调也不该把状态改坏：onPageFailed 不带页码，由 UI 的代号比对拦截（见 PagedSection）
+    }
+
+    /** 首屏成功但一条都没有：是合法的「没买过」，不是失败。 */
+    @Test
+    fun `分页_成功但为空_不是失败`() {
+        val p = purchasedPagingInitial<String>().beginLoad().onPageLoaded(1, emptyList(), 0)
+        assertFalse(p.firstScreenFailed)
+        assertTrue(p.isEmpty)
+        assertFalse(p.canLoadMore)
     }
 }

@@ -635,7 +635,7 @@ private fun MonthVipBlock() {
 
 // ============================================================ 已购
 
-/** 已购：单曲 / 专辑 两个分页列表。各自独立加载与重试；「加载更多」失败时页码不动、按钮变重试。 */
+/** 已购：单曲 / 专辑 两个分页列表。各自独立的 [PurchasedPaging] 状态；切换 Tab 会重建（数据不跨 Tab 保留）。 */
 @Composable
 private fun PurchasedBlock() {
     var tab by remember { mutableStateOf(0) }
@@ -648,140 +648,124 @@ private fun PurchasedBlock() {
     }
 }
 
+/**
+ * 分页编排（单曲 / 专辑共用，避免两份复制）：
+ * - 首屏由 [PurchasedPaging.epoch] 驱动（进入页面 / 首屏重试都会重拉第 1 页）；
+ * - 续页与「加载更多失败后重试」都走 [loadMore]，页码取自 [PurchasedPaging.nextPageToLoad] ——
+ *   失败时它不变，所以重试仍是同一页；
+ * - 结果按**请求时的页码**落账（不读回当前状态里的页码），迟到的旧结果由状态机丢弃；
+ * - [fetch] 在 ApiExec 后台线程跑（阻塞 HTTP 绝不在组合期调）；返回 null 或 failed=true 统一转 onPageFailed。
+ */
 @Composable
-private fun PurchasedSongsList() {
-    val state = rememberAsyncState<ListenStatsApi.PurchasedPage<ListenStatsApi.PurchasedSong>>()
-    var items by remember { mutableStateOf<List<ListenStatsApi.PurchasedSong>>(emptyList()) }
-    var total by remember { mutableStateOf(0) }
-    var page by remember { mutableStateOf(0) }
-    var failed by remember { mutableStateOf<String?>(null) }
-    var moreFailed by remember { mutableStateOf(false) }
-    var retryKey by remember { mutableStateOf(0) }
-    // retryKey：首屏重试；page：加载更多
-    LaunchedEffect(retryKey, page) {
-        if (page == 0 && retryKey == 0) page = 1
-        val target = page
-        if (target <= 0) return@LaunchedEffect
-        state.load {
-            val res = ListenStatsApi.fetchPurchasedSongs(target)
-            if (res.failed) throw RuntimeException(KugouApi.lastError ?: "加载失败")
-            res
-        }
-    }
-    LaunchedEffect(state.value) {
-        val s = state.value
-        if (s is Async.Success) {
-            val res = s.value
-            items = if (target0(page)) items + res.items else res.items
-            if (res.total > 0) total = res.total
-            moreFailed = false
-            failed = null
-        } else if (s is Async.Failure) {
-            if (page <= 1) failed = s.message else moreFailed = true
-        }
-    }
-    val c = KugouTheme.colors
-    when {
-        failed != null && items.isEmpty() -> SectionStatus("加载失败：$failed（点击重试）") { failed = null; retryKey++; page = 0; items = emptyList() }
-        items.isEmpty() && state.value !is Async.Success -> SectionStatus("正在加载…")
-        items.isEmpty() -> SectionStatus("还没有购买过单曲")
-        else -> {
-            Text3("共 $total 首", color = c.muted, maxLines = 1)
-            val songs = items.map { it.song }
-            items.forEachIndexed { index, item ->
-                val song = item.song
-                DataTableRow(
-                    index = (index + 1).toString(),
-                    coverUrl = song.coverUrl(120),
-                    title = song.title,
-                    subtitle = song.singer,
-                    album = song.albumName,
-                    duration = song.durationText,
-                    showAlbum = false,
-                    onRowClick = { playSongsFromQueue(songs, index) },
-                )
+private fun <T> PagedSection(
+    fetch: (page: Int) -> ListenStatsApi.PurchasedPage<T>?,
+    unitLabel: String,
+    emptyText: String,
+    content: @Composable (items: List<T>, loadMore: () -> Unit) -> Unit,
+) {
+    var paging by remember { mutableStateOf(purchasedPagingInitial<T>()) }
+
+    /** 拉某一页并按请求页码落账。成功但 failed=true（网络 / 业务错误）也按失败处理。 */
+    fun loadPage(page: Int, target: PurchasedPaging<T>) {
+        ApiExec.run(onResult = { res ->
+            val page0 = res.getOrNull()
+            // 代号比对：只有仍是对同一次请求（epoch 相同且页码仍是它在等的那页）才落地
+            if (paging.epoch != target.epoch || paging.nextPageToLoad != page) return@run
+            paging = if (page0 == null || page0.failed) {
+                paging.onPageFailed(KugouApi.lastError ?: "加载失败")
+            } else {
+                paging.onPageLoaded(page, page0.items, page0.total)
             }
+        }) { fetch(page) }
+    }
+
+    // 首屏：epoch 变化（进入 / 首屏重试）就重拉第 1 页
+    LaunchedEffect(paging.epoch) {
+        val target = paging.beginLoad()
+        paging = target
+        loadPage(target.nextPageToLoad, target)
+    }
+
+    /** 续页 / 重试续页：状态机保证在飞时不重复发起。 */
+    fun loadMore() {
+        val target = paging.beginLoad()
+        if (target === paging) return
+        paging = target
+        loadPage(target.nextPageToLoad, target)
+    }
+
+    val c = KugouTheme.colors
+    val p = paging
+    when {
+        p.firstScreenFailed -> SectionStatus("加载失败：${p.error ?: "未知错误"}（点击重试）") { paging = p.retryFirstScreen() }
+        p.phase == PurchasedPaging.Phase.LOADING_FIRST -> SectionStatus("正在加载…")
+        p.isEmpty -> SectionStatus(emptyText)
+        else -> {
+            Text3("共 $p.total $unitLabel", color = c.muted, maxLines = 1)
+            content(p.visible) { loadMore() }
             when {
-                state.value is Async.Loading -> SectionStatus("正在加载…")
-                moreFailed -> SectionStatus("第 ${page + 1} 页加载失败，点击重试") { moreFailed = false; page++ }
-                pageHasMore(total, items.size) -> SectionStatus("加载更多") { page++ }
+                p.phase == PurchasedPaging.Phase.LOADING_MORE -> SectionStatus("正在加载…")
+                p.moreFailed -> SectionStatus("第 ${p.nextPageToLoad} 页加载失败，点击重试") { loadMore() }
+                p.canLoadMore -> SectionStatus("加载更多") { loadMore() }
             }
         }
     }
 }
 
-/** 上一轮是否首屏（用于决定追加还是替换）。 */
-private fun target0(page: Int): Boolean = page > 1
+@Composable
+private fun PurchasedSongsList() {
+    PagedSection(
+        fetch = { page -> ListenStatsApi.fetchPurchasedSongs(page) },
+        unitLabel = "首",
+        emptyText = "还没有购买过单曲",
+    ) { items, loadMore ->
+        val songs = items.map { it.song }
+        items.forEachIndexed { index, item ->
+            val song = item.song
+            DataTableRow(
+                index = (index + 1).toString(),
+                coverUrl = song.coverUrl(120),
+                title = song.title,
+                subtitle = song.singer,
+                album = song.albumName,
+                duration = song.durationText,
+                showAlbum = false,
+                onRowClick = { playSongsFromQueue(songs, index) },
+            )
+        }
+    }
+}
 
 @Composable
 private fun PurchasedAlbumsList() {
-    val state = rememberAsyncState<ListenStatsApi.PurchasedPage<ListenStatsApi.PurchasedAlbum>>()
-    var items by remember { mutableStateOf<List<ListenStatsApi.PurchasedAlbum>>(emptyList()) }
-    var total by remember { mutableStateOf(0) }
-    var page by remember { mutableStateOf(0) }
-    var failed by remember { mutableStateOf<String?>(null) }
-    var moreFailed by remember { mutableStateOf(false) }
-    var retryKey by remember { mutableStateOf(0) }
-    LaunchedEffect(retryKey, page) {
-        if (page == 0 && retryKey == 0) page = 1
-        val target = page
-        if (target <= 0) return@LaunchedEffect
-        state.load {
-            val res = ListenStatsApi.fetchPurchasedAlbums(target)
-            if (res.failed) throw RuntimeException(KugouApi.lastError ?: "加载失败")
-            res
-        }
-    }
-    LaunchedEffect(state.value) {
-        val s = state.value
-        if (s is Async.Success) {
-            val res = s.value
-            items = if (target0(page)) items + res.items else res.items
-            if (res.total > 0) total = res.total
-            moreFailed = false
-            failed = null
-        } else if (s is Async.Failure) {
-            if (page <= 1) failed = s.message else moreFailed = true
-        }
-    }
-    val c = KugouTheme.colors
-    when {
-        failed != null && items.isEmpty() -> SectionStatus("加载失败：$failed（点击重试）") { failed = null; retryKey++; page = 0; items = emptyList() }
-        items.isEmpty() && state.value !is Async.Success -> SectionStatus("正在加载…")
-        items.isEmpty() -> SectionStatus("还没有购买过专辑")
-        else -> {
-            Text3("共 $total 张", color = c.muted, maxLines = 1)
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val cols = coverGridColumns(maxWidth.value)
-                Column(Modifier.fillMaxWidth()) {
-                    gridRows(items, cols).forEach { row ->
-                        Row(Modifier.fillMaxWidth()) {
-                            row.forEach { album ->
-                                Box(Modifier.weight(1f)) {
-                                    CoverGridCard(
-                                        coverUrl = album.coverUrl,
-                                        title = album.name,
-                                        subtitle = album.singer,
-                                        modifier = Modifier.padding(4.dp),
-                                    ) { PageNav.openAlbum(album.albumId, album.name) }
-                                }
+    PagedSection(
+        fetch = { page -> ListenStatsApi.fetchPurchasedAlbums(page) },
+        unitLabel = "张",
+        emptyText = "还没有购买过专辑",
+    ) { items, _ ->
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val cols = coverGridColumns(maxWidth.value)
+            Column(Modifier.fillMaxWidth()) {
+                gridRows(items, cols).forEach { row ->
+                    Row(Modifier.fillMaxWidth()) {
+                        row.forEach { album ->
+                            Box(Modifier.weight(1f)) {
+                                CoverGridCard(
+                                    coverUrl = album.coverUrl,
+                                    title = album.name,
+                                    subtitle = album.singer,
+                                    modifier = Modifier.padding(4.dp),
+                                ) { PageNav.openAlbum(album.albumId, album.name) }
                             }
-                            repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
                         }
+                        repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
-            }
-            when {
-                state.value is Async.Loading -> SectionStatus("正在加载…")
-                moreFailed -> SectionStatus("第 ${page + 1} 页加载失败，点击重试") { moreFailed = false; page++ }
-                pageHasMore(total, items.size) -> SectionStatus("加载更多") { page++ }
             }
         }
     }
 }
 
-/** 是否还有下一页：上游给了 total 且已加载条数没到（与 ListenStatsApi.PurchasedPage.hasMore 同口径）。 */
-private fun pageHasMore(total: Int, loaded: Int): Boolean = total > 0 && loaded < total
 
 // ============================================================ 听歌动态
 
