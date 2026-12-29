@@ -2,54 +2,62 @@ package cn.spw.kugou.lite.ui
 
 import java.util.Locale
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import cn.spw.kugou.lite.host.TrackWatcher
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import cn.spw.kugou.lite.sidecar.ArtistRef
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import cn.spw.kugou.lite.sidecar.AuthStore
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.host.PlaybackBridge
+import cn.spw.kugou.lite.host.TrackWatcher
 import cn.spw.kugou.lite.sidecar.ApiExec
+import cn.spw.kugou.lite.sidecar.ArtistRef
 import cn.spw.kugou.lite.sidecar.Async
 import cn.spw.kugou.lite.sidecar.AudioCache
+import cn.spw.kugou.lite.sidecar.AuthStore
 import cn.spw.kugou.lite.sidecar.ExploreApi
 import cn.spw.kugou.lite.sidecar.Id3CoverWriter
 import cn.spw.kugou.lite.sidecar.KugouApi
 import cn.spw.kugou.lite.sidecar.MutableAsyncState
 import cn.spw.kugou.lite.sidecar.Playlist
 import cn.spw.kugou.lite.sidecar.PlaylistManage
-import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.layout.Spacer
 import cn.spw.kugou.lite.sidecar.Rank
 import cn.spw.kugou.lite.sidecar.Song
 import cn.spw.kugou.lite.sidecar.rememberAsyncState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 我的歌单。
@@ -99,333 +107,508 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
  */
 @Composable
 fun PlaylistPage() {
+    val c = KugouTheme.colors
     val state = rememberAsyncState<KugouApi.UserPlaylistsResult>()
     var reload by remember { mutableStateOf(0) }
     var filter by remember { mutableStateOf(0) }              // 0全部 1我喜欢 2自建 3收藏
+    var searchQuery by remember { mutableStateOf("") }
     var creating by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     /** 等待二次确认删除的歌单 listid（null = 无待确认）。 */
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
-    // 2026-12-17（A4）：本地剔除名单改为进程级 PlaylistLocalRemovalStore（同锁读写）。
-    // 页面 remember 退出再进会丢，约 10 秒确认期内旧歌单会从服务端缓存里闪回来；并发丢更新也一并消除。
     val locallyRemoved = PlaylistLocalRemovalStore.locallyRemoved
-
-    /** 最近一次成功拿到的结果：重拉期间继续显示它，列表不会闪成「正在加载」。 */
     var lastGood by remember { mutableStateOf<KugouApi.UserPlaylistsResult?>(null) }
 
     LaunchedEffect(state.value) {
         val fresh = (state.value as? Async.Success)?.value ?: return@LaunchedEffect
         lastGood = fresh
-        // 每次拿到结果都走到这里（重拉会先经过 Loading，所以前后两份结果相同也会触发）
         PlaylistLocalRemovalStore.onFreshResult()
     }
     LaunchedEffect(reload) { state.load { KugouApi.userPlaylistsResult() } }
 
-    Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        val s = state.value
-        // 重拉期间（或重拉失败）退回上一次的结果，不把已有列表换成整页「正在加载」
-        val result = (s as? Async.Success)?.value ?: lastGood
-        when (result) {
-            null -> when (s) {
-                is Async.Failure -> StatusBlock("加载失败：${s.message}，点击重试", onRetry = { reload++ })
-                else -> StatusBlock("正在加载…")
-            }
-            else -> {
-                // 本地已剔除的（删除已受理、尚未回读确认）不再显示
-                val list = result.playlists.filterNot { it.listId in locallyRemoved }
-                when {
-                    result.failed && list.isEmpty() -> StatusBlock(
-                        if (KugouApi.lastNeedsLogin) "需要登录酷狗账号（token 可能已过期），点击重试"
-                        else "加载失败：${KugouApi.lastError ?: "未知错误"}，点击重试",
-                        onRetry = { reload++ },
-                    )
-                    else -> {
-                        // 系统歌单（我喜欢 listid=2 / 默认收藏 listid=1）
-                        val system = list.filter { it.isFavorites || it.listId == "1" }
-                        val own = list.filter { it.isOwn && !system.contains(it) }
-                        val collected = list.filter { !it.isOwn }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gridCols = coverGridColumns((maxWidth - 56.dp).value.coerceAtLeast(320f))
+        val twoColShortcuts = maxWidth >= 580.dp
 
-                        // ------------------------------------------- 统计卡
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            StatCard("${system.firstOrNull { it.isFavorites }?.songCount ?: 0}", "我喜欢", Modifier.weight(1f))
-                            StatCard("${own.size}", "自建歌单", Modifier.weight(1f))
-                            StatCard("${collected.size}", "收藏歌单", Modifier.weight(1f))
-                        }
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val s = state.value
+            val result = (s as? Async.Success)?.value ?: lastGood
+            when (result) {
+                null -> when (s) {
+                    is Async.Failure -> StatusBlock("加载失败：${s.message}，点击重试", onRetry = { reload++ })
+                    else -> StatusBlock("正在加载我的歌单…")
+                }
+                else -> {
+                    val list = result.playlists.filterNot { it.listId in locallyRemoved }
+                    when {
+                        result.failed && list.isEmpty() -> StatusBlock(
+                            if (KugouApi.lastNeedsLogin) "需要登录酷狗账号（token 可能已过期），点击重试"
+                            else "加载失败：${KugouApi.lastError ?: "未知错误"}，点击重试",
+                            onRetry = { reload++ },
+                        )
+                        else -> {
+                            // 系统歌单（我喜欢 listid=2 / 默认收藏 listid=1）
+                            val system = list.filter { it.isFavorites || it.listId == "1" }
+                            val own = list.filter { it.isOwn && !system.contains(it) }
+                            val collected = list.filter { !it.isOwn }
 
-                        // ------------------------------------------- 过滤 Tab
-                        val tabs = listOf("全部 ${list.size}", "我喜欢", "自建 ${own.size}", "收藏 ${collected.size}")
-                        SlidingTabBar(tabs = tabs, selected = filter, onSelect = { filter = it })
-
-                        // ------------------------------------------- 工具栏（新建）
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text3(
-                                text = "＋ 新建歌单",
-                                color = KugouTheme.colors.text,
-                                modifier = Modifier.clickable {
-                                    creating = !creating
-                                    newName = ""
-                                    notice = null
-                                },
-                            )
-                        }
-
-                        // 新建输入行
-                        if (creating) {
-                            SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    InlineField(
-                                        value = newName,
-                                        placeholder = "歌单名称",
-                                        onValueChange = { newName = it },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text3(
-                                        text = if (busy) "创建中…" else "确定",
-                                        color = if (busy) KugouTheme.colors.faint else KugouTheme.colors.text,
-                                        modifier = Modifier
-                                            .padding(start = 12.dp)
-                                            .clickable(enabled = !busy && newName.isNotBlank()) {
-                                                busy = true
-                                                val name = newName.trim()
-                                                ApiExec.run(onResult = {
-                                                    busy = false
-                                                    if (it.getOrNull() == null) {
-                                                        notice = if (KugouApi.lastNeedsLogin) "请先登录" else "创建失败"
-                                                    } else {
-                                                        creating = false
-                                                        newName = ""
-                                                        reload++   // 重新拉列表确认
-                                                    }
-                                                }) { PlaylistManage.create(name) }
+                            // 同步右侧悬浮竖向栏
+                            LaunchedEffect(filter, list.size, own.size, collected.size) {
+                                HubRailState.update(
+                                    ownerKey = "playlists",
+                                    newItems = listOf(
+                                        HubRailItem(
+                                            label = "全部",
+                                            count = list.size,
+                                            selected = filter == 0,
+                                            onClick = { filter = 0 },
+                                        ),
+                                        HubRailItem(
+                                            label = "我喜欢",
+                                            count = system.firstOrNull { it.isFavorites }?.songCount,
+                                            selected = filter == 1,
+                                            onClick = { filter = 1 },
+                                        ),
+                                        HubRailItem(
+                                            label = "自建",
+                                            count = own.size,
+                                            selected = filter == 2,
+                                            onClick = { filter = 2 },
+                                        ),
+                                        HubRailItem(
+                                            label = "收藏",
+                                            count = collected.size,
+                                            selected = filter == 3,
+                                            onClick = { filter = 3 },
+                                        ),
+                                        HubRailItem(
+                                            label = "新建",
+                                            icon = HubAddIcon,
+                                            isAction = true,
+                                            onClick = {
+                                                creating = !creating
+                                                newName = ""
+                                                notice = null
                                             },
-                                    )
+                                        ),
+                                    ),
+                                )
+                            }
+
+                            val shownBase: List<Playlist> = when (filter) {
+                                1 -> system
+                                2 -> own
+                                3 -> collected
+                                else -> list
+                            }
+                            val trimmedQuery = searchQuery.trim()
+                            val shown: List<Playlist> = remember(shownBase, trimmedQuery) {
+                                if (trimmedQuery.isEmpty()) shownBase
+                                else {
+                                    val q = trimmedQuery.lowercase(Locale.ROOT)
+                                    shownBase.filter { it.name.lowercase(Locale.ROOT).contains(q) }
                                 }
                             }
-                        }
+                            val filterLabel = when (filter) {
+                                1 -> "我喜欢"
+                                2 -> "自建歌单"
+                                3 -> "收藏歌单"
+                                else -> "全部歌单"
+                            }
 
-                        notice?.let {
-                            Text3(
-                                text = it,
-                                color = KugouTheme.colors.muted,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            )
-                        }
-
-                        // 重拉失败但手里还有上一次的结果：照常显示，并说明这是旧数据
-                        if (result.failed) {
-                            Text3(
-                                text = "列表刷新失败（${KugouApi.lastError ?: "网络异常"}），显示的是上一次的结果，点击重试",
-                                color = KugouTheme.colors.muted,
+                            // 顶部工具栏：分类统计 + 新建入口 + 页内搜索框
+                            Row(
                                 modifier = Modifier
-                                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                                    .clickable { reload++ },
-                            )
-                        }
-
-                        // ------------------------------------------- 分组网格
-                        val shown: List<Playlist> = when (filter) {
-                            1 -> system
-                            2 -> own
-                            3 -> collected
-                            else -> list
-                        }
-
-                        if (shown.isEmpty()) {
-                            StatusBlock("这里还没有歌单")
-                        } else {
-                            SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                val cols = coverGridColumns(maxWidth.value)
-                                Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                                    gridRows(shown, cols).forEach { row ->
-                                        Row(Modifier.fillMaxWidth()) {
-                                            row.forEach { pl ->
-                                                Box(Modifier.weight(1f)) {
-                                                    CoverGridCard(
-                                                        coverUrl = pl.coverAt(300),
-                                                        title = (if (pl.isFavorites) "♥ " else "") + pl.name,
-                                                        subtitle = "${pl.songCount} 首",
-                                                        modifier = Modifier.padding(4.dp),
-                                                    ) { PageNav.openPlaylist(pl.id, pl.name, pl.songCount, pl.listId) }
-                                                    // 自建歌单：行尾「…」→ 两步确认删除
-                                                    // （误触即永久删歌单，必须有确认层）
-                                                    if (pl.isOwn && !system.contains(pl)) {
-                                                        if (pendingDeleteId == pl.listId) {
-                                                            // ---- 确认态：铺满整卡的确认条，避免误触
-                                                            Row(
-                                                                Modifier
-                                                                    .matchParentSize()
-                                                                    .background(
-                                                                        KugouTheme.colors.subtle,
-                                                                        androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
-                                                                    ),
-                                                                horizontalArrangement = Arrangement.Center,
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                            ) {
-                                                                Text3(
-                                                                    text = "取消",
-                                                                    color = KugouTheme.colors.muted,
-                                                                    modifier = Modifier
-                                                                        .clickable { pendingDeleteId = null }
-                                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                                                )
-                                                                Text3(
-                                                                    text = if (busy) "删除中…" else "确认删除",
-                                                                    color = if (busy) KugouTheme.colors.faint else KugouTheme.colors.danger,
-                                                                    modifier = Modifier
-                                                                        .clickable(enabled = !busy) {
-                                                                            busy = true
-                                                                            val id = pl.listId
-                                                                            val nm = pl.name
-                                                                            ApiExec.run(onResult = { res ->
-                                                                                val ok = res.getOrDefault(false)
-                                                                                busy = false
-                                                                                pendingDeleteId = null
-                                                                                notice = when {
-                                                                                    !ok && KugouApi.lastNeedsLogin -> "请先登录"
-                                                                                    !ok -> "删除失败：${KugouApi.lastError ?: "未知原因"}"
-                                                                                    else -> "已删除「$nm」"
-                                                                                }
-                                                                                if (ok) {
-                                                                                    // 先本地剔除：服务端读缓存有 3–8 秒延迟，马上重拉会把它又拉回来
-                                                                                    PlaylistLocalRemovalStore.markRemoved(id)
-                                                                                    // 后台确认消失（读缓存延迟）。
-                                                                                    // 注意：Sleep 在独立线程做，不占 ApiExec 池。
-                                                                                    Thread {
-                                                                                        try {
-                                                                                            val gone = PlaylistManage.verifyGone(id)
-                                                                                            if (!gone) {
-                                                                                                notice = "「$nm」服务端尚未确认删除，请稍后刷新确认"
-                                                                                            }
-                                                                                        } finally {
-                                                                                            // 先移出「确认中」再触发重拉：这次重拉的结果只代表这个歌单的确认，
-                                                                                            // 名单里别的还在确认中的歌单要靠这个标记继续剔除。
-                                                                                            PlaylistLocalRemovalStore.finishVerify(id)
-                                                                                        }
-                                                                                        // 无论确认与否，最后都按服务端重拉一次（已标记绕过边车缓存），
-                                                                                        // 让列表回到真实状态。这次重拉拿到结果后解除本地剔除：
-                                                                                        // 服务端还留着它，就让它重新出现（见 locallyRemovedAfterReload）
-                                                                                        PlaylistLocalRemovalStore.requestUnhideOnFresh()
-                                                                                        reload++
-                                                                                    }.apply { isDaemon = true }.start()
-                                                                                }
-                                                                            }) {
-                                                                                // N15：删除接口的 type 必须按歌单来源传（0=自建 1=收藏），
-                                                                                // 传错上游直接拒绝 —— 自建歌单此前因此删不掉。
-                                                                                PlaylistManage.delete(id, pl.type)
-                                                                            }
-                                                                        }
-                                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                                                )
-                                                            }
-                                                        } else {
-                                                            Text3(
-                                                                text = "…",
-                                                                color = KugouTheme.colors.muted,
-                                                                modifier = Modifier
-                                                                    .align(Alignment.TopEnd)
-                                                                    .padding(end = 2.dp)
-                                                                    .background(
-                                                                        KugouTheme.colors.cardBackground,
-                                                                        androidx.compose.foundation.shape.RoundedCornerShape(4.dp),
-                                                                    )
-                                                                    .clickable { pendingDeleteId = pl.listId }
-                                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                }
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    BasicText(
+                                        text = if (trimmedQuery.isEmpty()) "$filterLabel · ${shownBase.size}" else "匹配 ${shown.size} / ${shownBase.size}",
+                                        style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(if (creating) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.07f))
+                                            .border(
+                                                1.dp,
+                                                if (creating) c.accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.10f),
+                                                RoundedCornerShape(15.dp),
+                                            )
+                                            .clickable {
+                                                creating = !creating
+                                                newName = ""
+                                                notice = null
                                             }
-                                            repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+                                            .padding(horizontal = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        KugouIcon(HubAddIcon, size = 13.dp, tint = c.text)
+                                        BasicText(
+                                            text = "新建",
+                                            style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                        )
+                                    }
+                                }
+                                AppleInlineSearchBox(
+                                    query = searchQuery,
+                                    onQueryChange = { searchQuery = it },
+                                    placeholder = "搜索我的歌单",
+                                    modifier = Modifier.widthIn(min = 160.dp, max = 230.dp),
+                                )
+                            }
+
+                            // 新建歌单输入卡片
+                            if (creating) {
+                                SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(36.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color.White.copy(alpha = 0.06f))
+                                                .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                                                .padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.CenterStart,
+                                        ) {
+                                            InlineField(
+                                                value = newName,
+                                                placeholder = "输入新歌单名称",
+                                                onValueChange = { newName = it },
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .height(34.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color.White.copy(alpha = 0.07f))
+                                                .clickable {
+                                                    creating = false
+                                                    newName = ""
+                                                }
+                                                .padding(horizontal = 14.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            BasicText(
+                                                text = "取消",
+                                                style = TextStyle(color = c.muted, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                            )
+                                        }
+                                        val canSubmit = !busy && newName.isNotBlank()
+                                        Box(
+                                            modifier = Modifier
+                                                .height(34.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (canSubmit) c.accent else Color.White.copy(alpha = 0.06f))
+                                                .clickable(enabled = canSubmit) {
+                                                    busy = true
+                                                    val name = newName.trim()
+                                                    ApiExec.runInteractive(scope = "user:playlist", onResult = {
+                                                        busy = false
+                                                        if (it.getOrNull() == null) {
+                                                            notice = if (KugouApi.lastNeedsLogin) "请先登录" else "创建失败"
+                                                        } else {
+                                                            creating = false
+                                                            newName = ""
+                                                            reload++
+                                                        }
+                                                    }) { PlaylistManage.create(name) }
+                                                }
+                                                .padding(horizontal = 16.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            BasicText(
+                                                text = if (busy) "创建中…" else "确定",
+                                                style = TextStyle(
+                                                    color = if (canSubmit) Color.White else c.faint,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                            )
                                         }
                                     }
                                 }
+                            }
+
+                            notice?.let { msg ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White.copy(alpha = 0.07f))
+                                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                                        .clickable { notice = null }
+                                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    BasicText(
+                                        text = msg,
+                                        style = TextStyle(color = c.text, fontSize = 13.sp),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    BasicText(
+                                        text = "×",
+                                        style = TextStyle(color = c.muted, fontSize = 14.sp),
+                                        modifier = Modifier.padding(start = 8.dp),
+                                    )
+                                }
+                            }
+
+                            if (result.failed) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White.copy(alpha = 0.07f))
+                                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                                        .clickable { reload++ }
+                                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    BasicText(
+                                        text = "列表刷新失败（${KugouApi.lastError ?: "网络异常"}），显示的是上一次的结果，点击重试",
+                                        style = TextStyle(color = c.muted, fontSize = 12.5.sp),
+                                    )
+                                }
+                            }
+
+                            // 分组封面网格
+                            if (shown.isEmpty()) {
+                                StatusBlock(
+                                    if (trimmedQuery.isNotEmpty()) "未找到与「$trimmedQuery」匹配的歌单"
+                                    else "这里还没有歌单",
+                                )
+                            } else {
+                                SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        gridRows(shown, gridCols).forEach { row ->
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                row.forEach { pl ->
+                                                    Box(Modifier.weight(1f)) {
+                                                        CoverGridCard(
+                                                            coverUrl = pl.coverAt(300),
+                                                            title = pl.name,
+                                                            subtitle = if (pl.isFavorites) "我喜欢 · ${pl.songCount} 首" else "${pl.songCount} 首",
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                        ) { PageNav.openPlaylist(pl.id, pl.name, pl.songCount, pl.listId, pl.coverAt(480).orEmpty()) }
+
+                                                        if (pl.isOwn && !system.contains(pl)) {
+                                                            if (pendingDeleteId == pl.listId) {
+                                                                Row(
+                                                                    modifier = Modifier
+                                                                        .matchParentSize()
+                                                                        .clip(RoundedCornerShape(10.dp))
+                                                                        .background(Color.Black.copy(alpha = 0.68f))
+                                                                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
+                                                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                                                    verticalAlignment = Alignment.CenterVertically,
+                                                                ) {
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .clip(RoundedCornerShape(8.dp))
+                                                                            .background(Color.White.copy(alpha = 0.14f))
+                                                                            .clickable { pendingDeleteId = null }
+                                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                                    ) {
+                                                                        BasicText(
+                                                                            text = "取消",
+                                                                            style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                                                        )
+                                                                    }
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .clip(RoundedCornerShape(8.dp))
+                                                                            .background(c.danger.copy(alpha = 0.88f))
+                                                                            .clickable(enabled = !busy) {
+                                                                                busy = true
+                                                                                val id = pl.listId
+                                                                                val nm = pl.name
+                                                                                ApiExec.runInteractive(scope = "user:playlist", onResult = { res ->
+                                                                                    val ok = res.getOrDefault(false)
+                                                                                    busy = false
+                                                                                    pendingDeleteId = null
+                                                                                    notice = when {
+                                                                                        !ok && KugouApi.lastNeedsLogin -> "请先登录"
+                                                                                        !ok -> "删除失败：${KugouApi.lastError ?: "未知原因"}"
+                                                                                        else -> "已删除「$nm」"
+                                                                                    }
+                                                                                    if (ok) {
+                                                                                        PlaylistLocalRemovalStore.markRemoved(id)
+                                                                                        Thread {
+                                                                                            try {
+                                                                                                val gone = PlaylistManage.verifyGone(id)
+                                                                                                if (!gone) {
+                                                                                                    notice = "「$nm」服务端尚未确认删除，请稍后刷新确认"
+                                                                                                }
+                                                                                            } finally {
+                                                                                                PlaylistLocalRemovalStore.finishVerify(id)
+                                                                                            }
+                                                                                            PlaylistLocalRemovalStore.requestUnhideOnFresh()
+                                                                                            reload++
+                                                                                        }.apply { isDaemon = true }.start()
+                                                                                    }
+                                                                                }) {
+                                                                                    PlaylistManage.delete(id, pl.type)
+                                                                                }
+                                                                            }
+                                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                                    ) {
+                                                                        BasicText(
+                                                                            text = if (busy) "删除中…" else "确认删除",
+                                                                            style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                                                        )
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .align(Alignment.TopEnd)
+                                                                        .padding(6.dp)
+                                                                        .size(26.dp)
+                                                                        .clip(RoundedCornerShape(8.dp))
+                                                                        .background(Color.Black.copy(alpha = 0.45f))
+                                                                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(8.dp))
+                                                                        .clickable { pendingDeleteId = pl.listId },
+                                                                    contentAlignment = Alignment.Center,
+                                                                ) {
+                                                                    KugouIcon(GameIcons.Trash, size = 13.dp, tint = Color.White.copy(alpha = 0.88f))
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                repeat(gridCols - row.size) { Spacer(Modifier.weight(1f)) }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+
+                    // 账号快捷入口：签到日历 + 听歌数据（宽屏双列并排，窄屏纵向堆叠）
+                    val monthPrefix = java.time.LocalDate.now().let {
+                        "${it.year}-${it.monthValue.toString().padStart(2, '0')}"
+                    }
+                    val signedCount = cn.spw.kugou.lite.sidecar.WelfareApi
+                        .signedDays(AuthStore.userId.orEmpty())
+                        .count { it.startsWith(monthPrefix) }
+
+                    if (twoColShortcuts) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AccountShortcutCard(
+                                icon = GameIcons.Daily,
+                                title = "签到日历",
+                                subtitle = "本月已打卡 $signedCount 天 · 领畅听/概念版 VIP",
+                                onClick = { PageNav.go(KugouLiteTab.Welfare) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AccountShortcutCard(
+                                icon = GameIcons.Chart,
+                                title = "听歌数据",
+                                subtitle = "听歌等级 · 排行 · 音乐偏好 · 已购 · 动态",
+                                onClick = { PageNav.openUserStats() },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            AccountShortcutCard(
+                                icon = GameIcons.Daily,
+                                title = "签到日历",
+                                subtitle = "本月已打卡 $signedCount 天 · 领畅听/概念版 VIP",
+                                onClick = { PageNav.go(KugouLiteTab.Welfare) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            AccountShortcutCard(
+                                icon = GameIcons.Chart,
+                                title = "听歌数据",
+                                subtitle = "听歌等级 · 排行 · 音乐偏好 · 已购 · 动态",
+                                onClick = { PageNav.openUserStats() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
-
-                        // ------------------------------------------- 签到日历入口
-                        // 对应 md3「我的」页会员卡片左侧入口：一个独立的二级页，
-                        // 不在设置里堆表单（用户明确要求 MD3 那种形式）。
-                        val monthPrefix = java.time.LocalDate.now().let {
-                            "${it.year}-${it.monthValue.toString().padStart(2, '0')}"
-                        }
-                        val signedCount = cn.spw.kugou.lite.sidecar.WelfareApi
-                            .signedDays(AuthStore.userId.orEmpty())
-                            .count { it.startsWith(monthPrefix) }
-                        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable { PageNav.go(KugouLiteTab.Welfare) }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text3("签到日历", color = KugouTheme.colors.text)
-                                    Text3(
-                                        text = "本月已打卡 $signedCount 天 · 领畅听/概念版 VIP",
-                                        color = KugouTheme.colors.muted,
-                                        modifier = Modifier.padding(top = 2.dp),
-                                    )
-                                }
-                                Text3("›", color = KugouTheme.colors.faint)
-                            }
-                        }
-
-                        // 听歌数据入口（T-G，MD3 适配）：与签到日历同级——都是「账号在酷狗那边的记录」。
-                        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable { PageNav.openUserStats() }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text3("听歌数据", color = KugouTheme.colors.text)
-                                    Text3(
-                                        text = "听歌等级 · 排行 · 音乐偏好 · 已购 · 动态",
-                                        color = KugouTheme.colors.muted,
-                                        modifier = Modifier.padding(top = 2.dp),
-                                    )
-                                }
-                                Text3("›", color = KugouTheme.colors.faint)
-                            }
-                        }
-
             }
         }
     }
 }
 
-/** 统计卡：大数字 + 小标签（中性底色，不用 accent）。 */
+/** 我的音乐页快捷入口玻璃卡（签到日历 / 听歌数据）。 */
 @Composable
-private fun StatCard(value: String, label: String, modifier: Modifier = Modifier) {
-    androidx.compose.foundation.layout.Box(
-        modifier
-            .background(KugouTheme.colors.subtle, androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-    ) {
-        Column {
-            Text3(text = value, color = KugouTheme.colors.text)
-            Text3(text = label, color = KugouTheme.colors.muted, modifier = Modifier.padding(top = 1.dp))
+private fun AccountShortcutCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = KugouTheme.colors
+    SaltCard(modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(c.accent.copy(alpha = 0.14f))
+                    .border(1.dp, c.accent.copy(alpha = 0.24f), RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                KugouIcon(icon, size = 18.dp, tint = c.accent)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                BasicText(
+                    text = title,
+                    style = TextStyle(color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                BasicText(
+                    text = subtitle,
+                    style = TextStyle(color = c.muted, fontSize = 12.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            KugouIcon(GameIcons.ChevronRight, size = 16.dp, tint = c.faint)
         }
     }
 }
@@ -480,43 +663,86 @@ private fun StatusBlock(text: String, onRetry: (() -> Unit)? = null) {
     }
 }
 
-/** 排行榜列表（封面网格，点卡片进统一详情页）。 */
+/** 排行榜列表（Apple Music + SaltUI 通透重构：自适应封面画廊 + 页内实时搜索）。 */
 @Composable
 fun RankPage() {
+    val c = KugouTheme.colors
     val state = rememberAsyncState<List<Rank>?>()
-    LaunchedEffect(Unit) { state.load { KugouApi.ranks() } }
+    var reload by remember { mutableStateOf(0) }
+    var searchQuery by remember { mutableStateOf("") }
+    LaunchedEffect(reload) { state.load { KugouApi.ranks() } }
 
-    Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        when (val s = state.value) {
-            is Async.Idle, is Async.Loading -> StatusBlock("正在加载…")
-            is Async.Failure -> StatusBlock("加载失败：${s.message}")
-            is Async.Success -> {
-                val list = s.value
-                when {
-                    list == null -> StatusBlock(
-                        if (KugouApi.lastNeedsLogin) "需要登录酷狗账号"
-                        else "加载失败：${KugouApi.lastError ?: "未知错误"}",
-                    )
-                    list.isEmpty() -> StatusBlock("暂无榜单")
-                    else -> {
-                        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                            val cols = coverGridColumns(maxWidth.value)
-                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                                gridRows(list, cols).forEach { row ->
-                                    Row(Modifier.fillMaxWidth()) {
-                                        row.forEach { r ->
-                                            CoverGridCard(
-                                                coverUrl = r.coverUrl?.replace("{size}", "300"),
-                                                title = r.name,
-                                                subtitle = if (r.songCount > 0) "${r.songCount} 首" else "榜单",
-                                                modifier = Modifier.weight(1f).padding(4.dp),
-                                            ) { PageNav.openRank(r.id, r.name) }
-                                        }
-                                        repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
-                                    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cols = coverGridColumns((maxWidth - 56.dp).value.coerceAtLeast(320f))
+
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (val s = state.value) {
+                is Async.Idle, is Async.Loading -> StatusBlock("正在加载排行榜…")
+                is Async.Failure -> StatusBlock("加载失败：${s.message}，点击重试", onRetry = { reload++ })
+                is Async.Success -> {
+                    val list = s.value
+                    when {
+                        list == null -> StatusBlock(
+                            if (KugouApi.lastNeedsLogin) "需要登录酷狗账号，点击重试"
+                            else "加载失败：${KugouApi.lastError ?: "未知错误"}，点击重试",
+                            onRetry = { reload++ },
+                        )
+                        list.isEmpty() -> StatusBlock("暂无榜单")
+                        else -> {
+                            val trimmedQuery = searchQuery.trim()
+                            val filtered = remember(list, trimmedQuery) {
+                                if (trimmedQuery.isEmpty()) list
+                                else {
+                                    val q = trimmedQuery.lowercase(Locale.ROOT)
+                                    list.filter { it.name.lowercase(Locale.ROOT).contains(q) }
                                 }
                             }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 20.dp, end = 16.dp, top = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                BasicText(
+                                    text = if (trimmedQuery.isEmpty()) "全部榜单 · ${list.size} 个" else "匹配 ${filtered.size} / ${list.size} 个",
+                                    style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                                )
+                                AppleInlineSearchBox(
+                                    query = searchQuery,
+                                    onQueryChange = { searchQuery = it },
+                                    placeholder = "搜索排行榜",
+                                    modifier = Modifier.widthIn(min = 160.dp, max = 230.dp),
+                                )
+                            }
+
+                            if (filtered.isEmpty()) {
+                                StatusBlock("未找到与「$trimmedQuery」匹配的榜单")
+                            } else {
+                                SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        gridRows(filtered, cols).forEach { row ->
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                row.forEach { r ->
+                                                    CoverGridCard(
+                                                        coverUrl = r.coverUrl?.replace("{size}", "300"),
+                                                        title = r.name,
+                                                        subtitle = if (r.songCount > 0) "${r.songCount} 首" else "榜单",
+                                                        modifier = Modifier.weight(1f),
+                                                    ) { PageNav.openRank(r.id, r.name) }
+                                                }
+                                                repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -527,131 +753,261 @@ fun RankPage() {
 }
 
 /**
- * 每日推荐：今日 / 风格推荐 / 历史 三个 Tab。
- *
- * - **今日**：`/everyday/recommend`（现有 `KugouApi.dailyRecommend`）
- * - **风格推荐**：`/everyday/style/recommend?tagid=`，tagid 用实测可用的
- *   `S14`（华语流行）等；首版把「风格」做成 chips 供切换
- * - **历史**：`/everyday/history` → 按日期分组，选中某天再展示曲目表格
+ * 每日推荐（Apple Music + SaltUI 通透重构）：
+ * - 分段胶囊 `AppleSegmentedPills`（今日 / 风格推荐 / 历史）+ 播放全部 + 页内实时搜索；
+ * - 风格推荐采用玻璃质感胶囊 chips；历史支持按日回看与快速返回。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DailyPage() {
+    val c = KugouTheme.colors
     val today = rememberAsyncState<List<Song>?>()
     val style = rememberAsyncState<List<Song>>()
     val history = rememberAsyncState<List<ExploreApi.EverydayDay>>()
     var tab by remember { mutableStateOf(0) }
     var styleTag by remember { mutableStateOf("S14") }
     var pickedDay by remember { mutableStateOf<ExploreApi.EverydayDay?>(null) }
+    var searchQuery by remember(tab, styleTag, pickedDay) { mutableStateOf("") }
+    var todayRetry by remember { mutableStateOf(0) }
+    var styleRetry by remember { mutableStateOf(0) }
+    var historyRetry by remember { mutableStateOf(0) }
 
-    LaunchedEffect(Unit) { today.load { KugouApi.dailyRecommend() } }
-    LaunchedEffect(styleTag) { style.load { ExploreApi.styleRecommend(styleTag) } }
-    LaunchedEffect(Unit) { history.load { ExploreApi.everydayHistory() } }
+    LaunchedEffect(todayRetry) { today.load { KugouApi.dailyRecommend() } }
+    LaunchedEffect(styleTag, styleRetry) { style.load { ExploreApi.styleRecommend(styleTag) } }
+    LaunchedEffect(historyRetry) { history.load { ExploreApi.everydayHistory() } }
 
-    Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        SlidingTabBar(
-            tabs = listOf("今日", "风格推荐", "历史"),
-            selected = tab,
-            onSelect = { tab = it },
-        )
+    val activeSongs: List<Song> = when (tab) {
+        0 -> (today.value as? Async.Success)?.value.orEmpty()
+        1 -> (style.value as? Async.Success)?.value.orEmpty()
+        else -> pickedDay?.songs.orEmpty()
+    }
+    val trimmedQuery = searchQuery.trim()
 
-        when (tab) {
-            0 -> SongTableState(today.value, "今日暂无推荐")
-            1 -> {
-                // 风格 chips（实测 S14=华语流行；其余 tagid 真机可再扩）
-                val styles = listOf("S14" to "华语流行", "S13" to "欧美", "S15" to "日语", "S16" to "韩语")
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    androidx.compose.foundation.layout.FlowRow {
-                        styles.forEach { (id, label) ->
-                            Text3(
-                                text = label,
-                                color = if (id == styleTag) KugouTheme.colors.text else KugouTheme.colors.muted,
-                                modifier = Modifier
-                                    .padding(end = 8.dp, bottom = 8.dp)
-                                    .background(
-                                        if (id == styleTag) KugouTheme.colors.selectedBackground else KugouTheme.colors.subtle,
-                                        androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
-                                    )
-                                    .clickable { styleTag = id }
-                                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                            )
-                        }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val showAlbum = maxWidth.value >= TABLE_ALBUM_MIN_WIDTH_DP
+
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // 顶部工具栏：分段胶囊 + 播放全部 + 实时搜索框
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AppleSegmentedPills(
+                        tabs = listOf("今日", "风格推荐", "历史"),
+                        selected = tab,
+                        onSelect = { tab = it },
+                    )
+                    if (activeSongs.isNotEmpty()) {
+                        AppleHeroActionButton(
+                            text = "播放全部",
+                            icon = GameIcons.Play,
+                            primary = true,
+                            onDark = false,
+                            onClick = { playSongsFromQueue(activeSongs, 0, sourceLabel = "每日推荐", sourceAction = { PageNav.openDaily() }) },
+                        )
                     }
                 }
-                SongTableState(style.value, "该风格暂无推荐")
+                AppleInlineSearchBox(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = if (tab == 2 && pickedDay == null) "搜索推荐日期" else "搜索推荐歌曲",
+                    modifier = Modifier.widthIn(min = 150.dp, max = 230.dp),
+                )
             }
-            else -> {
-                val days = (history.value as? Async.Success)?.value.orEmpty()
-                val day = pickedDay
-                if (day == null) {
-                    if (days.isEmpty()) {
-                        StatusBlock("暂无推荐历史")
-                    } else {
-                        SaltGroupTitle("推荐历史")
-                        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                            days.forEach { d ->
-                                CollectionRow(
-                                    coverUrl = d.songs.firstOrNull()?.coverUrl(240),
-                                    title = d.title,
-                                    subtitle = "${d.songs.size} 首",
-                                    onClick = { pickedDay = d },
+
+            when (tab) {
+                0 -> SongTableState(
+                    state = today.value,
+                    emptyText = "今日暂无推荐",
+                    showAlbum = showAlbum,
+                    searchQuery = trimmedQuery,
+                    onRetry = { todayRetry++ },
+                )
+                1 -> {
+                    val styles = listOf("S14" to "华语流行", "S13" to "欧美", "S15" to "日语", "S16" to "韩语")
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        styles.forEach { (id, label) ->
+                            val selected = id == styleTag
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                    .border(
+                                        1.dp,
+                                        if (selected) c.accent.copy(alpha = 0.50f) else Color.White.copy(alpha = 0.09f),
+                                        RoundedCornerShape(999.dp),
+                                    )
+                                    .clickable { styleTag = id }
+                                    .padding(horizontal = 13.dp, vertical = 5.dp),
+                            ) {
+                                BasicText(
+                                    text = label,
+                                    style = TextStyle(
+                                        color = if (selected) c.text else c.muted,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    maxLines = 1,
                                 )
                             }
                         }
                     }
-                } else {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text3(
-                            text = "‹ 返回日期",
-                            color = KugouTheme.colors.text,
-                            modifier = Modifier.clickable { pickedDay = null },
-                        )
-                        Text3(
-                            text = day.title,
-                            color = KugouTheme.colors.muted,
-                            modifier = Modifier.padding(start = 12.dp),
-                            maxLines = 1,
-                        )
+                    SongTableState(
+                        state = style.value,
+                        emptyText = "该风格暂无推荐",
+                        showAlbum = showAlbum,
+                        searchQuery = trimmedQuery,
+                        onRetry = { styleRetry++ },
+                    )
+                }
+                else -> {
+                    when (val hs = history.value) {
+                        is Async.Idle, is Async.Loading -> StatusBlock("正在加载推荐历史…")
+                        is Async.Failure -> StatusBlock("加载失败：${hs.message}，点击重试", onRetry = { historyRetry++ })
+                        is Async.Success -> {
+                            val days = hs.value
+                            val day = pickedDay
+                            if (day == null) {
+                                val filteredDays = remember(days, trimmedQuery) {
+                                    if (trimmedQuery.isEmpty()) days
+                                    else {
+                                        val q = trimmedQuery.lowercase(Locale.ROOT)
+                                        days.filter { it.title.lowercase(Locale.ROOT).contains(q) }
+                                    }
+                                }
+                                when {
+                                    days.isEmpty() -> StatusBlock("暂无推荐历史")
+                                    filteredDays.isEmpty() -> StatusBlock("未找到与「$trimmedQuery」匹配的推荐日期")
+                                    else -> SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                                        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                            filteredDays.forEach { d ->
+                                                CollectionRow(
+                                                    coverUrl = d.songs.firstOrNull()?.coverUrl(240),
+                                                    title = d.title,
+                                                    subtitle = "${d.songs.size} 首",
+                                                    onClick = { pickedDay = d },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(15.dp))
+                                            .clickable { pickedDay = null }
+                                            .padding(horizontal = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        KugouIcon(GameIcons.Prev, size = 12.dp, tint = c.text)
+                                        BasicText(
+                                            text = "返回日期",
+                                            style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                        )
+                                    }
+                                    BasicText(
+                                        text = "${day.title} · ${day.songs.size} 首",
+                                        style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                SongTableState(
+                                    state = Async.Success(day.songs),
+                                    emptyText = "该日无曲目",
+                                    showAlbum = showAlbum,
+                                    searchQuery = trimmedQuery,
+                                )
+                            }
+                        }
                     }
-                    SongTableState(Async.Success(day.songs), "该日无曲目")
                 }
             }
         }
     }
 }
 
-/** 歌曲表格状态渲染（Daily 页内部复用）。 */
+/** 歌曲表格状态渲染（Daily 页内部复用，支持页内搜索与重试）。 */
 @Composable
-private fun SongTableState(state: Async<List<Song>?>, emptyText: String) {
+private fun SongTableState(
+    state: Async<List<Song>?>,
+    emptyText: String,
+    showAlbum: Boolean = true,
+    searchQuery: String = "",
+    onRetry: (() -> Unit)? = null,
+) {
     when (val s = state) {
         is Async.Idle, is Async.Loading -> StatusBlock("正在加载…")
-        is Async.Failure -> StatusBlock("加载失败：${s.message}")
+        is Async.Failure -> StatusBlock("加载失败：${s.message}，点击重试", onRetry = onRetry)
         is Async.Success -> {
             val list = s.value
             when {
                 list == null -> StatusBlock(
-                    if (KugouApi.lastNeedsLogin) "需要登录酷狗账号"
-                    else "加载失败：${KugouApi.lastError ?: "未知错误"}",
+                    if (KugouApi.lastNeedsLogin) "需要登录酷狗账号，点击重试"
+                    else "加载失败：${KugouApi.lastError ?: "未知错误"}，点击重试",
+                    onRetry = onRetry,
                 )
                 list.isEmpty() -> StatusBlock(emptyText)
-                else -> SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        list.forEachIndexed { i, song ->
-                            DataTableRow(
-                                index = String.format(Locale.ROOT, "%02d", i + 1),
-                                coverUrl = song.coverUrl(120),
-                                title = song.title,
-                                subtitle = song.singer,
-                                album = song.albumName,
-                                duration = song.durationText,
-                                onRowClick = { playSongsFromQueue(list, i) },
-                                favorite = song,
-                                onMv = { requestMv(song) },
-                            )
+                else -> {
+                    val filteredIndexed = remember(list, searchQuery) {
+                        if (searchQuery.isEmpty()) {
+                            list.mapIndexed { idx, song -> idx to song }
+                        } else {
+                            val q = searchQuery.lowercase(Locale.ROOT)
+                            list.mapIndexedNotNull { idx, song ->
+                                val hit = song.title.lowercase(Locale.ROOT).contains(q) ||
+                                    song.singer.lowercase(Locale.ROOT).contains(q) ||
+                                    (song.albumName?.lowercase(Locale.ROOT)?.contains(q) == true)
+                                if (hit) idx to song else null
+                            }
+                        }
+                    }
+                    if (filteredIndexed.isEmpty()) {
+                        StatusBlock("未找到与「$searchQuery」匹配的歌曲")
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            filteredIndexed.forEach { (origIdx, song) ->
+                                DataTableRow(
+                                    index = String.format(Locale.ROOT, "%02d", origIdx + 1),
+                                    coverUrl = song.coverUrl(120),
+                                    title = song.title,
+                                    subtitle = song.singer,
+                                    album = song.albumName,
+                                    duration = song.durationText,
+                                    showAlbum = showAlbum,
+                                    onRowClick = { playSongsFromQueue(list, origIdx, sourceLabel = "每日推荐", sourceAction = { PageNav.openDaily() }) },
+                                    favorite = song,
+                                    onMv = { requestMv(song) },
+                                )
+                            }
                         }
                     }
                 }
@@ -671,6 +1027,16 @@ private fun SongTableState(state: Async<List<Song>?>, emptyText: String) {
  * 集中在一处的好处：以后改进播放链路（比如预取下一首、音质重试）
  * 只需要改这里，不用同步改四个页面。
  */
+/** 当前宿主播放队列的来源分类（用于拼接墙严格跟随来源补充新歌）。 */
+internal enum class ActiveQueueSource {
+    PersonalFm,
+    Discover,
+    Other,
+}
+
+/** 点歌代号：连点切歌时，旧点歌任务即使在网络回调临界点也绝不覆盖新选中的歌曲。 */
+private val playPickGen = java.util.concurrent.atomic.AtomicLong(0L)
+
 internal fun playSongsFromQueue(
     queue: List<Song>,
     index: Int,
@@ -679,8 +1045,20 @@ internal fun playSongsFromQueue(
     // 但为了不破坏既有调用点的尾随 lambda（它们传的是 needMore），
     // 已在下方把所有调用点改成具名参数。
     onUnplayable: ((Song, String) -> Unit)? = null,
+    queueSource: ActiveQueueSource = ActiveQueueSource.Other,
+    sourceLabel: String? = null,
+    sourceAction: (() -> Unit)? = null,
 ) {
     val song = queue.getOrNull(index) ?: return
+    // 切换播放源时同步更新全局队列来源标记、展示名与跳转回调（默认 Other，防止歌单播放被误当成 FM/刷歌推荐）
+    DiscoverSession.activeQueueSource = queueSource
+    DiscoverSession.activeQueueSourceLabel = when {
+        !sourceLabel.isNullOrBlank() -> sourceLabel.trim()
+        queueSource == ActiveQueueSource.PersonalFm -> "私人 FM"
+        queueSource == ActiveQueueSource.Discover -> "刷歌推荐"
+        else -> ""
+    }
+    DiscoverSession.activeQueueSourceAction = sourceAction
     // D3（真机缺陷 2026-11-28）：同一次点击被 Compose 重组触发两次回调
     // （21:52:36.058 与 .188 两条「点歌」日志），两条流水线并发跑：重复取流、
     // 重复下载 24MB、并发收尾互相删文件、重复建队。窗口内重复调用直接忽略。
@@ -696,15 +1074,25 @@ internal fun playSongsFromQueue(
     // 缓冲条从点击这一刻开始管这首歌：下面整段（取流 → 下载 → 建队）都发生在切歌监听
     // 启动**之前**，不能靠轮询；各出口统一在 finally 里交回（end）。见 BufferIndicator.begin。
     val pickedTrackId = cn.spw.kugou.lite.sidecar.trackIdOf(song)
+    val myPickGen = playPickGen.incrementAndGet()
+    cn.spw.kugou.lite.host.PlaybackNoticeBar.clear()
     cn.spw.kugou.lite.host.BufferIndicator.beginPicked(pickedTrackId)
-    ApiExec.run({ result ->
-        result.onFailure {
-            Diag.warn("[page] 播放流程异常：${it.message}")
-            cn.spw.kugou.lite.host.BufferIndicator.clear()
-        }
-    }) {
+    ApiExec.runInteractive(
+        scope = "play:pick",
+        cancelPreviousInScope = true,
+        interruptBackground = true,
+        onResult = { result ->
+            if (playPickGen.get() != myPickGen) return@runInteractive
+            result.onFailure {
+                Diag.warn("[page] 播放流程异常：${it.message}")
+                cn.spw.kugou.lite.host.BufferIndicator.clear()
+            }
+        },
+        isStale = { playPickGen.get() != myPickGen },
+    ) {
         try {
             val stream = KugouApi.streamUrl(song)
+            if (playPickGen.get() != myPickGen) return@runInteractive
             if (stream == null) {
                 val reason = KugouApi.lastError ?: "未知原因"
                 Diag.warn("[page] 取流失败：$reason")
@@ -737,13 +1125,70 @@ internal fun playSongsFromQueue(
                         TrackWatcher.updateQueue(queue, index, needMore)
                         TrackWatcher.start()
                     }
-                    return@run
+                    return@runInteractive
                 }
 
                 // 无缓存可用：必须让用户知道为什么没反应（N09）。
-                // 版权/会员类原因沿用原有的「标无版权」回调，其余原因也提示。
+                // 按失败类型推到播放栏上方悬浮胶囊（全页面共用，不挤占页面正文），风控时同步拉起内置验证弹窗。
+                val isRisk = KugouApi.lastRiskControl
+                val isLogin = KugouApi.lastNeedsLogin
+                val riskEventId = KugouApi.lastRiskEventId
+                val kind = classifyPlayFailure(reason, riskControl = isRisk, needsLogin = isLogin)
+                val retryPick: () -> Unit = {
+                    playSongsFromQueue(
+                        queue = queue,
+                        index = index,
+                        needMore = needMore,
+                        onUnplayable = onUnplayable,
+                        sourceLabel = sourceLabel,
+                        sourceAction = sourceAction,
+                        queueSource = queueSource,
+                    )
+                }
+                when (kind) {
+                    PlayFailureKind.RiskControl -> {
+                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                            text = "触发酷狗安全验证（20028），验证后可播放「${song.title}」",
+                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                            actionLabel = "立即验证",
+                            onAction = {
+                                SecurityVerifyState.open(
+                                    eventId = riskEventId,
+                                    songTitle = song.title,
+                                    onVerifiedRetry = retryPick,
+                                )
+                            },
+                        )
+                        SecurityVerifyState.open(
+                            eventId = riskEventId,
+                            songTitle = song.title,
+                            onVerifiedRetry = retryPick,
+                        )
+                    }
+                    PlayFailureKind.LoginExpired -> {
+                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                            text = "登录态已失效或未登录，请重新登录后播放",
+                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Accent,
+                            actionLabel = "去登录",
+                            onAction = { PageNav.go(KugouLiteTab.Login) },
+                        )
+                    }
+                    PlayFailureKind.Transient -> {
+                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                            text = "暂时无法播放「${song.title}」：$reason",
+                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                        )
+                    }
+                    PlayFailureKind.NoCopyright -> {
+                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                            text = "「${song.title}」暂无版权或受权限限制（$reason）",
+                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                        )
+                    }
+                }
+                // 仍回调页面，便于歌单详情页仅对真无版权曲目打标
                 onUnplayable?.invoke(song, reason)
-                return@run
+                return@runInteractive
             }
             // 先取歌词，再让 AudioCache 一并补齐（音频 + 封面 + 逐字歌词）
             val lrc = runCatching {
@@ -769,6 +1214,7 @@ internal fun playSongsFromQueue(
                 )
             }
 
+            if (playPickGen.get() != myPickGen) return@runInteractive
             // duringPick：建队到登记之间监听不碰点选的那首（见 TrackWatcher.duringPick）
             TrackWatcher.duringPick(pickedTrackId) {
                 val ok = PlaybackBridge.playQueue(queue, index, { s -> KugouApi.streamUrl(s) }, local)
@@ -781,8 +1227,10 @@ internal fun playSongsFromQueue(
                 TrackWatcher.start()
             }
         } finally {
-            // 不论成败、从哪个出口离开，都把这首歌交回给轮询
-            cn.spw.kugou.lite.host.BufferIndicator.end(pickedTrackId)
+            // 仅在仍是当前点歌代号时结束缓冲条，避免被新点歌打断的旧任务误清掉新歌的缓冲提示
+            if (playPickGen.get() == myPickGen) {
+                cn.spw.kugou.lite.host.BufferIndicator.end(pickedTrackId)
+            }
         }
     }
 }
@@ -823,8 +1271,8 @@ internal fun FavoriteButton(song: Song) {
     // 长按弹层：可见性 + 当前曲（弹层内部按 hash 重置状态机）
     var pickerVisible by remember(song.hash) { mutableStateOf(false) }
 
-    // 首次组合时查询一次收藏状态
-    LaunchedEffect(song.hash) {
+    // 首次组合或快捷收藏触发时查询收藏状态（命中 KugouApi 内存缓存，零额外网络请求）
+    LaunchedEffect(song.hash, FavoriteUiSync.version) {
         if (!AuthStore.isLoggedIn) return@LaunchedEffect
         favorited = withContext(Dispatchers.IO) {
             runCatching { KugouApi.isFavorite(song) }.getOrDefault(false)
@@ -839,18 +1287,44 @@ internal fun FavoriteButton(song: Song) {
         )
     }
 
-    Text3(
-        text = when {
-            busy -> "…"
-            favorited -> "♥"
-            else -> "♡"
-        },
-        color = when {
-            favorited -> KugouTheme.colors.favorite
-            else -> KugouTheme.colors.faint
-        },
+    val heartFilled = remember {
+        androidx.compose.ui.graphics.vector.ImageVector.Builder(
+            name = "HeartFilled",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).addPath(
+            pathData = androidx.compose.ui.graphics.vector.PathParser()
+                .parsePathString("M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z")
+                .toNodes(),
+            fill = androidx.compose.ui.graphics.SolidColor(Color.White),
+        ).build()
+    }
+    val heartOutline = remember {
+        androidx.compose.ui.graphics.vector.ImageVector.Builder(
+            name = "HeartOutline",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).addPath(
+            pathData = androidx.compose.ui.graphics.vector.PathParser()
+                .parsePathString("M12 20.5l-1.35-1.23C5.8 14.88 2.5 11.9 2.5 8.5 2.5 5.85 4.6 3.75 7.25 3.75c1.55 0 3.05.72 4.02 1.86l.73.85.73-.85c.97-1.14 2.47-1.86 4.02-1.86 2.65 0 4.75 2.1 4.75 4.75 0 3.4-3.3 6.38-8.15 10.77L12 20.5z")
+                .toNodes(),
+            stroke = androidx.compose.ui.graphics.SolidColor(Color.White),
+            strokeLineWidth = 1.9f,
+            strokeLineJoin = androidx.compose.ui.graphics.StrokeJoin.Round,
+            strokeLineCap = androidx.compose.ui.graphics.StrokeCap.Round,
+        ).build()
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .padding(start = 8.dp)
+            .padding(start = 6.dp)
+            .size(28.dp)
+            .clip(androidx.compose.foundation.shape.CircleShape)
             .combinedClickable(
                 enabled = !busy,
                 onLongClick = {
@@ -866,7 +1340,7 @@ internal fun FavoriteButton(song: Song) {
                         return@combinedClickable
                     }
                     busy = true
-                    ApiExec.run({ r ->
+                    ApiExec.runInteractive(scope = "user:favorite", onResult = { r ->
                         busy = false
                         r.onSuccess { ok ->
                             if (ok) {
@@ -885,7 +1359,17 @@ internal fun FavoriteButton(song: Song) {
                     }
                 },
             ),
-    )
+    ) {
+        KugouIcon(
+            vector = if (favorited) heartFilled else heartOutline,
+            size = 16.dp,
+            tint = when {
+                busy -> KugouTheme.colors.faint.copy(alpha = 0.5f)
+                favorited -> KugouTheme.colors.favorite
+                else -> KugouTheme.colors.muted
+            },
+        )
+    }
 }
 
 

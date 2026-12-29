@@ -1,12 +1,14 @@
 package cn.spw.kugou.lite.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -14,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,7 +29,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -131,7 +137,7 @@ private fun CommentsSheetImpl(
             error = null
         }
         val target = if (reset) 1 else page
-        ApiExec.run(onResult = { r ->
+        ApiExec.runScoped(scope = "page:comments", onResult = { r ->
             loading = false
             r.fold(
                 onSuccess = { p ->
@@ -167,7 +173,7 @@ private fun CommentsSheetImpl(
         floor = item
         floorItems = emptyList()
         floorLoading = true
-        ApiExec.run(onResult = { r ->
+        ApiExec.runScoped(scope = "page:comments", onResult = { r ->
             floorLoading = false
             r.fold(
                 onSuccess = { p -> floorItems = p?.items ?: emptyList() },
@@ -188,7 +194,7 @@ private fun CommentsSheetImpl(
         sending = true
         writeError = null
         val target = replyTo
-        ApiExec.run(onResult = { r ->
+        ApiExec.runInteractive(scope = "user:comment", onResult = { r ->
             sending = false
             r.fold(
                 onSuccess = { w ->
@@ -236,13 +242,15 @@ private fun CommentsSheetImpl(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        val shape = RoundedCornerShape(18.dp)
         Column(
             Modifier
-                .widthIn(min = 340.dp, max = 520.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .widthIn(min = 380.dp, max = 560.dp)
+                .clip(shape)
                 .background(c.cardBackground)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // ---- 标题区
             Row(
@@ -250,35 +258,84 @@ private fun CommentsSheetImpl(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text3(text = if (floor == null) title else "楼层回复", color = c.text, maxLines = 1)
+                Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    BasicText(
+                        text = if (floor == null) title else "楼层回复",
+                        style = TextStyle(color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     if (subtitle.isNotEmpty() && floor == null) {
-                        Text3(text = subtitle, color = c.faint, maxLines = 1)
+                        BasicText(
+                            text = subtitle,
+                            style = TextStyle(color = c.muted, fontSize = 12.5.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                if (floor != null) {
-                    FooterAction(label = "返回评论", enabled = true) { floor = null }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (floor != null) {
+                        Row(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                                .clickable { floor = null }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            KugouIcon(GameIcons.Prev, size = 12.dp, tint = c.text)
+                            BasicText(
+                                text = "返回",
+                                style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                            .clickable(enabled = !sending, onClick = onClose)
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = "关闭",
+                            style = TextStyle(color = if (sending) c.faint else c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
                 }
-                FooterAction(label = "关闭", enabled = !sending) { onClose() }
             }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 
             if (floor == null) {
                 // ---- 置顶区（歌手评论 / 精彩评论）
                 if (hotItems.isNotEmpty()) {
-                    Text3(text = "精彩评论", color = c.accent, maxLines = 1)
-                    hotItems.take(3).forEach { item ->
-                        CommentRow(
-                            item = item,
-                            onClick = { openFloor(item) },
-                            onReply = { replyTo = item },
-                        )
+                    BasicText(
+                        text = "精彩评论",
+                        style = TextStyle(color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        hotItems.take(3).forEach { item ->
+                            CommentRow(
+                                item = item,
+                                onClick = { openFloor(item) },
+                                onReply = { replyTo = item },
+                            )
+                        }
                     }
                 }
                 // ---- 主列表
-                Text3(text = "最新评论", color = c.accent, maxLines = 1)
+                BasicText(
+                    text = "最新评论",
+                    style = TextStyle(color = c.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                )
                 val listState = rememberLazyListState()
-                // 滚到底部附近自动翻页：snapshotFlow 只在「最后一个可见下标」变化时才触发，
-                // 比 LaunchedEffect(tick) 直接；失败时不自动重试（否则滚动事件会连环打失败请求）
                 LaunchedEffect(listState) {
                     snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
                         .collect { last ->
@@ -287,10 +344,9 @@ private fun CommentsSheetImpl(
                 }
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    // 主列表里已在置顶区展示过的条目跳过，避免重复
                     items(items.filter { it.isPinned.not() }, key = { it.id.ifBlank { it.content.hashCode().toString() } }) { item ->
                         CommentRow(
                             item = item,
@@ -301,16 +357,28 @@ private fun CommentsSheetImpl(
                     if (loading) item { Text3(text = "正在加载…", color = c.muted) }
                     if (!loading && hasMore && items.isNotEmpty()) {
                         item {
-                            Text3(
-                                text = "加载更多",
-                                color = c.accent,
-                                modifier = Modifier.clickable { load(reset = false) }.padding(vertical = 4.dp),
-                            )
+                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .clip(RoundedCornerShape(15.dp))
+                                        .background(Color.White.copy(alpha = 0.07f))
+                                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(15.dp))
+                                        .clickable { load(reset = false) }
+                                        .padding(horizontal = 16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    BasicText(
+                                        text = "加载更多",
+                                        style = TextStyle(color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
                 when {
-                    loading && items.isEmpty() -> Text3(text = "正在加载…", color = c.muted)
+                    loading && items.isEmpty() -> Text3(text = "正在加载评论…", color = c.muted)
                     error != null -> Text3(text = error ?: "", color = c.muted)
                     !loading && items.isEmpty() && hotItems.isEmpty() -> Text3(text = "还没有评论，来抢沙发", color = c.muted)
                 }
@@ -318,10 +386,13 @@ private fun CommentsSheetImpl(
                 // ---- 楼层视图
                 val host = floor
                 if (host != null) CommentRow(item = host, onClick = {}, onReply = { replyTo = host })
-                Text3(text = "全部回复", color = c.accent, maxLines = 1)
+                BasicText(
+                    text = "全部回复",
+                    style = TextStyle(color = c.muted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                )
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     items(floorItems, key = { it.id.ifBlank { it.content.hashCode().toString() } }) { item ->
                         CommentRow(
@@ -331,8 +402,33 @@ private fun CommentsSheetImpl(
                         )
                     }
                 }
-                if (floorLoading) Text3(text = "正在加载…", color = c.muted)
+                if (floorLoading) Text3(text = "正在加载回复…", color = c.muted)
                 if (!floorLoading && floorItems.isEmpty()) Text3(text = "还没有回复", color = c.muted)
+            }
+
+            // ---- 回复对象提示胶囊
+            val activeReply = replyTo
+            if (activeReply != null) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.accent.copy(alpha = 0.14f))
+                        .border(1.dp, c.accent.copy(alpha = 0.28f), RoundedCornerShape(8.dp))
+                        .clickable { replyTo = null }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BasicText(
+                        text = "正在回复 ${activeReply.userName.ifBlank { CommentApi.ANONYMOUS_USER }}",
+                        style = TextStyle(color = c.text, fontSize = 12.sp),
+                        maxLines = 1,
+                    )
+                    BasicText(
+                        text = "×",
+                        style = TextStyle(color = c.muted, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    )
+                }
             }
 
             // ---- 发送区
@@ -347,25 +443,36 @@ private fun CommentsSheetImpl(
                     Box(
                         Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(c.subtle)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
                         if (input.isEmpty()) {
-                            Text3(text = replyLabel(replyTo), color = c.faint, maxLines = 1)
+                            BasicText(
+                                text = replyLabel(replyTo),
+                                style = TextStyle(color = c.faint, fontSize = 13.5.sp),
+                                maxLines = 1,
+                            )
                         }
                         BasicTextField(
                             value = input,
                             onValueChange = { input = it },
-                            textStyle = TextStyle(color = c.text, fontSize = 14.sp),
+                            textStyle = TextStyle(color = c.text, fontSize = 13.5.sp),
+                            cursorBrush = SolidColor(c.accent),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    FooterAction(
-                        label = if (sending) "发送中…" else "发送",
+                    AppleHeroActionButton(
+                        text = if (sending) "发送中…" else "发送",
+                        icon = GameIcons.Comment,
+                        primary = true,
                         enabled = !sending && input.isNotBlank(),
-                        accent = true,
-                    ) { submit() }
+                        onDark = true,
+                        onClick = { submit() },
+                    )
                 }
             }
             val we = writeError
@@ -402,14 +509,20 @@ private fun CommentRow(
     onReply: () -> Unit,
 ) {
     val c = KugouTheme.colors
+    val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (item.isPinned) c.accentSoft else c.subtle)
+            .clip(shape)
+            .background(if (item.isPinned) c.accent.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.05f))
+            .border(
+                1.dp,
+                if (item.isPinned) c.accent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
+                shape,
+            )
             .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             Modifier.fillMaxWidth(),
@@ -417,30 +530,56 @@ private fun CommentRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text3(text = item.userName.ifBlank { CommentApi.ANONYMOUS_USER }, color = c.text, maxLines = 1)
-                if (item.isSinger) Tag("歌手", c.accent, c.accentSoft)
-                if (item.isHot) Tag("热评", Color(0xFFE53935), Color(0x1AE53935))
+                BasicText(
+                    text = item.userName.ifBlank { CommentApi.ANONYMOUS_USER },
+                    style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                )
+                if (item.isSinger) Tag("歌手", c.accent, c.accent.copy(alpha = 0.16f))
+                if (item.isHot) Tag("热评", Color(0xFFFF6B6B), Color(0x26E53935))
             }
-            Text3(text = formatCommentTime(item.timeSec), color = c.faint, maxLines = 1)
+            BasicText(
+                text = formatCommentTime(item.timeSec),
+                style = TextStyle(color = c.faint, fontSize = 11.5.sp),
+                maxLines = 1,
+            )
         }
         if (item.content.isNotBlank()) {
-            Text3(text = item.content, color = c.text)
+            BasicText(
+                text = item.content,
+                style = TextStyle(color = c.text, fontSize = 13.5.sp, lineHeight = 19.sp),
+            )
         }
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text3(
-                text = "♡ " + item.likeCount,
-                color = c.muted,
-                modifier = Modifier.clickable { }.padding(horizontal = 6.dp, vertical = 2.dp),
-            )
-            Text3(
-                text = "回复 " + item.replyCount,
-                color = c.muted,
-                modifier = Modifier.clickable { onReply() }.padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+            ) {
+                KugouIcon(GameIcons.Like, size = 12.dp, tint = c.muted)
+                BasicText(
+                    text = item.likeCount.toString(),
+                    style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onReply() }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                KugouIcon(GameIcons.Comment, size = 12.dp, tint = c.muted)
+                BasicText(
+                    text = "回复 ${item.replyCount}",
+                    style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                )
+            }
         }
     }
 }
@@ -450,11 +589,15 @@ private fun CommentRow(
 private fun Tag(text: String, fg: Color, bg: Color) {
     Box(
         Modifier
-            .clip(RoundedCornerShape(4.dp))
+            .clip(RoundedCornerShape(5.dp))
             .background(bg)
             .padding(horizontal = 6.dp, vertical = 1.dp),
     ) {
-        Text3(text = text, color = fg, maxLines = 1)
+        BasicText(
+            text = text,
+            style = TextStyle(color = fg, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+        )
     }
 }
 

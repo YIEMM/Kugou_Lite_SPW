@@ -86,7 +86,12 @@ object PreloadScheduler {
         val count = Settings.preloadAheadCount
         if (count <= 0) return
 
-        val list = queueForTest?.invoke() ?: TrackWatcher.snapshot()
+        val rawList = queueForTest?.invoke() ?: TrackWatcher.snapshot()
+        val list = if (queueForTest != null) {
+            rawList
+        } else {
+            resolveEffectivePreloadOrder(rawList, currentTrackId)
+        }
         val index = list.indexOfFirst { trackIdOf(it) == currentTrackId }
         if (index < 0) return
 
@@ -106,12 +111,29 @@ object PreloadScheduler {
 
         val gen = generation.incrementAndGet()
         val songs = targets.map { list[it] }
-        val runnable = Runnable { preloadBatch(gen, songs) }
+        val runnable = Runnable { preloadBatch(gen, songs, list) }
         workerForTest?.invoke(runnable) ?: executor.execute(runnable)
     }
 
+    /**
+     * 在宿主处于随机播放模式时，按宿主内部洗牌顺序重排预载队列，
+     * 让「前 7 首 + 后 N 首」真正命中下一首即将播到的随机曲目。
+     */
+    private fun resolveEffectivePreloadOrder(rawList: List<Song>, currentTrackId: String): List<Song> {
+        if (rawList.size <= 1) return rawList
+        val origIds = rawList.map { trackIdOf(it) }
+        val order = runCatching { HostQueueReader.readEffectiveOrder(fallbackOriginalIds = origIds) }.getOrNull()
+        if (order == null || !order.isShuffle || order.ids.isEmpty()) return rawList
+        val byId = HashMap<String, Song>(rawList.size)
+        for (s in rawList) byId.putIfAbsent(trackIdOf(s), s)
+        val reordered = order.ids.mapNotNull { byId[it] }
+        if (reordered.isEmpty() || reordered.none { trackIdOf(it) == currentTrackId }) return rawList
+        Diag.info(TAG, "随机播放预判：已按宿主洗牌队列顺序预载（mode=${order.modeName}，共 ${reordered.size} 首）")
+        return reordered
+    }
+
     /** 串行预载一批（执行器单线程天然 single-flight）；代际过期整批放弃。 */
-    private fun preloadBatch(gen: Long, songs: List<Song>) {
+    private fun preloadBatch(gen: Long, songs: List<Song>, effectiveQueue: List<Song>) {
         val downloaded = mutableListOf<String>()
         for (song in songs) {
             if (generation.get() != gen) {
@@ -170,7 +192,7 @@ object PreloadScheduler {
             // G7-①：邻位（当前曲 ±4 首）缓存进 keepNames——把正要听/刚听完的
             // 邻位挤掉等于白下载一遍，预载收益归零。队列未登记/未开播 → 空集零豁免。
             val keep = runCatching {
-                CacheEvictionGuard.keepNamesFor(TrackWatcher.snapshot(), TrackWatcher.currentTrackId())
+                CacheEvictionGuard.keepNamesFor(effectiveQueue, TrackWatcher.currentTrackId())
             }.getOrDefault(emptySet())
             val dropped = cn.spw.kugou.lite.sidecar.CacheQuota.evictAudioWithSidecars(dir, limit, keep)
             // G7-③：被淘汰音频同步移除歌词登记（三件套第三件，防悬空登记/歌词错配）

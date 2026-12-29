@@ -195,6 +195,14 @@ object AudioCache {
     /** 收编旧缓存、给新下载起名共用的锁：两件事都是「查索引 → 改名 → 登记」，不能交错。 */
     private val migrateLock = Any()
 
+    /** 缓存条目内存快照与单飞扫描锁：支持冷启动预热、设置页与缓存管理页 0ms 共享。 */
+    private val entriesLock = Any()
+    @Volatile
+    private var cachedEntries: List<CacheEntry>? = null
+    @Volatile
+    private var cachedEntriesAtMs: Long = 0L
+    private const val ENTRIES_TTL_MS = 30_000L
+
     /** 仅供测试/配额维护：当前音频缓存目录（未 configure 时 null）。 */
     fun audioDirForTest(): File? = dir
 
@@ -202,7 +210,17 @@ object AudioCache {
         val cacheDir = File(baseDir, "audio-cache").apply { mkdirs() }
         dir = cacheDir
         index = CacheIndex.open(cacheDir)
+        invalidateEntriesCache()
         sweepDownloadResidue(cacheDir)
+    }
+
+    /** 非阻塞读取当前内存快照（无盘 I/O，用于 UI 首帧零等待直出）。 */
+    fun peekCachedEntries(): List<CacheEntry>? = cachedEntries
+
+    /** 使条目内存快照失效（新文件落盘或外部目录变更时调用）。 */
+    fun invalidateEntriesCache() {
+        cachedEntries = null
+        cachedEntriesAtMs = 0L
     }
 
     /**
@@ -674,6 +692,7 @@ object AudioCache {
             runCatching { target.delete() }
             return null
         }
+        invalidateEntriesCache()
         return target
     }
 
@@ -1134,35 +1153,104 @@ object AudioCache {
         }
     }
 
-    /** 清空缓存（配置页「清除缓存」用）。索引一起清。 */
+    /** 清空缓存（配置页「清除缓存」用）。索引与内存快照一起清。 */
     fun clear() {
         runCatching { dir?.listFiles()?.forEach { it.delete() } }
         runCatching { index?.clear() }
+        synchronized(entriesLock) {
+            cachedEntries = emptyList()
+            cachedEntriesAtMs = System.currentTimeMillis()
+        }
         Diag.info(TAG, "音频缓存已清空")
     }
 
-    /** 当前缓存占用（字节）。 */
-    fun usage(): Long = dir?.listFiles()?.sumOf { it.length() } ?: 0L
+    /** 当前缓存占用（字节）：使用 NIO walkFileTree 直接复用目录枚举属性，避免 Windows 逐文件 stat 系统调用。 */
+    fun usage(): Long = usageStats().first
+
+    /** 返回 (总占用字节, 音频主文件数)；扫描走 NIO 目录流，比 File.listFiles()+length() 快数倍。 */
+    fun usageStats(): Pair<Long, Int> {
+        val d = dir ?: return 0L to 0
+        if (!d.isDirectory) return 0L to 0
+        var totalBytes = 0L
+        var audioCount = 0
+        runCatching {
+            val root = d.toPath()
+            java.nio.file.Files.walkFileTree(
+                root,
+                emptySet(),
+                1,
+                object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                    override fun visitFile(
+                        file: java.nio.file.Path,
+                        attrs: java.nio.file.attribute.BasicFileAttributes,
+                    ): java.nio.file.FileVisitResult {
+                        if (attrs.isRegularFile) {
+                            totalBytes += attrs.size()
+                            val name = file.fileName?.toString().orEmpty()
+                            val dot = name.lastIndexOf('.')
+                            if (dot > 0 && name.substring(dot + 1).lowercase() in CACHE_AUDIO_EXTS) {
+                                audioCount++
+                            }
+                        }
+                        return java.nio.file.FileVisitResult.CONTINUE
+                    }
+                },
+            )
+        }
+        return totalBytes to audioCount
+    }
+
+    /**
+     * 列出音频缓存条目（单飞扫描 + 30s 内存快照）：
+     * - 命中有效快照直接 0ms 返回；
+     * - 未命中时与冷启动预热 / 设置页共享同一次 NIO 目录流扫描，避免重复扫盘。
+     */
+    fun entriesFast(forceRefresh: Boolean = false): List<CacheEntry> {
+        val cacheDir = dir ?: return emptyList()
+        val now = System.currentTimeMillis()
+        val snap = cachedEntries
+        if (!forceRefresh && snap != null && now - cachedEntriesAtMs <= ENTRIES_TTL_MS) {
+            return snap
+        }
+        return synchronized(entriesLock) {
+            val again = cachedEntries
+            val t = System.currentTimeMillis()
+            if (!forceRefresh && again != null && t - cachedEntriesAtMs <= ENTRIES_TTL_MS) {
+                again
+            } else {
+                val t0 = System.nanoTime()
+                val fresh = cacheEntries(cacheDir, index)
+                val costMs = (System.nanoTime() - t0) / 1_000_000L
+                Diag.info(TAG, "缓存目录冷扫描完成：${fresh.size} 首，耗时 ${costMs}ms")
+                cachedEntries = fresh
+                cachedEntriesAtMs = System.currentTimeMillis()
+                fresh
+            }
+        }
+    }
 
     /**
      * 列出音频缓存条目（缓存管理页用）。
      *
      * @return 按「越新越靠前」排序的条目；目录未配置返回空。
      */
-    fun entries(): List<CacheEntry> {
-        val cacheDir = dir ?: return emptyList()
-        return cacheEntries(cacheDir, index)
-    }
+    fun entries(): List<CacheEntry> = entriesFast(forceRefresh = true)
 
     /**
-     * 删除一条缓存（音频 + 随附的歌词与封面）。
+     * 删除一条缓存（音频 + 随附的歌词与封面），同步从内存快照移除。
      *
      * @return 音频文件是否删除成功（不存在视为失败）
      */
     fun deleteEntry(audio: File): Boolean {
         val cacheDir = dir ?: return false
         if (!cacheDir.equals(audio.parentFile)) return false
-        return deleteCacheEntry(cacheDir, audio, index)
+        val ok = deleteCacheEntry(cacheDir, audio, index)
+        if (ok) {
+            synchronized(entriesLock) {
+                cachedEntries = cachedEntries?.filterNot { it.audio == audio }
+            }
+        }
+        return ok
     }
 
     // ----------------------------------------------------------------
@@ -1424,6 +1512,8 @@ data class CacheEntry(
     val totalBytes: Long,
     /** 给人看的名字：索引里的主干；旧命名是哈希；都没有就是文件名主干。 */
     val title: String = "",
+    /** 音频文件最后修改时间（毫秒），由后台目录流一次读取，避免 UI 线程逐条 stat。 */
+    val lastModifiedMs: Long = 0L,
 )
 
 /** 缓存目录里的音频文件：扩展名是已知容器，排除 `cover-*` 与下载半成品。 */
@@ -1457,31 +1547,95 @@ internal fun displayTitleOf(audio: File, index: CacheIndex?): String =
  *   孤立的 `.lrc`/`.krc`、杂项文件）；
  * - 同主干的 `.lrc`/`.krc`/封面归入同一条目，大小一起计入 totalBytes。
  *
- * 纯函数（目录由调用方给定），单测直接对临时目录断言。[index] 给了才能读出
- * 「曲名 - 歌手」文件对应的音质与歌名；不给则只认旧命名与 `[音质]` 后缀。
+ * 性能优化：单次 NIO `walkFileTree(depth = 1)` 读取全部文件元数据（size + mtime），
+ * 用 HashMap 按文件名主干 $O(N)$ 归并 sidecar，彻底消除旧实现的 $O(N^2)$ 与数十万次 NTFS stat。
  */
 internal fun cacheEntries(dir: File, index: CacheIndex? = null): List<CacheEntry> {
-    val files = dir.listFiles() ?: return emptyList()
-    val audioFiles = files.filter { isAudioCacheFile(it) }
-    return audioFiles
-        .map { audio ->
-            val stem = audio.nameWithoutExtension
-            val sidecars = files.filter { s ->
-                s.isFile &&
-                    s.extension.lowercase() in CACHE_SIDECAR_EXTS &&
-                    s.nameWithoutExtension == stem
+    if (!dir.isDirectory) return emptyList()
+    class RawFile(
+        val file: File,
+        val name: String,
+        val nameLower: String,
+        val stem: String,
+        val ext: String,
+        val size: Long,
+        val mtimeMs: Long,
+    )
+    val audios = ArrayList<RawFile>(128)
+    val sidecarsByStem = HashMap<String, MutableList<RawFile>>(128)
+
+    runCatching {
+        java.nio.file.Files.walkFileTree(
+            dir.toPath(),
+            emptySet(),
+            1,
+            object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                override fun visitFile(
+                    path: java.nio.file.Path,
+                    attrs: java.nio.file.attribute.BasicFileAttributes,
+                ): java.nio.file.FileVisitResult {
+                    if (!attrs.isRegularFile) return java.nio.file.FileVisitResult.CONTINUE
+                    val name = path.fileName?.toString() ?: return java.nio.file.FileVisitResult.CONTINUE
+                    val dot = name.lastIndexOf('.')
+                    if (dot <= 0) return java.nio.file.FileVisitResult.CONTINUE
+                    val ext = name.substring(dot + 1).lowercase()
+                    val stem = name.substring(0, dot)
+                    val size = attrs.size()
+                    val mtime = attrs.lastModifiedTime().toMillis()
+                    if (ext in CACHE_AUDIO_EXTS && !name.startsWith("cover-") && !name.endsWith(".part")) {
+                        audios.add(RawFile(path.toFile(), name, name.lowercase(java.util.Locale.ROOT), stem, ext, size, mtime))
+                    } else if (ext in CACHE_SIDECAR_EXTS) {
+                        sidecarsByStem.getOrPut(stem) { ArrayList(2) }
+                            .add(RawFile(path.toFile(), name, name.lowercase(java.util.Locale.ROOT), stem, ext, size, mtime))
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+            },
+        )
+    }
+
+    val idxByFile = index?.snapshotByFile().orEmpty()
+    val result = ArrayList<CacheEntry>(audios.size)
+    for (a in audios) {
+        val sc = sidecarsByStem[a.stem]
+        var bytes = a.size
+        val sidecarFiles = if (sc == null) emptyList() else ArrayList<File>(sc.size).also { out ->
+            for (s in sc) {
+                bytes += s.size
+                out.add(s.file)
             }
-            val bytes = audio.length() + sidecars.sumOf { it.length() }
-            CacheEntry(
-                audio = audio,
-                sidecars = sidecars,
-                quality = qualityOfCacheFile(audio, index),
-                ext = audio.extension.lowercase(),
-                totalBytes = bytes,
-                title = displayTitleOf(audio, index),
-            )
         }
-        .sortedByDescending { it.audio.lastModified() }
+        val idxEntry = idxByFile[a.nameLower]
+        val quality: String
+        val title: String
+        if (idxEntry != null) {
+            quality = idxEntry.tag
+            title = idxEntry.base
+        } else {
+            val legacy = parseLegacyAudioName(a.name)
+            if (legacy != null) {
+                quality = legacy.quality
+                title = legacy.key
+            } else {
+                val bracket = a.stem.lastIndexOf(" [")
+                quality = if (bracket > 0 && a.stem.endsWith("]")) a.stem.substring(bracket + 2, a.stem.length - 1) else ""
+                title = a.stem
+            }
+        }
+        result.add(
+            CacheEntry(
+                audio = a.file,
+                sidecars = sidecarFiles,
+                quality = quality,
+                ext = a.ext,
+                totalBytes = bytes,
+                title = title,
+                lastModifiedMs = a.mtimeMs,
+            ),
+        )
+    }
+    result.sortByDescending { it.lastModifiedMs }
+    return result
 }
 
 /**

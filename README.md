@@ -3,10 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)  
 [![Sidecar: AGPL-3.0](https://img.shields.io/badge/Sidecar-AGPL--3.0-orange.svg)](sidecar/LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)]()
-[![SPW](https://img.shields.io/badge/Salt%20Player-1.19.3-green.svg)]()
+[![SPW](https://img.shields.io/badge/Salt%20Player-1.20.0-green.svg)]()  
+![Version](gemini是小猫娘/badge-version.svg)  
+[![](https://img.shields.io/badge/powered_by-Gemini-8E75B2?style=flat&logo=googlegemini&logoColor=white)](gemini是小猫娘/Gemini小猫娘手册.md)  
+![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat&logo=deepseek&logoColor=white)
 
 把**酷狗音乐**的曲库接入 [Salt Player for Windows](https://github.com/Moriafly/SaltPlayerSource)：
-在宿主**导航内**用**原生 Salt 控件**渲染 MD3Music 式发现页（私人 FM / 每日推荐 / 刷歌推荐 / 新歌速递 / 新碟上架），以及搜索、歌单、榜单、歌手、专辑，点歌即在 SPW 里播放。
+在宿主**导航内**用**原生 Salt 控件**渲染二维 Bento 网格发现页（私人 FM / 每日推荐 / 最近播放 / 热插拔自定义小组件），以及搜索、歌单、榜单、歌手、专辑、MV 播放与听歌识曲，点歌即在 SPW 里播放。
 
 > 非官方第三方插件，与酷狗音乐、Salt Player 官方均无关联。仅供学习研究，请支持正版。
 
@@ -19,23 +22,24 @@
 | *(图例：✅ 已真机验证 ／ 🧪 代码完成待真机验证)* |  |
 | 标题栏入口（原生 caption 按钮） | ✅ |
 | 导航内页面（原生 Salt 组件） | ✅ |
-| **发现页（1:1 复刻 MD3Music）** | ✅ 已真机验证 · 5 区块 + 快捷磁贴行 + 自动列数瀑布流 + 编辑面板 |
+| **二维 Bento 网格发现页** | ✅ 1~4 栏独立持久化坐标 + 自由拖拽落位 + 按格缩放 + 默认二栏精简一屏 |
+| **自定义小组件热插拔引擎** | ✅ 支持 `.json` / `.jsonc` 声明式与 Kotlin/Compose `.zip` 代码包，多栏自动适配 |
+| **历史播放歌单（长期持久化 + 独立搜索页）** | ✅ 同步原子落盘（最多 100 条）+ 站内实时模糊搜索 + 悬停一键播 |
 | 私人 FM（4 档位 / 游标 / 去重 / 补货） | ✅ |
-| 搜索（支持回车） | ✅ |
-| **搜索升级（热搜/建议/综合Tab）** | ✅ 已真机验证 |
-| **歌单广场（分类Tab/标签/加载更多）** | ✅ 已真机验证 |
-| **播放历史（按日期分组）** | ✅ 已真机验证 |
-| **歌手页（热门/专辑/信息 + 关注）** | 🧪 关注按钮待真机（API 已按契约实现） |
-| **每日推荐（今日/风格/历史）** | ✅ 已真机验证 |
-| **歌单管理（新建/删除）** | 🧪 新建/删除已实现待真机；重命名上游 30203 不支持；加删歌 UI 未接 |
-| 歌单 / 榜单 / 每日推荐 / 歌手 / 专辑 | ✅ |
+| 搜索（热搜 / 联想建议 / 综合 Tab） | ✅ |
+| 歌单广场 / 排行榜 / 每日推荐（今日/风格/历史） | ✅ |
+| 播放历史（按日期分组） / 听歌数据 / 有声书 | ✅ |
+| 无限队列拼接墙（Folia Lattice） / 听歌识曲 | ✅ |
+| 内置 MV 播放（`MvPlayerEngine`，零外部运行时依赖） | ✅ |
+| 歌手页（热门 / 专辑 / 信息 + 关注） | 🧪 关注按钮待真机（API 已按契约实现） |
+| 歌单管理（新建 / 删除） | 🧪 新建/删除已实现待真机；重命名上游 30203 不支持 |
 | 收藏到「我喜欢」（♡ 一键切换） | ✅ |
-| 扫码登录（token 持久化） | ✅ |
+| 扫码登录 / 手机号验证码登录（token 持久化） | ✅ |
 | 取流（音质降级链 + 收藏页解锁） | ✅ |
 | 逐字歌词 + 中文译文 + 封面内嵌 | ✅ |
 | 播放队列 / 切歌自动补流 | ✅ |
-| 设置（音质 / 缓存 / 登出） | ✅ |
-| 主题（浅色/深色跟随宿主） | ✅ |
+| 设置（音质 / 缓存管理 / 福利签到 / 登出） | ✅ |
+| 主题（浅色/深色与强调色跟随宿主） | ✅ |
 
 ---
 
@@ -124,8 +128,9 @@ $env:GRADLE_USER_HOME="$PWD\.gradle-home"
 
 产出 `build/libs/plugin-cn.spw.kugou.lite-<version>.spmod`（约 2.2 MB）。
 
-> Gradle 的 `checkNativeLibs` 任务会校验两个 dll 是否存在，
-> 缺失时给出明确提示而不是打出残包。
+> - `checkNativeLibs` 会校验两个 dll 是否存在，缺失时给出明确提示而不是打出残包。  
+> - `buildVerifyHelper` 会 best-effort 构建 `sidecar/webview_helper/`（`verify_helper.exe`），失败仅告警不阻塞主构建。  
+> - 日常开发可跑秒级核心回归：`.\gradlew.bat smokeTest`；如需指定宿主归档路径，可设置环境变量 `SPW_HOST_ARCHIVE`。
 
 ### 3. 安装
 
@@ -166,6 +171,9 @@ Copy-Item build\libs\*.spmod $dst -Force
 `BasicCaptionButton` / `BasicScreenColumn` / `BasicScreenBackButton`），
 因此明暗主题、间距、字号与宿主二级页面完全一致。
 
+自宿主 **1.20.0** 升级后，项目已将早期的 537 行反射调用替换为 `compileOnly(libs.salt.ui)`（当前版本 `3.1.0`）编译期直连，
+避免方法名哈希变化导致的运行期静默注入失败。
+
 ### 已踩过的坑
 
 | 坑 | 现象 | 结论 |
@@ -195,14 +203,17 @@ Kugou_Lite_SPW/
 │   ├── NOTICE.md              上游来源与修改记录
 │   ├── build_native.ps1       构建两个 dll
 │   ├── bridge/                JNI 桥接层（MIT）
-│   └── rust/                  上游 Rust 服务（AGPL-3.0，零修改）
+│   ├── rust/                  上游 Rust 服务（AGPL-3.0，零修改）
+│   └── webview_helper/        WebView2 验证窗口 helper（verify_helper.exe，best-effort 构建）
 ├── src/
 │   ├── main/kotlin/cn/spw/kugou/lite/
 │   │   ├── host/              宿主 ABI、页面注入、导航桥
 │   │   ├── sidecar/           原生库加载、API 客户端、登录态
 │   │   ├── ui/                原生控件封装与页面
+│   │   ├── mv/                内置 MV 播放引擎（MvPlayerEngine）
 │   │   └── diag/              诊断日志
-│   └── test/kotlin/           单元测试（40 个）
+│   └── test/kotlin/           单元测试（200+ 测试类，支持 smokeTest 快速回归）
+├── gemini是小猫娘/            Gemini 小猫娘手册、配图与本地 SVG 徽标
 └── tools/                     宿主字节码探测脚本
 ```
 
@@ -225,6 +236,9 @@ Kugou_Lite_SPW/
 - [Salt Player](https://github.com/Moriafly/SaltPlayerSource) — 宿主播放器
 - [zzyoxml/md3Music](https://github.com/zzyoxml/md3Music) — Rust 酷狗 API 服务（AGPL-3.0）
 - [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi) — 早期 Node 版参考
+- [Nieobie/Game-Icon-Pack](https://github.com/Nieobie/Game-Icon-Pack) — 圆角 UI 图标素材（CC0-1.0）
+- [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major) — 无限队列拼接墙（Lattice）等视觉与交互设计灵感
+- **DSH** & **[Gemini 小猫娘](gemini是小猫娘/Gemini小猫娘手册.md)** — 研发协作与护键盘陪伴
 
 ## 许可证
 

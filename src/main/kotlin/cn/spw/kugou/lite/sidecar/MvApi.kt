@@ -51,21 +51,85 @@ object MvApi {
 
     private const val CACHE_TTL_MS = 10 * 60 * 1000L
 
+    /** 进行中的异步预取去重集合，避免列表滚动/菜单展开时对同一首歌重复请求。 */
+    private val inflight = HashSet<String>()
+
     /** 上次失败原因（供界面与日志用）。 */
     @Volatile
     var lastError: String? = null
         private set
 
+    /** 统一缓存键。 */
+    private fun cacheKey(song: Song): String = song.albumAudioId.ifBlank { song.hash }
+
+    /**
+     * 非阻塞读取缓存状态：
+     * - `true`：已确认有 MV
+     * - `false`：已确认无 MV
+     * - `null`：尚未查询或缓存已过期
+     */
+    fun hasCachedMv(song: Song): Boolean? {
+        val key = cacheKey(song)
+        if (key.isBlank()) return false
+        synchronized(cache) {
+            val hit = cache[key] ?: return null
+            if (System.currentTimeMillis() - hit.first >= CACHE_TTL_MS) return null
+            return hit.second != null
+        }
+    }
+
+    /** 非阻塞读取已缓存的 [MvInfo]；未命中或过期返回 null。 */
+    fun cachedInfo(song: Song): MvInfo? {
+        val key = cacheKey(song)
+        if (key.isBlank()) return null
+        synchronized(cache) {
+            val hit = cache[key] ?: return null
+            if (System.currentTimeMillis() - hit.first >= CACHE_TTL_MS) return null
+            return hit.second
+        }
+    }
+
+    /**
+     * 后台异步预取 MV 信息（带去重）；供右键菜单和 Hero 卡片决定是否显示「播放 MV」。
+     *
+     * 如果缓存已命中，会直接同步回调 [onResult]，不新起线程。
+     */
+    fun prefetchInfo(song: Song, onResult: ((MvInfo?) -> Unit)? = null) {
+        val key = cacheKey(song)
+        if (key.isBlank()) {
+            onResult?.invoke(null)
+            return
+        }
+        synchronized(cache) {
+            val hit = cache[key]
+            if (hit != null && System.currentTimeMillis() - hit.first < CACHE_TTL_MS) {
+                onResult?.invoke(hit.second)
+                return
+            }
+        }
+        synchronized(inflight) {
+            if (!inflight.add(key)) return
+        }
+        Thread({
+            try {
+                val fetched = info(song)
+                onResult?.invoke(fetched)
+            } finally {
+                synchronized(inflight) { inflight.remove(key) }
+            }
+        }, "mv-prefetch-$key").apply { isDaemon = true }.start()
+    }
+
     /**
      * 这首歌有没有 MV —— 供右键菜单显隐用。
      *
-     * 命中缓存立即返回；未命中会真的请求接口（菜单弹出时可接受一次阻塞）。
+     * 命中缓存立即返回；未命中会真的请求接口。
      */
     fun hasMv(song: Song): Boolean = info(song) != null
 
     /** 查（并缓存）该曲关联的曲库 MV；没有则 null。 */
     fun info(song: Song): MvInfo? {
-        val key = song.albumAudioId.ifBlank { song.hash }
+        val key = cacheKey(song)
         if (key.isBlank()) return null
 
         synchronized(cache) {
@@ -76,8 +140,7 @@ object MvApi {
         }
 
         // 请求失败不进缓存（2026-12-13）：`null` 既可能是「确实没有 MV」，也可能是「请求失败」。
-        // 早期一律缓存 10 分钟 —— 边车空闲后第一个请求立刻 502 时，这首歌在 10 分钟内都被
-        // 当成没有 MV，「播放 MV」菜单出不来。只有请求成功（哪怕结果是「没有」）才缓存。
+        // 只有请求成功（哪怕结果是「没有」）才缓存。
         val (succeeded, fetched) = runCatching { fetchInfo(song) }.getOrElse { e ->
             lastError = "查询 MV 失败：${e.javaClass.simpleName}"
             Diag.warn(TAG, "查询 MV 失败：${e.message}")
@@ -137,7 +200,7 @@ object MvApi {
         return true to picked
     }
 
-    private fun fetchDetail(videoId: String): MvDetail {
+    internal fun fetchDetail(videoId: String): MvDetail {
         val body = KugouApi.getJsonForMv("/video/detail", mapOf("id" to videoId))
         return MvUrls.detail(body, videoId)
     }

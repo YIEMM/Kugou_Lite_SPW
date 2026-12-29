@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -26,8 +28,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.Async
@@ -68,8 +73,10 @@ import java.util.Locale
  */
 @Composable
 fun UserStatsPage() {
-    val c = KugouTheme.colors
-    Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 116.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
         if (!AuthStore.isLoggedIn) {
             LoginRequiredBlock()
             return@Column
@@ -235,19 +242,22 @@ internal fun songLangLabel(value: Int): String = when {
 /** 区块外壳：分组标题 + 卡片。水平留白由卡片自己负责（布局铁律：外层不加水平 padding）。 */
 @Composable
 private fun Section(title: String, content: @Composable () -> Unit) {
-    SaltGroupTitle(title)
-    SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-            content()
+    val c = KugouTheme.colors
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        BasicText(
+            text = title,
+            style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+            modifier = Modifier.padding(horizontal = 20.dp),
+        )
+        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+                content()
+            }
         }
     }
 }
 
-/**
- * 区块状态条：加载中 / 失败（可点重试）/ 空态。
- *
- * 失败态必须带重试入口（HANDOFF U/U2 规范）：以前只显示一行「加载失败」，用户只能退出页面再进来。
- */
+/** 区块状态条：加载中 / 失败（可点重试）/ 空态。 */
 @Composable
 private fun SectionStatus(text: String, onRetry: (() -> Unit)? = null) {
     Text3(
@@ -262,49 +272,65 @@ private fun SectionStatus(text: String, onRetry: (() -> Unit)? = null) {
     )
 }
 
-/** 小胶囊标签（选中 = 选中底色 + text，未选中 = subtle + muted）。整行可点。 */
+/** 通透玻璃胶囊标签（选中 = 主题色微光边框，未选中 = 浅玻璃）。 */
 @Composable
 private fun TagChip(label: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val c = KugouTheme.colors
     Box(
         modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) c.selectedBackground else c.subtle)
+            .background(if (selected) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+            .border(
+                1.dp,
+                if (selected) c.accent.copy(alpha = 0.50f) else Color.White.copy(alpha = 0.09f),
+                RoundedCornerShape(999.dp),
+            )
             .clickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Text3(label, color = if (selected) c.text else c.muted, maxLines = 1)
+        BasicText(
+            text = label,
+            style = TextStyle(
+                color = if (selected) c.text else c.muted,
+                fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
-/** 把标签按行排布（每行尽量多放，放不下换行）——手写流式布局，避免引入 FlowRow 新依赖。 */
+/** 自然宽度流式胶囊标签组（紧凑呼吸感，避免拉宽成大块长条）。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun TagChips(items: List<Pair<String, String>>, selected: (String) -> Boolean, onClick: (String) -> Unit) {
-    // 简化：固定每行 N 个按 BoxWithConstraints 算，不测文字宽度（标签都是 2-5 个汉字，宽度接近）
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val perRow = (maxWidth.value / 84f).toInt().coerceIn(2, 8)
-        items.chunked(perRow).forEach { rowItems ->
-            Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                rowItems.forEach { (id, label) ->
-                    TagChip(label, selected(id), { onClick(id) }, Modifier.weight(1f))
-                }
-                // 补齐最后一行的空位，保证每列等宽
-                repeat(perRow - rowItems.size) { Spacer(Modifier.weight(1f)) }
-            }
+    androidx.compose.foundation.layout.FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        items.forEach { (id, label) ->
+            TagChip(label, selected(id), { onClick(id) })
         }
     }
 }
 
-/** 单选行：label + 一排互斥胶囊。 */
+/** 单选行：label + 一排紧凑互斥胶囊。 */
 @Composable
 private fun SingleChoiceRow(label: String, options: List<Pair<String, String>>, current: String, onPick: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Text3(label, color = KugouTheme.colors.muted, maxLines = 1)
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        BasicText(
+            text = label,
+            style = TextStyle(color = KugouTheme.colors.muted, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+        )
         TagChips(options, selected = { it == current }, onClick = onPick)
     }
 }
 
-/** 等宽数字进度条：底槽 + 已完成部分（accent，克制使用：只画进度）。 */
+/** 等宽数字进度条：底槽 + 已完成部分（accent）。 */
 @Composable
 private fun ProgressTrack(progress: Float, modifier: Modifier = Modifier) {
     val c = KugouTheme.colors
@@ -313,7 +339,7 @@ private fun ProgressTrack(progress: Float, modifier: Modifier = Modifier) {
             .fillMaxWidth()
             .height(6.dp)
             .clip(RoundedCornerShape(3.dp))
-            .background(c.subtle),
+            .background(Color.White.copy(alpha = 0.08f)),
     ) {
         if (progress > 0f) {
             Box(
@@ -326,28 +352,30 @@ private fun ProgressTrack(progress: Float, modifier: Modifier = Modifier) {
     }
 }
 
-/** 未登录：整页只显示这一块。按钮与设置页「去登录」同款写法。 */
+/** 未登录：整页只显示这一块。 */
 @Composable
 private fun LoginRequiredBlock() {
     Section("听歌数据") {
-        Text3("请先登录", color = KugouTheme.colors.text)
-        Text3(
-            text = "登录后可查看听歌等级、排行、音乐偏好、已购与动态。",
-            color = KugouTheme.colors.muted,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-        Box(
-            Modifier
-                .padding(top = 12.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(KugouTheme.colors.subtle)
-                .clickable {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            BasicText(
+                text = "请先登录酷狗账号",
+                style = TextStyle(color = KugouTheme.colors.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            )
+            BasicText(
+                text = "登录后可查看听歌等级、排行、音乐偏好、已购与动态。",
+                style = TextStyle(color = KugouTheme.colors.muted, fontSize = 13.sp),
+            )
+            Spacer(Modifier.height(4.dp))
+            AppleHeroActionButton(
+                text = "去登录",
+                icon = GameIcons.User,
+                primary = true,
+                onDark = false,
+                onClick = {
                     Diag.info("[stats] 前往登录页")
                     PageNav.go(KugouLiteTab.Login)
-                }
-                .padding(horizontal = 18.dp, vertical = 9.dp),
-        ) {
-            Text3("去登录", color = KugouTheme.colors.text, maxLines = 1)
+                },
+            )
         }
     }
 }
@@ -358,79 +386,301 @@ private fun LoginRequiredBlock() {
 private fun GradeBlock() {
     val state = rememberAsyncState<ListenStatsApi.GradeInfo>()
     var retry by remember { mutableStateOf(0) }
-    // fetchGrade 把网络 / 业务失败收敛成 null：这里把 null 转成 Failure，避免
-    // 「Success(value = null)」被当成加载成功（失败 ≠ 空）
     LaunchedEffect(retry) {
         state.load { ListenStatsApi.fetchGrade() ?: throw IllegalStateException(KugouApi.lastError ?: "未知错误") }
     }
+    val uid = AuthStore.userId.orEmpty()
+    var avatarUrl by remember(uid) { mutableStateOf(UserAvatarCache.url) }
+    LaunchedEffect(uid) {
+        if (uid.isNotBlank() && avatarUrl.isNullOrBlank()) {
+            avatarUrl = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                UserAvatarCache.fetchIfNeeded(uid)
+            }
+        }
+    }
+    val avatarBmp = rememberCover(avatarUrl, label = AuthStore.nickname ?: uid)
     val c = KugouTheme.colors
-    Section("听歌等级") {
-        when (val s = state.value) {
-            is Async.Idle, is Async.Loading -> SectionStatus("正在加载…")
-            is Async.Failure -> SectionStatus("加载失败：${s.message}（点击重试）") { retry++ }
-            is Async.Success -> {
-                val g = s.value
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text3("累计听歌", color = c.muted, maxLines = 1)
-                        Text3(formatListenDuration(g.dSec), color = c.text, modifier = Modifier.padding(top = 2.dp), maxLines = 1)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text3("听歌等级", color = c.muted, maxLines = 1)
-                        Text3("LV.${g.pGrade}", color = c.text, modifier = Modifier.padding(top = 2.dp), maxLines = 1)
+    val gradeInfo = (state.value as? Async.Success)?.value
+    val heroShape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(heroShape)
+            .background(
+                androidx.compose.ui.graphics.Brush.horizontalGradient(
+                    colors = listOf(
+                        c.accent.copy(alpha = if (c.isDark) 0.16f else 0.12f),
+                        Color.White.copy(alpha = if (c.isDark) 0.04f else 0.03f),
+                    ),
+                ),
+            )
+            .border(1.dp, Color.White.copy(alpha = if (c.isDark) 0.10f else 0.08f), heroShape)
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+    ) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(60.dp)
+                        .clip(CircleShape)
+                        .background(c.accent.copy(alpha = 0.18f))
+                        .border(2.dp, c.accent.copy(alpha = 0.50f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (avatarBmp != null) {
+                        androidx.compose.foundation.Image(
+                            bitmap = avatarBmp,
+                            contentDescription = null,
+                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                            modifier = Modifier.size(60.dp).clip(CircleShape),
+                        )
+                    } else {
+                        BasicText(
+                            text = (AuthStore.nickname ?: uid.ifBlank { "?" }).take(1),
+                            style = TextStyle(color = c.accent, fontSize = 22.sp, fontWeight = FontWeight.Bold),
+                        )
                     }
                 }
-                Text3(
-                    text = if (g.pNextGradePoint > 0) "成长值 ${g.pCurrentPoint} / ${g.pNextGradePoint} · 还差 ${(g.pNextGradePoint - g.pCurrentPoint).coerceAtLeast(0)} 升到 LV.${g.pNextGrade}"
-                    else "成长值 ${g.pCurrentPoint}（已是最高等级）",
-                    color = c.muted,
-                    modifier = Modifier.padding(top = 10.dp),
-                    maxLines = 2,
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        BasicText(
+                            text = AuthStore.nickname ?: uid.ifBlank { "酷狗音乐人" },
+                            style = TextStyle(color = c.text, fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (gradeInfo != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(c.accent.copy(alpha = 0.22f))
+                                    .border(1.dp, c.accent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                BasicText(
+                                    text = "LV.${gradeInfo.pGrade}",
+                                    style = TextStyle(color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                                )
+                            }
+                        }
+                    }
+                    BasicText(
+                        text = "UID $uid · 酷狗个人听歌档案",
+                        style = TextStyle(color = c.muted, fontSize = 12.5.sp),
+                        maxLines = 1,
+                    )
+                }
+                SettingsPill(
+                    label = "签到日历",
+                    selected = false,
+                    onClick = { PageNav.go(KugouLiteTab.Welfare) },
                 )
-                ProgressTrack(g.progressToNext(), Modifier.padding(top = 6.dp))
+            }
+
+            when (val s = state.value) {
+                is Async.Idle, is Async.Loading -> SectionStatus("正在加载听歌等级…")
+                is Async.Failure -> SectionStatus("加载失败：${s.message}（点击重试）") { retry++ }
+                is Async.Success -> {
+                    val g = s.value
+                    val progress = g.progressToNext().coerceIn(0f, 1f)
+                    val remaining = (g.pNextGradePoint - g.pCurrentPoint).coerceAtLeast(0)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ProfileStatTile("累计听歌", formatListenDuration(g.dSec), c.text, Modifier.weight(1f))
+                        ProfileStatTile("当前等级", "LV.${g.pGrade}", c.accent, Modifier.weight(1f))
+                        ProfileStatTile(
+                            title = if (g.pNextGradePoint > 0) "距 LV.${g.pNextGrade}" else "等级状态",
+                            value = if (g.pNextGradePoint > 0) "还差 $remaining" else "已满级",
+                            valueColor = c.text,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicText(
+                                text = if (g.pNextGradePoint > 0) "成长值 ${g.pCurrentPoint} / ${g.pNextGradePoint}" else "成长值 ${g.pCurrentPoint}（已是最高等级）",
+                                style = TextStyle(color = c.muted, fontSize = 12.sp),
+                            )
+                            BasicText(
+                                text = "${(progress * 100f).toInt()}%",
+                                style = TextStyle(color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                        ProgressTrack(progress)
+                    }
+                }
             }
         }
     }
 }
 
+@Composable
+private fun ProfileStatTile(title: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
+    val c = KugouTheme.colors
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = if (c.isDark) 0.055f else 0.04f))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        BasicText(title, style = TextStyle(color = c.muted, fontSize = 11.5.sp), maxLines = 1)
+        BasicText(
+            value,
+            style = TextStyle(color = valueColor, fontSize = 18.sp, fontWeight = FontWeight.Bold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
 
 // ============================================================ 听歌排行
 
 @Composable
 private fun RankingBlock() {
     var type by remember { mutableStateOf(0) }
+    var autoFallbackDone by remember { mutableStateOf(false) }
+    var searchQuery by remember(type) { mutableStateOf("") }
     val state = rememberAsyncState<ListenStatsApi.ListenRanking>()
     var retry by remember { mutableStateOf(0) }
     LaunchedEffect(type, retry) { state.load { ListenStatsApi.fetchListenRanking(type) } }
+    LaunchedEffect(state.value) {
+        val s = state.value as? Async.Success ?: return@LaunchedEffect
+        if (!autoFallbackDone && type == 0 && !s.value.failed && s.value.songs.isEmpty()) {
+            autoFallbackDone = true
+            type = 1
+        }
+    }
+    val rankingSongs = (state.value as? Async.Success)?.value?.songs.orEmpty()
+    val trimmedQuery = searchQuery.trim()
     val c = KugouTheme.colors
-    Section("听歌排行") {
-        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            RANKING_TYPES.forEach { (t, label) ->
-                TagChip(label, t == type, { type = t })
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicText(
+                    text = "听歌排行",
+                    style = TextStyle(color = c.text, fontSize = 15.5.sp, fontWeight = FontWeight.Bold),
+                )
+                AppleSegmentedPills(
+                    tabs = RANKING_TYPES.map { it.second },
+                    selected = RANKING_TYPES.indexOfFirst { it.first == type }.coerceAtLeast(0),
+                    onSelect = { idx ->
+                        autoFallbackDone = true
+                        type = RANKING_TYPES.getOrNull(idx)?.first ?: 0
+                    },
+                )
+                if (rankingSongs.isNotEmpty()) {
+                    AppleHeroActionButton(
+                        text = "播放全部",
+                        icon = GameIcons.Play,
+                        primary = true,
+                        onDark = false,
+                        onClick = {
+                            playSongsFromQueue(
+                                rankingSongs.map { it.song },
+                                0,
+                                sourceLabel = if (type == 0) "本周听歌榜" else "听歌排行",
+                                sourceAction = { PageNav.openUserStats() },
+                            )
+                        },
+                    )
+                }
             }
+            AppleInlineSearchBox(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "搜索排行歌曲",
+                modifier = Modifier.widthIn(min = 150.dp, max = 220.dp),
+            )
         }
         when (val s = state.value) {
-            is Async.Idle, is Async.Loading -> SectionStatus("正在加载…")
-            is Async.Failure -> SectionStatus("加载失败：${s.message}（点击重试）") { retry++ }
+            is Async.Idle, is Async.Loading -> Box(Modifier.padding(horizontal = 20.dp)) { SectionStatus("正在加载…") }
+            is Async.Failure -> Box(Modifier.padding(horizontal = 20.dp)) { SectionStatus("加载失败：${s.message}（点击重试）") { retry++ } }
             is Async.Success -> {
                 val r = s.value
+                val lastErr = KugouApi.lastError ?: "未知错误"
                 when {
-                    r.failed -> SectionStatus("加载失败：${KugouApi.lastError ?: "未知错误"}（点击重试）") { retry++ }
-                    r.songs.isEmpty() -> SectionStatus(if (type == 0) "最近一周暂无听歌记录" else "暂无听歌记录")
+                    r.failed -> Box(Modifier.padding(horizontal = 20.dp)) { SectionStatus("加载失败：$lastErr（点击重试）") { retry++ } }
+                    r.songs.isEmpty() -> {
+                        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                BasicText(
+                                    text = if (type == 0) "最近一周暂无听歌记录" else "暂无听歌记录",
+                                    style = TextStyle(color = c.muted, fontSize = 13.sp),
+                                )
+                                if (type == 0) {
+                                    SettingsPill(
+                                        label = "查看全部累计",
+                                        selected = true,
+                                        onClick = {
+                                            autoFallbackDone = true
+                                            type = 1
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                     else -> {
                         val songs = r.songs.map { it.song }
-                        r.songs.forEachIndexed { index, ranked ->
-                            val song = ranked.song
-                            DataTableRow(
-                                index = (index + 1).toString(),
-                                coverUrl = song.coverUrl(120),
-                                title = song.title,
-                                subtitle = ranked.playCount?.let { n -> "${song.singer} · ${n}次" } ?: song.singer,
-                                album = song.albumName,
-                                duration = song.durationText,
-                                showAlbum = false,
-                                onRowClick = { playSongsFromQueue(songs, index) },
-                            )
+                        val filteredIndexed = remember(r.songs, trimmedQuery) {
+                            if (trimmedQuery.isEmpty()) r.songs.mapIndexed { idx, item -> idx to item }
+                            else {
+                                val q = trimmedQuery.lowercase(Locale.ROOT)
+                                r.songs.mapIndexedNotNull { idx, item ->
+                                    val hit = item.song.title.lowercase(Locale.ROOT).contains(q) ||
+                                        item.song.singer.lowercase(Locale.ROOT).contains(q)
+                                    if (hit) idx to item else null
+                                }
+                            }
+                        }
+                        if (filteredIndexed.isEmpty()) {
+                            Box(Modifier.padding(horizontal = 20.dp)) { SectionStatus("未找到与「$trimmedQuery」匹配的歌曲") }
+                        } else {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+                                filteredIndexed.forEach { (origIdx, ranked) ->
+                                    val song = ranked.song
+                                    DataTableRow(
+                                        index = (origIdx + 1).toString().padStart(2, '0'),
+                                        coverUrl = song.coverUrl(120),
+                                        title = song.title,
+                                        subtitle = ranked.playCount?.let { n -> "${song.singer} · ${n}次" } ?: song.singer,
+                                        album = song.albumName,
+                                        duration = song.durationText,
+                                        showAlbum = false,
+                                        onRowClick = {
+                                            playSongsFromQueue(
+                                                songs,
+                                                origIdx,
+                                                sourceLabel = if (type == 0) "本周听歌榜" else "听歌排行",
+                                                sourceAction = { PageNav.openUserStats() },
+                                            )
+                                        },
+                                        favorite = song,
+                                        onMv = { requestMv(song) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -475,23 +725,53 @@ private fun PreferenceBlock() {
         styles = p.style.filterValues { it > 50 }.keys
         songLang = initialSongLang(p.songLang)
     }
+    var prefExpanded by remember { mutableStateOf(false) }
     val c = KugouTheme.colors
     Section("音乐偏好") {
         when (val s = state.value) {
             is Async.Idle, is Async.Loading -> SectionStatus("正在加载…")
             is Async.Failure -> SectionStatus("加载失败：${s.message}（点击重试）") { retry++ }
             is Async.Success -> {
+                val modeLabel = MODE_OPTIONS.firstOrNull { it.first == mode }?.second ?: "未设置"
+                val langSummary = LANG_TAGS.filter { it.first in langs }.take(4).joinToString(" / ") { it.second }.ifBlank { "未选" }
+                val styleSummary = STYLE_TAGS.filter { it.first in styles }.take(4).joinToString(" / ") { it.second }.ifBlank { "未选" }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        BasicText(
+                            text = "推荐模式：$modeLabel · 语言：$langSummary",
+                            style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        BasicText(
+                            text = "偏好风格：$styleSummary" + if (styles.size > 4) " 等 ${styles.size} 项" else "",
+                            style = TextStyle(color = c.muted, fontSize = 12.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    SettingsPill(
+                        label = if (prefExpanded) "收起编辑" else "展开编辑",
+                        selected = prefExpanded,
+                        onClick = { prefExpanded = !prefExpanded },
+                    )
+                }
+                if (prefExpanded) {
                 SingleChoiceRow("推荐模式", MODE_OPTIONS, mode) { mode = it }
                 SingleChoiceRow("性别", GENDER_OPTIONS, gender) { gender = it }
-                Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                Column(Modifier.fillMaxWidth().padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text3("年龄段", color = c.muted, maxLines = 1)
                     TagChips(AGE_OPTIONS, { it == age }) { age = it }
                 }
-                Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                Column(Modifier.fillMaxWidth().padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text3("喜欢的语言", color = c.muted, maxLines = 1)
                     TagChips(LANG_TAGS, { it in langs }) { if (it in langs) langs = langs - it else langs = langs + it }
                 }
-                Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                Column(Modifier.fillMaxWidth().padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text3("喜欢的风格", color = c.muted, maxLines = 1)
                     TagChips(STYLE_TAGS, { it in styles }) { if (it in styles) styles = styles - it else styles = styles + it }
                 }
@@ -542,25 +822,23 @@ private fun PreferenceBlock() {
                         }
                     }
                 }
+                }
             }
         }
     }
 }
 
-/** 小操作按钮（WelfarePage.WelfareButton 同款 tonal 语义）。 */
+/** 偏好保存按钮（Apple 风格主按钮）。 */
 @Composable
 private fun ActionButton(label: String, loading: Boolean, onClick: () -> Unit) {
-    val c = KugouTheme.colors
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(c.subtle)
-            .clickable(enabled = !loading) { onClick() }
-            .padding(horizontal = 18.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text3(if (loading) "…" else label, color = if (loading) c.faint else c.text, maxLines = 1)
-    }
+    AppleHeroActionButton(
+        text = if (loading) "保存中…" else label,
+        icon = GameIcons.Check,
+        primary = true,
+        enabled = !loading,
+        onDark = false,
+        onClick = onClick,
+    )
 }
 
 // ============================================================ 月度 VIP 记录
@@ -614,7 +892,7 @@ private fun MonthVipBlock() {
                                             Text3(
                                                 day.toString(),
                                                 color = when {
-                                                    got -> c.pageBackground
+                                                    got -> Color.White
                                                     isToday -> c.text
                                                     day > today.dayOfMonth -> c.faint
                                                     else -> c.muted
@@ -640,9 +918,12 @@ private fun MonthVipBlock() {
 private fun PurchasedBlock() {
     var tab by remember { mutableStateOf(0) }
     Section("已购") {
-        Row(Modifier.padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TagChip("单曲", tab == 0, { tab = 0 })
-            TagChip("专辑", tab == 1, { tab = 1 })
+        Row(Modifier.padding(bottom = 10.dp)) {
+            AppleSegmentedPills(
+                tabs = listOf("单曲", "专辑"),
+                selected = tab,
+                onSelect = { tab = it },
+            )
         }
         if (tab == 0) PurchasedSongsList() else PurchasedAlbumsList()
     }
@@ -701,12 +982,36 @@ private fun <T> PagedSection(
         p.phase == PurchasedPaging.Phase.LOADING_FIRST -> SectionStatus("正在加载…")
         p.isEmpty -> SectionStatus(emptyText)
         else -> {
-            Text3("共 $p.total $unitLabel", color = c.muted, maxLines = 1)
+            BasicText(
+                text = "共 ${p.total} $unitLabel",
+                style = TextStyle(color = c.muted, fontSize = 12.5.sp),
+                modifier = Modifier.padding(bottom = 6.dp),
+                maxLines = 1,
+            )
             content(p.visible) { loadMore() }
             when {
-                p.phase == PurchasedPaging.Phase.LOADING_MORE -> SectionStatus("正在加载…")
+                p.phase == PurchasedPaging.Phase.LOADING_MORE -> SectionStatus("正在加载更多…")
                 p.moreFailed -> SectionStatus("第 ${p.nextPageToLoad} 页加载失败，点击重试") { loadMore() }
-                p.canLoadMore -> SectionStatus("加载更多") { loadMore() }
+                p.canLoadMore -> Row(
+                    Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(17.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(17.dp))
+                            .clickable { loadMore() }
+                            .padding(horizontal = 22.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = "加载更多",
+                            style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
+                }
             }
         }
     }
@@ -730,7 +1035,7 @@ private fun PurchasedSongsList() {
                 album = song.albumName,
                 duration = song.durationText,
                 showAlbum = false,
-                onRowClick = { playSongsFromQueue(songs, index) },
+                onRowClick = { playSongsFromQueue(songs, index, sourceLabel = "已购单曲", sourceAction = { PageNav.openUserStats() }) },
             )
         }
     }

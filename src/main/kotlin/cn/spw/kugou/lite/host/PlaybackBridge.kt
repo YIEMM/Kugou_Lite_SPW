@@ -648,14 +648,21 @@ private const val QUEUE_FILL_AHEAD = 3
         allSongs: List<Song>,
         currentTrackId: String,
         resolveStream: (Song) -> StreamInfo?,
+        silent: Boolean = false,
     ): Boolean {
         if (allSongs.isEmpty()) return false
         // 以监听此刻读到的当前曲目为准：调用方给的那个是它调过来之前读的，中间可能刚好切了歌
         // （按旧的那首重建，宿主会跳回上一首）。读不到才用调用方给的。
         val current = TrackWatcher.currentTrackId().ifBlank { currentTrackId }
-        // 首选原生追加；走不了（宿主没这个能力、读不到宿主队列、调用失败）才落到下面的老路径
-        if (nativeAppendEnabled) {
+        // 静默模式跳过宿主原生 addToPlayNext(AtQueueEnd)，避免 Salt Player 连续弹出「队列末尾」提示；
+        // 只要宿主后面还有歌，直接登记为 pendingQueueSync，等下次切歌再静默同步。
+        if (!silent && nativeAppendEnabled) {
             tryNativeAppend(allSongs, current, resolveStream)?.let { return it }
+        }
+        if (silent && TrackWatcher.hostQueueHasNext() == true) {
+            pendingQueueSync = true
+            Diag.info(TAG, "静默追加先登记（共 ${allSongs.size} 首）：跳过原生队尾弹窗，等下次切歌同步")
+            return true
         }
         // 先判时机、再碰宿主：该等的那次追加不需要控制器
         val timing = QueueSyncPolicy.decide(
@@ -668,6 +675,96 @@ private const val QUEUE_FILL_AHEAD = 3
             return true
         }
         return rebuildQueueNow(allSongs, current, resolveStream, resumePosition = true)
+    }
+
+    /**
+     * 将单曲插入宿主播放队列的「下一首」位置（不中断当前正在播放的曲目）。
+     *
+     * @return true = 已成功提交给宿主；false = 控制器不可用或取流失败
+     */
+    fun enqueuePlayNext(
+        song: Song,
+        resolveStream: (Song) -> StreamInfo?,
+    ): Boolean = enqueueSong(song, atNext = true, switchImmediately = false, resolveStream = resolveStream)
+
+    /**
+     * 将单曲插入宿主播放队列的「下一首」位置并立刻切换到该曲播放（不覆盖原队列）。
+     *
+     * @return true = 已成功插入并触发切换；false = 控制器不可用或取流失败
+     */
+    fun enqueuePlayNextAndPlay(
+        song: Song,
+        resolveStream: (Song) -> StreamInfo?,
+    ): Boolean = enqueueSong(song, atNext = true, switchImmediately = true, resolveStream = resolveStream)
+
+    /**
+     * 将单曲追加到宿主播放队列末尾（不中断当前播放）。
+     *
+     * @return true = 已成功提交给宿主；false = 控制器不可用或取流失败
+     */
+    fun enqueueToQueueEnd(
+        song: Song,
+        resolveStream: (Song) -> StreamInfo?,
+    ): Boolean = enqueueSong(song, atNext = false, switchImmediately = false, resolveStream = resolveStream)
+
+    private fun enqueueSong(
+        song: Song,
+        atNext: Boolean,
+        switchImmediately: Boolean,
+        resolveStream: (Song) -> StreamInfo?,
+    ): Boolean {
+        val ctrl = ensureController() ?: return false
+        val ops = HostQueueOps(ctrl)
+        if (!ops.canAppendToQueue) return false
+        val currentId = TrackWatcher.currentTrackId()
+        val hadCurrent = currentId.isNotBlank() || TrackWatcher.currentIdentity() != null
+        val trackId = buildTrackId(song)
+        // 当前正在播的就是同一首歌：宿主 addToPlayNext 会按 id 去重不插副本，
+        // 若再调 ops.next() 反而会直接蹦到下一首！改为从头重播 / 恢复播放即可。
+        if (currentId.isNotBlank() && currentId.equals(trackId, ignoreCase = true)) {
+            if (switchImmediately) {
+                ops.seekTo(0L)
+                ops.play()
+                Diag.info(TAG, "目标曲目正是当前播放曲，从头重播：「${song.title}」- ${song.singer}")
+            } else {
+                Diag.info(TAG, "目标曲目正是当前播放曲，无需重复插队：「${song.title}」")
+            }
+            return true
+        }
+        val cached = cachedLocalPath(song)
+        val path = if (cached != null) {
+            cached
+        } else {
+            val stream = resolveStream(song) ?: return false
+            val lrc = runCatching {
+                cn.spw.kugou.lite.sidecar.KugouApi.lyricByHash(
+                    cn.spw.kugou.lite.sidecar.KugouApi.lyricKeyFor(song.hash, song.albumAudioId),
+                    song.title,
+                    song.singer,
+                )
+            }.getOrNull()
+            if (!lrc.isNullOrBlank()) {
+                LyricsRegistry.put(trackId, lrc)
+            }
+            AudioCache.ensureLocal(song, stream, lrc)?.absolutePath ?: stream.url
+        }
+        val item = newMediaItem(song, trackId, path) ?: return false
+        val ok = if (atNext) ops.insertPlayNext(listOf(item)) else ops.appendToQueueEnd(listOf(item))
+        if (ok) {
+            TrackWatcher.appendToQueue(listOf(song))
+            if (switchImmediately) {
+                // addToPlayNext 在宿主侧异步生效，稍等片刻再切到刚插入的下一首并起播
+                runCatching { Thread.sleep(140L) }
+                if (hadCurrent) ops.next()
+                ops.play()
+                Diag.info(TAG, "已插队到下一首并切换播放：「${song.title}」- ${song.singer}")
+            } else if (atNext) {
+                Diag.info(TAG, "已插队到下一首播放：「${song.title}」- ${song.singer}")
+            } else {
+                Diag.info(TAG, "已添加到队列末尾：「${song.title}」- ${song.singer}")
+            }
+        }
+        return ok
     }
 
     /**

@@ -72,7 +72,14 @@ m.txt
 cm.txt
 cm2.txt
 rv.txt
-docs/
+# 自定义小组件示例的二进制打包产物（保留 docs/skills 源码与文档进仓库）
+docs/skills/**/widget.jar
+docs/skills/**/*.zip
+
+# 内部开发交接文档与临时嵌套缓存目录
+handoff/
+Kugou_Lite_SPW/
+skills/
 
 # 并行子代理的独立工作树（lead 2026-12-20）
 .worktrees/

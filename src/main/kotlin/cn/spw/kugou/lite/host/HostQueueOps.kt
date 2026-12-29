@@ -32,30 +32,34 @@ internal class HostQueueOps(private val ctrl: Any) {
         it.parameterCount == 1 && it.parameterTypes[0] == java.lang.Long.TYPE
     }
     private val playMethod = find("play") { it.parameterCount == 0 }
+    private val nextMethod = find("next") { it.parameterCount == 0 }
 
     /** `addToPlayNext(模式, PiscesMediaItem...)`：宿主自己的「加到队列」。解析不出来为 null。 */
     private val addToPlay = resolveAddToPlayNext()
 
-    private class AddToPlayNext(val method: java.lang.reflect.Method, val atQueueEnd: Enum<*>)
+    private class AddToPlayNext(
+        val method: java.lang.reflect.Method,
+        val atQueueEnd: Enum<*>,
+        val atNext: Enum<*>,
+    )
 
     /**
      * 按稳定特征解析，不认混淆后的类名（R18–R21）：
      *
      * - 方法名 `addToPlayNext`、两个参数、第二个是数组；
-     * - 模式是枚举，**字段名**被混淆了，但常量名留着 —— 取 `name` 等于
-     *   [QueueNativeAppend.AT_QUEUE_END] 的那一个（`AtQueueEnd` = 插到队尾）。
-     *
-     * 宿主 1.20.0 字节码：`PlaybackController.addToPlayNext` 只是把数组拷一份转给
-     * `PlaybackService.addToPlayNext`，后者在协程里异步处理 —— **调用返回时队列还没变**；
-     * 队列原本是空的才会起播；直播（`DesktopLivePlayback`）进行中会静默不动。
+     * - 模式是枚举，**字段名**被混淆了，但常量名留着 —— 取 `AtQueueEnd` 为队尾，
+     *   优先取含 `Next`/`After` 的常量（或首个非 `AtQueueEnd` 常量）作为「下一首播放」。
      */
     private fun resolveAddToPlayNext(): AddToPlayNext? {
         for (m in ctrl.javaClass.methods) {
             if (m.name != "addToPlayNext" || m.parameterCount != 2 || !m.parameterTypes[1].isArray) continue
-            val mode = m.parameterTypes[0].enumConstants?.filterIsInstance<Enum<*>>()
-                ?.firstOrNull { it.name == QueueNativeAppend.AT_QUEUE_END } ?: continue
+            val constants = m.parameterTypes[0].enumConstants?.filterIsInstance<Enum<*>>() ?: continue
+            val endMode = constants.firstOrNull { it.name == QueueNativeAppend.AT_QUEUE_END } ?: continue
+            val nextMode = constants.firstOrNull { it != endMode && (it.name.contains("Next", ignoreCase = true) || it.name.contains("After", ignoreCase = true)) }
+                ?: constants.firstOrNull { it != endMode }
+                ?: endMode
             m.isAccessible = true
-            return AddToPlayNext(m, mode)
+            return AddToPlayNext(m, endMode, nextMode)
         }
         return null
     }
@@ -112,6 +116,15 @@ internal class HostQueueOps(private val ctrl: Any) {
         playMethod?.invoke(ctrl)
     }
 
+    /** 切到下一首。宿主没有 `next()` 时返回 false。 */
+    fun next(): Boolean {
+        val m = nextMethod ?: return false
+        return runCatching {
+            m.invoke(ctrl)
+            true
+        }.getOrDefault(false)
+    }
+
     /** 这个宿主能不能原生追加（有 `addToPlayNext`，且模式枚举里有 `AtQueueEnd`）。 */
     val canAppendToQueue: Boolean get() = addToPlay != null
 
@@ -121,17 +134,23 @@ internal class HostQueueOps(private val ctrl: Any) {
      * @return true = 宿主收下了这条命令（**不等于已经生效**，那是异步的，调用方要读回核对）；
      *   false = 这个宿主没有这个入口、没有可加的项、或者调用抛了异常 —— 调用方走整体重建
      */
-    fun appendToQueueEnd(items: List<Any>): Boolean {
+    fun appendToQueueEnd(items: List<Any>): Boolean = invokeAddToPlay(items, atNext = false)
+
+    /** 把 [items] 插入到当前曲目之后（下一首播放），不中断当前播放。 */
+    fun insertPlayNext(items: List<Any>): Boolean = invokeAddToPlay(items, atNext = true)
+
+    private fun invokeAddToPlay(items: List<Any>, atNext: Boolean): Boolean {
         val target = addToPlay ?: return false
         if (items.isEmpty()) return false
         return try {
             val arr = java.lang.reflect.Array.newInstance(target.method.parameterTypes[1].componentType, items.size)
             items.forEachIndexed { i, item -> java.lang.reflect.Array.set(arr, i, item) }
-            target.method.invoke(ctrl, target.atQueueEnd, arr)
+            target.method.invoke(ctrl, if (atNext) target.atNext else target.atQueueEnd, arr)
             true
         } catch (t: Throwable) {
             val cause = (t as? InvocationTargetException)?.targetException ?: t
-            Diag.warn(TAG, "宿主加到队尾失败（回退到整体重建）：${cause.javaClass.simpleName}: ${cause.message}")
+            val action = if (atNext) "插到下一首" else "加到队尾"
+            Diag.warn(TAG, "宿主${action}失败：${cause.javaClass.simpleName}: ${cause.message}")
             false
         }
     }

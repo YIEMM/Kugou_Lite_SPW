@@ -33,7 +33,18 @@ internal object HostQueueReader {
     @Volatile
     private var failureReported = false
 
-    /** 宿主队列里每一项的 id（按队列顺序）；读不到返回 null。 */
+    /** 队列状态 6 字段的形态快照只记录一次，方便核对宿主洗牌队列字段。 */
+    @Volatile
+    private var shapeLogged = false
+
+    /** 宿主当前真实播放顺序（顺序或随机洗牌后的 trackId 列表）。 */
+    internal data class EffectiveQueueOrder(
+        val ids: List<String>,
+        val isShuffle: Boolean,
+        val modeName: String = "",
+    )
+
+    /** 宿主队列里每一项的 id（按原队列顺序）；读不到返回 null。 */
     fun readIds(): List<String>? = try {
         val (ctrl, getter) = controllerCache.resolve()
         val flow = getter.invoke(ctrl) ?: return null
@@ -51,6 +62,90 @@ internal object HostQueueReader {
             failureReported = true
             Diag.warn(TAG, "读不到宿主队列（原生追加要用）：${cause.javaClass.simpleName}: ${cause.message}")
         }
+        null
+    }
+
+    /**
+     * 读取宿主当前生效的播放顺序（支持随机播放预判）。
+     *
+     * Salt Player 的 `PlaybackQueueState` 含两个 `List`、两个 `int`、一个 `Mode` 枚举与一个 `boolean`。
+     * 当 `Mode` 为随机（Shuffle / Random）时，宿主内部会维护一份洗牌顺序（可能是第二个曲目列表，
+     * 或者是映射到原列表的 `List<Int>` 下标排列）。这里兼容两种形态并按与原序的差异识别洗牌列表。
+     */
+    fun readEffectiveOrder(fallbackOriginalIds: List<String>? = null): EffectiveQueueOrder? = try {
+        val (ctrl, getter) = controllerCache.resolve()
+        val flow = getter.invoke(ctrl) ?: return null
+        val state = TrackWatcher.stateFlowValueMethod(flow).invoke(flow) ?: return null
+        val fields = TrackWatcher.queueStateFields(state)
+
+        val itemLists = ArrayList<List<*>>(2)
+        val intLists = ArrayList<List<Int>>(2)
+        val ints = ArrayList<Int>(2)
+        var modeName = ""
+
+        for (f in fields) {
+            f.isAccessible = true
+            val v = runCatching { f.get(state) }.getOrNull() ?: continue
+            when (v) {
+                is Enum<*> -> modeName = v.name
+                is Int -> ints.add(v)
+                is List<*> -> {
+                    if (v.isEmpty()) continue
+                    val first = v.firstOrNull { it != null }
+                    if (first is Int) {
+                        @Suppress("UNCHECKED_CAST")
+                        intLists.add(v.filterIsInstance<Int>())
+                    } else if (first != null) {
+                        itemLists.add(v)
+                    }
+                }
+            }
+        }
+
+        if (!shapeLogged && (itemLists.isNotEmpty() || modeName.isNotEmpty())) {
+            shapeLogged = true
+            val itemDesc = itemLists.joinToString(",") { l ->
+                "${l.size}(${l.firstOrNull()?.javaClass?.simpleName ?: "?"})"
+            }
+            val intListDesc = intLists.joinToString(",") { "${it.size}" }
+            Diag.info(
+                TAG,
+                "宿主队列状态结构：mode=$modeName itemLists=[$itemDesc] intLists=[$intListDesc] ints=$ints",
+            )
+        }
+
+        val isShuffle = modeName.contains("SHUFFLE", ignoreCase = true) ||
+            modeName.contains("RANDOM", ignoreCase = true)
+
+        if (itemLists.isEmpty()) return null
+
+        // 形态 A：一个曲目列表 + 一个洗牌下标排列 List<Int>
+        if (isShuffle && intLists.isNotEmpty()) {
+            val base = itemLists.maxByOrNull { it.size }!!
+            val perm = intLists.firstOrNull { it.size == base.size } ?: intLists.first()
+            val mapped = perm.mapNotNull { idx -> base.getOrNull(idx)?.let(::itemIdOf) }
+            if (mapped.isNotEmpty()) {
+                return EffectiveQueueOrder(ids = mapped, isShuffle = true, modeName = modeName)
+            }
+        }
+
+        // 形态 B：两个曲目列表（原序 + 洗牌序）
+        val idLists = itemLists.map { l -> l.mapNotNull { it?.let(::itemIdOf) } }.filter { it.isNotEmpty() }
+        if (idLists.isEmpty()) return null
+
+        val chosen = if (isShuffle && idLists.size >= 2) {
+            val orig = fallbackOriginalIds?.takeIf { it.isNotEmpty() }
+            if (orig != null) {
+                // 优先选与原始歌单顺序不同的那份作为宿主洗牌顺序
+                idLists.firstOrNull { it != orig } ?: idLists.last()
+            } else {
+                idLists.last()
+            }
+        } else {
+            idLists.maxByOrNull { it.size }!!
+        }
+        EffectiveQueueOrder(ids = chosen, isShuffle = isShuffle, modeName = modeName)
+    } catch (t: Throwable) {
         null
     }
 

@@ -174,8 +174,13 @@ fn server_state() -> MutexGuard<'static, ServerState> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// data_dir（持久化 device_info.json），start() 时写入。
+/// data_dir（持久化 device_info.json 及三链路播放上报队列），start() 时写入。
 static DATA_DIR: OnceLock<String> = OnceLock::new();
+
+/// 供内部模块获取边车数据目录。
+pub fn data_dir() -> Option<&'static str> {
+    DATA_DIR.get().map(|s| s.as_str())
+}
 
 /// P0: 路由表全局缓存。原先每个请求都重新 `register` 165+ 次 push，
 /// 改为启动后构建一次，全请求共享（路由是静态注册，不会变化）。
@@ -270,6 +275,8 @@ fn random_port() -> u16 {
 }
 
 pub fn stop() {
+    // 停服前结账当前活跃播放段并落盘，避免丢失最后一段播放记录
+    crate::modules::playback_report::flush_on_stop();
     // Hold the lifecycle lock through listener join so a concurrent start cannot
     // bind a new generation while the old listener still owns its socket.
     let mut state = server_state();
@@ -534,7 +541,14 @@ fn handle_request(mut request: Request, _data_dir: &str) -> Result<(), String> {
         // 也会带 x-apicache-bypass，但这里做服务端兜底，避免任何调用方漏带。
         || matches!(
             path.as_str(),
-            "/login/qr/check" | "/login/wx/check" | "/login/qq/qr/check"
+            "/login/qr/check"
+                | "/login/wx/create"
+                | "/login/wx/check"
+                | "/login/qq/qr/create"
+                | "/login/qq/qr/check"
+                | "/login/qq/quick/uins"
+                | "/login/qq/quick/login"
+                | "/login/openplat"
         )
         // 伴奏对齐：结果完全取决于请求体里的两路 PCM，但 apicache 的 key 只有
         // `host + url`（不含 body），URL 又是恒定的 → 第一次算出的偏移会被复用

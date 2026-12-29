@@ -1,30 +1,51 @@
 package cn.spw.kugou.lite.ui
 
 import java.util.Locale
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.AlbumBrief
 import cn.spw.kugou.lite.sidecar.Async
@@ -57,6 +78,7 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
  * 内容宽度 < 440dp 隐藏专辑列（LS 断点，规格 §5.8）。
  * 榜单类型额外在歌曲行下方显示歌手（榜单数据无专辑名时自然为空）。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DetailPage() {
     val type = PageNav.detailType.ifBlank {
@@ -75,6 +97,8 @@ fun DetailPage() {
     val albumId = PageNav.albumId
     val title = PageNav.detailTitle.ifBlank { defaultTitle(type) }
     val declaredCount = PageNav.declaredCount
+    val numericListId = PageNav.numericListId
+    val passedCoverUrl = PageNav.detailCoverUrl
 
     val songs = rememberAsyncState<List<Song>>()
     val albums = rememberAsyncState<List<AlbumBrief>>()
@@ -100,7 +124,7 @@ fun DetailPage() {
     /** 累计因版权屏蔽被丢弃的条目数（用于头部提示）。 */
     var droppedTotal by remember { mutableStateOf(0) }
     /** 点无版权歌曲时的提示文案（显示成一条横幅）。 */
-    var playNotice by remember { mutableStateOf("") }
+    // 播放异常提示统一挂到底部播放栏上方毛玻璃胶囊（PlaybackNoticeBar），不再在页面正文插宽横幅
     /**
      * 榜单拉取上限（P1 TOP500）。
      *
@@ -140,7 +164,37 @@ fun DetailPage() {
     val showCommentsFor = remember { DetailCommentsSheetState() }
     // 歌单 / 专辑评论：整页级弹层（评论对象是列表本身而不是某一首歌）。
     var showPlaylistComments by remember { mutableStateOf(false) }
+    // 歌单收藏状态：区分自建歌单（不显示收藏按钮）、已收藏（高亮「已收藏」可取消）、未收藏（可收藏）。
+    val collectScope = rememberCoroutineScope()
+    var isOwnPlaylist by remember(type, playlistId) { mutableStateOf(false) }
+    var isCollectedPlaylist by remember(type, playlistId) { mutableStateOf(false) }
+    var collectedListId by remember(type, playlistId) { mutableStateOf("") }
+    var collectBusy by remember(type, playlistId) { mutableStateOf(false) }
+    LaunchedEffect(type, playlistId) {
+        if ((type == "playlist" || type == "square") && playlistId.isNotBlank() && cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+            val mine = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { KugouApi.userPlaylists(fresh = false) }.getOrDefault(emptyList())
+            }
+            val matched = mine.firstOrNull { p ->
+                p.id == playlistId ||
+                    p.listCreateGid == playlistId ||
+                    p.fetchGid == playlistId ||
+                    (numericListId.isNotBlank() && p.listId == numericListId)
+            }
+            if (matched != null) {
+                isOwnPlaylist = matched.isOwn
+                isCollectedPlaylist = !matched.isOwn
+                collectedListId = matched.listId
+            } else {
+                isOwnPlaylist = false
+                isCollectedPlaylist = false
+                collectedListId = ""
+            }
+        }
+    }
     var showAlbumComments by remember { mutableStateOf(false) }
+    // 页内实时搜索（切歌单/榜单/区块时自动清空）
+    var searchQuery by remember(type, rankId, playlistId, sectionId, albumId) { mutableStateOf("") }
     LaunchedEffect(type, rankId, playlistId, sectionId, albumId) {
         // G17：重进详情页/切区块 = 新会话。清掉上一批的错误与「流干涸」标记，
         // 否则上一会话的失败文案/干涸态会错误地带到新批次上。
@@ -316,7 +370,7 @@ fun DetailPage() {
         loadingMore = true
         moreLoadFailed = false
         val next = page + 1
-        cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = { res ->
+        cn.spw.kugou.lite.sidecar.ApiExec.runScoped(scope = "page:detail", onResult = { res ->
             val pageData = res.getOrNull()
             // 失败判定要**同时**看异常和 failed 标志：
             // rankSongPage 在「有响应但解析不出数组 / 请求失败」时返回的是
@@ -332,7 +386,7 @@ fun DetailPage() {
                     "[detail] 榜单 ${rankId} 第 $next 页失败，保留已加载 ${allSongs.size} 首：" +
                         (res.exceptionOrNull()?.message ?: "接口未返回曲目数组"),
                 )
-                return@run
+                return@runScoped
             }
             val batch = pageData.songs
             page = next
@@ -382,7 +436,7 @@ fun DetailPage() {
         loadingMore = true
         moreLoadFailed = false
         val next = page + 1
-        cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = { res ->
+        cn.spw.kugou.lite.sidecar.ApiExec.runScoped(scope = "page:detail", onResult = { res ->
             // 失败判定要同时看异常和 failed 标志（与榜单分支一致）：接口失败回的是 failed=true 的空页。
             // 失败不算「翻过」这一页，更不能按「这页 0 条」判到底 —— 那会让列表半截结束，
             // 而且「加载更多」按钮跟着消失，用户没有重试入口（2026-12-13，见 detailPageAfterFailedMore）。
@@ -397,7 +451,7 @@ fun DetailPage() {
                     "[detail] 第 $next 页加载失败，保留已加载 ${allSongs.size} 首，点「加载更多」重试：" +
                         (res.exceptionOrNull()?.message ?: "接口未返回曲目数组"),
                 )
-                return@run
+                return@runScoped
             }
             val pageData = got
             val more = pageData.songs.orEmpty()
@@ -439,6 +493,7 @@ fun DetailPage() {
                             allSongs = merged,
                             currentTrackId = curId,
                             resolveStream = { s -> KugouApi.streamUrl(s) },
+                            silent = true,
                         )
                     }.onFailure { Diag.warn("[detail] 追加队列失败：${it.message}") }
                 } else {
@@ -501,98 +556,408 @@ fun DetailPage() {
         }
     }
 
+    val c = KugouTheme.colors
     SaltScreen(title = title, onBackClick = { PageNav.backHome() }) {
+        ResponsivePageContainer(maxContentWidth = 1180.dp) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val showAlbum = maxWidth.value >= TABLE_ALBUM_MIN_WIDTH_DP
-            Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-                // ---------------------------------------------- 头部横幅
+            val albumCols = if (maxWidth >= 740.dp) 4 else DETAIL_GRID_COLUMNS
+            val compactHero = maxWidth < 540.dp
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 88.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // ---------------------------------------------- 头部沉浸式 Hero
                 // ⚠️ 展示必须用 allSongs，不能用 songs.value（用户反馈「还是显示 100 首」）。
-            //
-            // songs.value 只是**首屏第一页**的快照（100 首）；后续分页追加进 allSongs。
-            // 早期这里用 songs.value 渲染表格和 meta 文案，结果：
-            //   - 日志已经加载了 122 首
-            //   - 界面却一直显示「歌单 · 100 首（声明 122 首，22 首暂不可用）」
-            // allSongs 在首屏回填后与 songs.value 相同，所以这样就统一了。
-            val list = allSongs.ifEmpty { (songs.value as? Async.Success)?.value.orEmpty() }
+                val list = allSongs.ifEmpty { (songs.value as? Async.Success)?.value.orEmpty() }
                 val albumList = (albums.value as? Async.Success)?.value.orEmpty()
-                val heroCover = list.firstOrNull()?.coverUrl(240)
-                    ?: albumList.firstOrNull()?.coverAt(240)
-                PageHero(
-                    coverUrl = heroCover,
-                    title = title,
-                    meta = heroMeta(
-                        type = type,
-                        songCount = list.size,
-                        albumCount = albumList.size,
-                        declared = declaredCount,
-                        dropped = droppedTotal,
-                        rankCap = rankCap,
-                        rankLoading = loadingMore,
-                    ),
-                ) {
-                    if (list.isNotEmpty()) {
-                        // 播放全部：自动剔除无版权曲目（用户需求）。
-                        // 全被剔除时给提示，而不是建一个空队列。
-                        ActionChip("▶ 播放全部") {
-                            val playable = list.filter { noCopyright[it.hash] != true }
-                            // BUG-56：这里过去**漏传** needMore —— 同一个歌单，
-                            // 单点一首能一直播下去，点「播放全部」播到第一页末尾就停。
-                            // 与行点击共用 supportsAutoExtend，两处判据不会再漂移。
-                            val extend: (() -> Unit)? = if (supportsAutoExtend(type)) {
-                                { requestNextPage() }
-                            } else {
-                                null
+                val isNewAlbums = type == "discover" && sectionId == "newAlbums"
+                val heroCover = passedCoverUrl.ifBlank { null }
+                    ?: list.firstOrNull()?.coverUrl(480)
+                    ?: albumList.firstOrNull()?.coverAt(480)
+                val heroImages = rememberRecognizeCardImages(heroCover)
+                val totalMinutes = remember(list) {
+                    val sec = list.sumOf { it.durationSec.coerceAtLeast(0) }
+                    if (sec >= 60) sec / 60 else 0
+                }
+                val metaLine = buildString {
+                    append(
+                        heroMeta(
+                            type = type,
+                            songCount = list.size,
+                            albumCount = albumList.size,
+                            declared = declaredCount,
+                            dropped = droppedTotal,
+                            rankCap = rankCap,
+                            rankLoading = loadingMore,
+                        ),
+                    )
+                    if (totalMinutes > 0 && !isNewAlbums) {
+                        append(" · 约 $totalMinutes 分钟")
+                    }
+                }
+
+                fun recordPlaylistPlayIfApplicable() {
+                    if ((type == "playlist" || type == "square") && playlistId.isNotBlank()) {
+                        cn.spw.kugou.lite.sidecar.RecentPlaylistStore.record(
+                            playlistId = playlistId,
+                            title = title,
+                            coverUrl = passedCoverUrl.ifBlank { list.firstOrNull()?.coverUrl(240).orEmpty() },
+                            declaredCount = maxOf(declaredCount, list.size),
+                            numericListId = numericListId,
+                        )
+                    }
+                }
+
+                fun launchPlay(shuffled: Boolean) {
+                    val playable = list.filter { noCopyright[it.hash] != true }
+                    val extend: (() -> Unit)? = if (supportsAutoExtend(type) && !shuffled) {
+                        { requestNextPage() }
+                    } else {
+                        null
+                    }
+                    when {
+                        playable.isEmpty() -> {
+                            cn.spw.kugou.lite.host.PlaybackNoticeBar.show("该列表所有歌曲都暂无版权")
+                        }
+                        else -> {
+                            recordPlaylistPlayIfApplicable()
+                            if (playable.size < list.size) {
+                                cn.spw.kugou.lite.host.PlaybackNoticeBar.show("已跳过 ${list.size - playable.size} 首无版权歌曲")
                             }
-                            when {
-                                playable.isEmpty() -> playNotice = "该列表所有歌曲都暂无版权"
-                                playable.size < list.size -> {
-                                    playNotice = "已跳过 ${list.size - playable.size} 首无版权歌曲"
-                                    playSongsFromQueue(playable, 0, extend)
+                            val queue = if (shuffled) playable.shuffled() else playable
+                            val detailJump: (() -> Unit)? = when (type) {
+                                "playlist", "square" -> if (playlistId.isNotBlank()) {
+                                    { PageNav.openPlaylist(playlistId, title, declaredCount, numericListId, passedCoverUrl) }
+                                } else null
+                                "rank" -> if (rankId.isNotBlank()) {
+                                    { PageNav.openRank(rankId, title) }
+                                } else null
+                                "daily" -> ({ PageNav.openDaily() })
+                                "discover" -> if (sectionId.isNotBlank()) {
+                                    { PageNav.openDiscoverDetail(sectionId, title, list) }
+                                } else null
+                                "album" -> if (albumId.isNotBlank()) {
+                                    { PageNav.openAlbum(albumId, title) }
+                                } else null
+                                else -> null
+                            }
+                            playSongsFromQueue(queue, 0, extend, sourceLabel = title, sourceAction = detailJump)
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 6.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(c.cardBackground)
+                        .border(1.dp, c.line, RoundedCornerShape(18.dp)),
+                ) {
+                    if (heroImages != null) {
+                        Image(
+                            bitmap = heroImages.blurred,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Black.copy(alpha = if (heroImages != null) 0.28f else 0.04f),
+                                    0.55f to Color.Black.copy(alpha = if (heroImages != null) 0.56f else 0.08f),
+                                    1f to c.cardBackground.copy(alpha = if (heroImages != null) 0.94f else 1f),
+                                ),
+                            ),
+                    )
+
+                    val coverSize = if (compactHero) 128.dp else 172.dp
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = if (compactHero) 16.dp else 24.dp, vertical = 22.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (compactHero) 16.dp else 24.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        // 大尺寸圆角封面
+                        Box(
+                            modifier = Modifier
+                                .size(coverSize)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(c.coverPlaceholder)
+                                .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (heroImages != null) {
+                                Image(
+                                    bitmap = heroImages.sharp,
+                                    contentDescription = title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                KugouIcon(GameIcons.Music, size = 40.dp, tint = c.faint)
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            // 类型胶囊徽标
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (heroImages != null) Color.White.copy(alpha = 0.16f) else c.subtle)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                BasicText(
+                                    text = defaultTitle(type),
+                                    style = TextStyle(
+                                        color = if (heroImages != null) Color.White.copy(alpha = 0.90f) else c.muted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.4.sp,
+                                    ),
+                                )
+                            }
+
+                            BasicText(
+                                text = title,
+                                style = TextStyle(
+                                    color = if (heroImages != null) Color.White else c.text,
+                                    fontSize = if (compactHero) 21.sp else 26.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    lineHeight = if (compactHero) 26.sp else 32.sp,
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+
+                            if (metaLine.isNotBlank()) {
+                                BasicText(
+                                    text = metaLine,
+                                    style = TextStyle(
+                                        color = if (heroImages != null) Color.White.copy(alpha = 0.74f) else c.muted,
+                                        fontSize = 13.sp,
+                                    ),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (list.isNotEmpty()) {
+                                    AppleHeroActionButton(
+                                        text = "播放全部",
+                                        icon = GameIcons.Play,
+                                        primary = true,
+                                        onDark = heroImages != null,
+                                        onClick = { launchPlay(shuffled = false) },
+                                    )
+                                    AppleHeroActionButton(
+                                        text = "随机播放",
+                                        icon = GameIcons.Sort,
+                                        primary = false,
+                                        onDark = heroImages != null,
+                                        onClick = { launchPlay(shuffled = true) },
+                                    )
                                 }
-                                else -> playSongsFromQueue(playable, 0, extend)
+                                if ((type == "playlist" || type == "square") && playlistId.isNotBlank() && !isOwnPlaylist) {
+                                    AppleHeroActionButton(
+                                        text = when {
+                                            collectBusy -> if (isCollectedPlaylist) "取消中…" else "收藏中…"
+                                            isCollectedPlaylist -> "已收藏"
+                                            else -> "收藏"
+                                        },
+                                        icon = GameIcons.Like,
+                                        primary = isCollectedPlaylist,
+                                        onDark = heroImages != null,
+                                        onClick = {
+                                            if (!collectBusy) {
+                                                if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+                                                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                                        text = "请先登录后再收藏歌单",
+                                                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                                                    )
+                                                } else {
+                                                    collectBusy = true
+                                                    val wantUncollect = isCollectedPlaylist
+                                                    val targetListId = collectedListId
+                                                    collectScope.launch {
+                                                        try {
+                                                            val outcome = withTimeoutOrNull(12_000L) {
+                                                                withContext(Dispatchers.IO) {
+                                                                    runCatching {
+                                                                        if (wantUncollect) {
+                                                                            val delId = targetListId.ifBlank {
+                                                                                KugouApi.userPlaylists(fresh = true).firstOrNull { p ->
+                                                                                    !p.isOwn && (p.id == playlistId || p.listCreateGid == playlistId || p.fetchGid == playlistId)
+                                                                                }?.listId.orEmpty()
+                                                                            }
+                                                                            if (delId.isNotBlank() && cn.spw.kugou.lite.sidecar.PlaylistManage.delete(delId, type = 1)) "OK" else null
+                                                                        } else {
+                                                                            cn.spw.kugou.lite.sidecar.PlaylistManage.collect(name = title, gid = playlistId)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if (outcome == null) {
+                                                                cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                                                    text = if (wantUncollect) "取消收藏超时，请稍后重试" else "收藏歌单超时，请稍后重试",
+                                                                    tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                                                                )
+                                                            } else if (wantUncollect) {
+                                                                if (outcome.getOrNull() == "OK") {
+                                                                    isCollectedPlaylist = false
+                                                                    collectedListId = ""
+                                                                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                                                        text = "已取消收藏歌单「$title」",
+                                                                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                                                                    )
+                                                                } else {
+                                                                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                                                        text = "取消收藏失败，请稍后重试",
+                                                                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                val newListId = outcome.getOrNull()
+                                                                if (newListId != null) {
+                                                                    isCollectedPlaylist = true
+                                                                    collectedListId = newListId
+                                                                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                                                        text = "已收藏歌单「$title」",
+                                                                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                                                                    )
+                                                                } else {
+                                                                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                                                        text = "收藏歌单失败，请稍后重试",
+                                                                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                                                                    )
+                                                                }
+                                                            }
+                                                        } finally {
+                                                            collectBusy = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                                if (type == "playlist" && playlistId.isNotBlank()) {
+                                    AppleHeroActionButton(
+                                        text = "评论",
+                                        icon = GameIcons.Comment,
+                                        primary = false,
+                                        onDark = heroImages != null,
+                                        onClick = { showPlaylistComments = true },
+                                    )
+                                }
+                                if (type == "album" && albumId.isNotBlank()) {
+                                    AppleHeroActionButton(
+                                        text = "评论",
+                                        icon = GameIcons.Comment,
+                                        primary = false,
+                                        onDark = heroImages != null,
+                                        onClick = { showAlbumComments = true },
+                                    )
+                                }
                             }
                         }
                     }
-                    if (type == "playlist" || type == "square") {
-                        ActionChip("♥ 收藏") { Diag.info("[detail] 收藏歌单（入口占位）") }
+                }
+
+                // 播放异常提示已统一迁移至底部播放栏上方毛玻璃悬浮胶囊（PlaybackNoticeBar）
+
+                // ---------------------------------------------- 列表工具栏（标题 + 实时搜索框）
+                val trimmedQuery = searchQuery.trim()
+                if ((isNewAlbums && albumList.isNotEmpty()) || (!isNewAlbums && list.isNotEmpty())) {
+                    val matchCount = remember(isNewAlbums, list, albumList, trimmedQuery) {
+                        if (trimmedQuery.isEmpty()) {
+                            if (isNewAlbums) albumList.size else list.size
+                        } else {
+                            val q = trimmedQuery.lowercase(Locale.ROOT)
+                            if (isNewAlbums) {
+                                albumList.count {
+                                    it.name.lowercase(Locale.ROOT).contains(q) ||
+                                        it.artist.lowercase(Locale.ROOT).contains(q)
+                                }
+                            } else {
+                                list.count {
+                                    it.title.lowercase(Locale.ROOT).contains(q) ||
+                                        it.singer.lowercase(Locale.ROOT).contains(q) ||
+                                        (it.albumName?.lowercase(Locale.ROOT)?.contains(q) == true)
+                                }
+                            }
+                        }
                     }
-                    // T-E：歌单 / 专辑评论区入口（榜单、每日推荐没有对应的评论对象，不挂）
-                    if (type == "playlist" && playlistId.isNotBlank()) {
-                        ActionChip("💬 评论") { showPlaylistComments = true }
-                    }
-                    if (type == "album" && albumId.isNotBlank()) {
-                        ActionChip("💬 评论") { showAlbumComments = true }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 20.dp, end = 16.dp, top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText(
+                            text = when {
+                                isNewAlbums && trimmedQuery.isEmpty() -> "新碟列表 · ${albumList.size} 张"
+                                isNewAlbums -> "匹配 $matchCount / ${albumList.size} 张"
+                                trimmedQuery.isEmpty() -> "曲目列表 · ${list.size} 首"
+                                else -> "匹配 $matchCount / ${list.size} 首"
+                            },
+                            style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                        )
+                        AppleInlineSearchBox(
+                            query = searchQuery,
+                            onQueryChange = { searchQuery = it },
+                            placeholder = if (isNewAlbums) "搜索专辑名 / 歌手" else "搜索歌单内曲目",
+                            modifier = Modifier.widthIn(min = 160.dp, max = 240.dp),
+                        )
                     }
                 }
 
                 // ---------------------------------------------- 内容
-                // 无版权提示横幅（点无版权歌曲 / 播放全部跳过后显示）
-                if (playNotice.isNotBlank()) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp)
-                            .background(KugouTheme.colors.subtle, RoundedCornerShape(8.dp))
-                            .clickable { playNotice = "" }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text3(
-                            text = playNotice,
-                            color = KugouTheme.colors.text,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                        )
-                        Text3("✕", color = KugouTheme.colors.faint, maxLines = 1)
-                    }
-                }
                 when {
-                    type == "discover" && sectionId == "newAlbums" -> AlbumGridBlock(albums.value)
+                    isNewAlbums -> AlbumGridBlock(
+                        state = albums.value,
+                        cols = albumCols,
+                        searchQuery = trimmedQuery,
+                    )
                     else -> {
                         SongTableBlock(
                             state = songs.value,
                             allSongs = allSongs,
                             showAlbum = showAlbum,
+                            searchQuery = trimmedQuery,
+                            sourceLabel = title,
+                            sourceAction = when (type) {
+                                "playlist", "square" -> if (playlistId.isNotBlank()) {
+                                    { PageNav.openPlaylist(playlistId, title, declaredCount, numericListId, passedCoverUrl) }
+                                } else null
+                                "rank" -> if (rankId.isNotBlank()) {
+                                    { PageNav.openRank(rankId, title) }
+                                } else null
+                                "daily" -> ({ PageNav.openDaily() })
+                                "discover" -> if (sectionId.isNotBlank()) {
+                                    { PageNav.openDiscoverDetail(sectionId, title, allSongs) }
+                                } else null
+                                "album" -> if (albumId.isNotBlank()) {
+                                    { PageNav.openAlbum(albumId, title) }
+                                } else null
+                                else -> null
+                            },
                             // 播放时把「自动续拉」能力交给监听器（用户反馈 #2）：
                             // 队列快播完时它会回调这里拉下一页并追加，无需用户手动点。
                             needMore = if (supportsAutoExtend(type)) {
@@ -600,7 +965,6 @@ fun DetailPage() {
                             } else {
                                 null
                             },
-                            onNotice = { playNotice = it },
                             noCopyrightHashes = noCopyright,
                             noCopyrightHashesCallback = { h ->
                                 noCopyright = noCopyright + (h to true)
@@ -609,31 +973,41 @@ fun DetailPage() {
                             onRanking = { showRankingFor.open(it) },
                             // T-E：右键「查看评论」→ 评论弹层
                             onComments = { showCommentsFor.open(it) },
+                            onBeforePlay = { recordPlaylistPlayIfApplicable() },
                         )
                         // 手动「加载更多」（与自动续拉共用同一个 requestNextPage）
                         if (hasMore && (type == "playlist" || type == "square" || type == "album" || type == "rank")) {
                             Row(
-                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
                                 horizontalArrangement = Arrangement.Center,
                             ) {
-                                Text3(
-                                    text = when {
-                                        loadingMore -> "加载中…"
-                                        // 上一页失败：按钮就是重试入口（hasMore 没有被清掉）
-                                        moreLoadFailed -> "第 ${page + 1} 页加载失败，点击重试"
-                                        else -> "加载更多"
-                                    },
-                                    color = if (loadingMore) KugouTheme.colors.faint else KugouTheme.colors.text,
-                                    modifier = Modifier.clickable(enabled = !loadingMore) { requestNextPage() },
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color.White.copy(alpha = 0.08f))
+                                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(18.dp))
+                                        .clickable(enabled = !loadingMore) { requestNextPage() }
+                                        .padding(horizontal = 24.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    BasicText(
+                                        text = when {
+                                            loadingMore -> "正在加载更多…"
+                                            moreLoadFailed -> "第 ${page + 1} 页加载失败，点击重试"
+                                            else -> "加载更多曲目"
+                                        },
+                                        style = TextStyle(
+                                            color = if (loadingMore) c.faint else c.text,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                    )
+                                }
                             }
                         }
                         // ---------------------------------------------- G17：刷歌推荐持续加载
-                        // 尾部状态行 + 触发器，只挂在刷歌推荐详情上；歌单/榜单的分页
-                        // 走各自的 requestNextPage，互不干扰（规格 4）。
-                        // SongTableBlock 的无版权渲染不在本次改动范围内（规格 5）。
-                        if (type == "discover" && sectionId == "discover" && allSongs.isNotEmpty()) {
-                            // 1px 占位 footer：顶部进入视口（含提前量）≈ 最后三行可见（规格 1）
+                        if (type == "discover" && sectionId == "discover" && allSongs.isNotEmpty() && trimmedQuery.isEmpty()) {
                             Box(
                                 Modifier
                                     .fillMaxWidth()
@@ -653,9 +1027,6 @@ fun DetailPage() {
                     }
                 }
                 // ---------------------------------------------- T6b：成绩单弹层
-                // 挂在整页内容末尾：Dialog 渲染进独立窗口层，不影响页面布局；
-                // current 为 null 时这里根本不进 let，SongRankingSheet 内部还有
-                // visible/id 双保险，两层都过才真正弹。
                 showRankingFor.current?.let { rankingId ->
                     SongRankingSheet(
                         visible = true,
@@ -683,6 +1054,7 @@ fun DetailPage() {
                     )
                 }
             }
+        }
         }
     }
 }
@@ -770,8 +1142,11 @@ private fun SongTableBlock(
     state: Async<List<Song>>,
     allSongs: List<Song>,
     showAlbum: Boolean,
+    searchQuery: String = "",
+    sourceLabel: String? = null,
+    sourceAction: (() -> Unit)? = null,
     needMore: (() -> Unit)? = null,
-    onNotice: (String) -> Unit = {},
+    // 播放异常提示统一走 PlaybackNoticeBar（底部播放栏上方）
     noCopyrightHashes: Map<String, Boolean> = emptyMap(),
     /** 取流失败确认无版权时回调（把 hash 记进 map）。 */
     noCopyrightHashesCallback: (String) -> Unit = {},
@@ -783,44 +1158,61 @@ private fun SongTableBlock(
     onRanking: (String) -> Unit = {},
     /** T-E：右键「查看评论」，参数是该行的歌；DetailPage 接到 [DetailCommentsSheetState] 开弹层。 */
     onComments: (Song) -> Unit = {},
+    onBeforePlay: (() -> Unit)? = null,
 ) {
     when (val s = state) {
         is Async.Idle, is Async.Loading -> DetailStatus("正在加载…")
         is Async.Failure -> DetailStatus("加载失败：${s.message}")
         is Async.Success -> {
             val display = allSongs.ifEmpty { s.value }
+            val filteredIndexed = remember(display, searchQuery) {
+                if (searchQuery.isEmpty()) {
+                    display.mapIndexed { idx, song -> idx to song }
+                } else {
+                    val q = searchQuery.lowercase(Locale.ROOT)
+                    display.mapIndexedNotNull { idx, song ->
+                        val hit = song.title.lowercase(Locale.ROOT).contains(q) ||
+                            song.singer.lowercase(Locale.ROOT).contains(q) ||
+                            (song.albumName?.lowercase(Locale.ROOT)?.contains(q) == true)
+                        if (hit) idx to song else null
+                    }
+                }
+            }
             when {
                 display.isEmpty() -> DetailStatus(
                     if (KugouApi.lastNeedsLogin) "需要登录酷狗账号" else "该列表暂无歌曲",
                 )
-                else -> SaltCardBlock {
-                    display.forEachIndexed { index, song ->
+                filteredIndexed.isEmpty() -> DetailStatus("未找到与「$searchQuery」匹配的歌曲")
+                else -> Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    filteredIndexed.forEach { (origIndex, song) ->
                         val noCopyright = noCopyrightHashes[song.hash] == true
                         DataTableRow(
-                            index = String.format(Locale.ROOT, "%02d", index + 1),
+                            index = String.format(Locale.ROOT, "%02d", origIndex + 1),
                             coverUrl = song.coverUrl(120),
                             title = song.title,
                             subtitle = song.singer,
                             album = song.albumName,
                             duration = song.durationText,
                             showAlbum = showAlbum,
-                            // 无版权歌曲：点击时提示而不能播放（用户需求）
-                            // 无版权歌曲：点击时提示而不能播放（用户需求）。
-                            // 已探测到的直接提示；未探测的先实时试取流一次，
-                            // 失败且原因是版权类就提示（比盲目相信接口字段准确）。
                             onRowClick = {
                                 if (noCopyright) {
-                                    onNotice("「${song.title}」暂无版权，无法播放")
+                                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show("「${song.title}」暂无版权，无法播放")
                                 } else {
+                                    onBeforePlay?.invoke()
                                     playSongsFromQueue(
                                         queue = display,
-                                        index = index,
+                                        index = origIndex,
                                         needMore = needMore,
                                         onUnplayable = { bad, reason ->
-                                        // 取流失败且确属版权问题 → 当场标为无版权并提示
-                                        noCopyrightHashesCallback(bad.hash)
-                                        onNotice("「${bad.title}」暂无版权，无法播放（$reason）")
+                                            if (classifyPlayFailure(reason) == PlayFailureKind.NoCopyright) {
+                                                noCopyrightHashesCallback(bad.hash)
+                                            }
                                         },
+                                        sourceLabel = sourceLabel,
+                                        sourceAction = sourceAction,
                                     )
                                 }
                             },
@@ -832,14 +1224,12 @@ private fun SongTableBlock(
                                 onAlbum = if (!song.albumId.isBlank()) {
                                     { PageNav.openAlbum(song.albumId, song.albumName ?: "专辑") }
                                 } else null,
+                                artists = song.artists,
+                                onArtistRef = { ref -> PageNav.openArtist(ref.id, ref.name) },
                             ),
                             favorite = song,
-                            // T6b：行尾「榜」入口 —— album_audio_id 非空才挂（rankingEntryFor 判定），
-                            // 点击把该行 id 上抛给 DetailPage 开弹层；与 favorite=null 隐藏
-                            // 收藏按钮是同一可选参数模式，未接线时零改动。
                             onRanking = rankingEntryFor(song)?.let { id -> { onRanking(id) } },
                             onComments = { onComments(song) },
-                            // 右键「播放 MV」：详情页是主要入口（歌单/榜单/每日推荐的歌都在这）
                             onMv = { requestMv(song) },
                         )
                     }
@@ -851,28 +1241,45 @@ private fun SongTableBlock(
 
 /** 专辑网格块（发现页「新碟上架」详情）。 */
 @Composable
-private fun AlbumGridBlock(state: Async<List<AlbumBrief>>) {
+private fun AlbumGridBlock(
+    state: Async<List<AlbumBrief>>,
+    cols: Int = DETAIL_GRID_COLUMNS,
+    searchQuery: String = "",
+) {
     when (val s = state) {
         is Async.Idle, is Async.Loading -> DetailStatus("正在加载…")
         is Async.Failure -> DetailStatus("加载失败：${s.message}")
         is Async.Success -> {
             val list = s.value
-            if (list.isEmpty()) {
-                DetailStatus("暂无专辑")
-            } else {
-                SaltCardBlock {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-                        gridRows(list, DETAIL_GRID_COLUMNS).forEach { row ->
-                            Row(Modifier.fillMaxWidth()) {
+            val filtered = remember(list, searchQuery) {
+                if (searchQuery.isEmpty()) list
+                else {
+                    val q = searchQuery.lowercase(Locale.ROOT)
+                    list.filter {
+                        it.name.lowercase(Locale.ROOT).contains(q) ||
+                            it.artist.lowercase(Locale.ROOT).contains(q)
+                    }
+                }
+            }
+            when {
+                list.isEmpty() -> DetailStatus("暂无专辑")
+                filtered.isEmpty() -> DetailStatus("未找到与「$searchQuery」匹配的专辑")
+                else -> SaltCardBlock {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        gridRows(filtered, cols).forEach { row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 row.forEach { album ->
                                     CoverGridCard(
                                         coverUrl = album.coverAt(300),
                                         title = album.name,
                                         subtitle = album.artist,
-                                        modifier = Modifier.weight(1f).padding(4.dp),
+                                        modifier = Modifier.weight(1f),
                                     ) { PageNav.openAlbum(album.id, album.name) }
                                 }
-                                repeat(DETAIL_GRID_COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+                                repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }

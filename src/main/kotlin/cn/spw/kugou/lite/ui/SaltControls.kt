@@ -102,6 +102,8 @@ val startupTabOptions: List<StartupTabOption> = listOf(
     StartupTabOption("welfare", "签到日历"),
     StartupTabOption("audiobook", "有声书"),
     StartupTabOption("userstats", "听歌数据"),
+    StartupTabOption("recognize", "听歌识曲"),
+    StartupTabOption("queuelattice", "拼接墙"),
     StartupTabOption("settings", "设置"),
 )
 
@@ -235,28 +237,12 @@ fun SaltSwitch(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val c = KugouTheme.colors
-    Box(
-        modifier
-            .width(40.dp)
-            .height(22.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(if (checked) c.accent else c.subtle)
-            .then(
-                if (checked) Modifier
-                else Modifier.border(1.dp, c.line, RoundedCornerShape(11.dp)),
-            )
-            .clickable(enabled = enabled) { onCheckedChange(!checked) },
-        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        Box(
-            Modifier
-                .padding(horizontal = 3.dp)
-                .size(16.dp)
-                .clip(CircleShape)
-                .background(if (checked) Color.White else c.faint),
-        )
-    }
+    // 已迁移至 SaltUI 3.1.0 原生 Switcher，保留 enabled 语义与函数签名兼容所有调用点。
+    SaltNativeSwitcher(
+        checked = checked,
+        onCheckedChange = { next -> if (enabled) onCheckedChange(next) },
+        modifier = modifier,
+    )
 }
 
 /**
@@ -303,11 +289,22 @@ fun SaltSwitchRow(
 @Composable
 internal fun MasonryGroupTitle(title: String, modifier: Modifier = Modifier) {
     val c = KugouTheme.colors
-    BasicText(
-        text = title,
-        modifier = modifier.padding(start = 16.dp, top = 16.dp, bottom = 2.dp),
-        style = TextStyle(color = c.faint, fontSize = 12.sp, fontWeight = FontWeight.Medium),
-    )
+    androidx.compose.foundation.layout.Row(
+        modifier = modifier.padding(start = 18.dp, top = 14.dp, bottom = 6.dp),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(7.dp),
+    ) {
+        androidx.compose.foundation.layout.Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(13.dp)
+                .background(c.accent.copy(alpha = 0.85f), RoundedCornerShape(2.dp)),
+        )
+        BasicText(
+            text = title,
+            style = TextStyle(color = c.text.copy(alpha = 0.88f), fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+        )
+    }
 }
 
 // ============================================================ 瀑布流排布（用户需求：设置分组卡片自适应 1~2 列）

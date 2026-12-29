@@ -15,7 +15,7 @@ class DiscoverConfigTest {
     @Test
     fun `默认配置全部显示档位0`() {
         val c = DiscoverConfig.default()
-        assertEquals(listOf("fm", "daily", "discover", "newSongs", "newAlbums"), c.order)
+        assertEquals(DiscoverConfig.SECTION_IDS, c.order)
         assertTrue(c.hidden.isEmpty())
         assertEquals(0, c.fmStationIndex)
     }
@@ -23,7 +23,7 @@ class DiscoverConfigTest {
     @Test
     fun `隐藏区块后 visible 保持顺序`() {
         val c = DiscoverConfig.default().copy(hidden = setOf("daily", "newAlbums"))
-        assertEquals(listOf("fm", "discover", "newSongs"), c.visible)
+        assertEquals(DiscoverConfig.SECTION_IDS.filter { it != "daily" && it != "newAlbums" }, c.visible)
     }
 
     @Test
@@ -43,8 +43,8 @@ class DiscoverConfigTest {
             ),
         )
         assertEquals("daily", c.order[0])
-        assertTrue(c.order.containsAll(listOf("fm", "daily", "discover", "newSongs", "newAlbums")))
-        assertEquals(5, c.order.size)
+        assertTrue(c.order.containsAll(DiscoverConfig.SECTION_IDS))
+        assertEquals(DiscoverConfig.SECTION_IDS.size, c.order.size)
         assertEquals(0, c.fmStationIndex)
     }
 

@@ -58,6 +58,9 @@ internal class CacheIndex private constructor(private val file: File) {
 
     fun findByFile(fileName: String): Entry? = synchronized(lock) { byFile[fileName.lowercase(Locale.ROOT)] }
 
+    /** 单次加锁拍出「文件名(小写) → Entry」快照，供缓存列表批量构建零锁查询。 */
+    fun snapshotByFile(): Map<String, Entry> = synchronized(lock) { HashMap(byFile) }
+
     fun ownerOfStem(stem: String): String? = synchronized(lock) { byStem[stem.lowercase(Locale.ROOT)] }
 
     fun all(): List<Entry> = synchronized(lock) { byId.values.toList() }

@@ -133,11 +133,15 @@ object AuthStore {
      *                 P0 token 刷新会带回新 vip_token，一并加密落盘。
      */
     fun save(token: String, userId: String, nickname: String?, vipToken: String? = null) {
+        val accountChanged = !this.userId.isNullOrBlank() && this.userId != userId
         this.token = token
         this.userId = userId
         this.nickname = nickname
         if (vipToken != null) {
             this.vipToken = vipToken.takeIf { it.isNotBlank() }
+        } else if (accountChanged) {
+            // 切换不同账号时若新账号未带 vip_token，必须清掉旧账号遗留的 vip_token，避免串号导致取流失败
+            this.vipToken = null
         }
 
         val f = file ?: run {

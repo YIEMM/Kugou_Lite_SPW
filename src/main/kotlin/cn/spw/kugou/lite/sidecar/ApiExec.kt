@@ -1,109 +1,341 @@
 package cn.spw.kugou.lite.sidecar
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import cn.spw.kugou.lite.diag.Diag
-import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 后台任务执行与 Compose 状态封装。
+ * 任务优先级通道（数字越小越先出队）：
+ * - [INTERACTIVE]：用户主动交互（播放/切歌/点赞/收藏/登录），最高优先插队；
+ * - [PAGE]：当前可见页面的主数据加载（歌单/搜索/歌手/专辑），同通道内 LIFO；
+ * - [BACKGROUND]：低优先后台任务（封面、预拉、统计），随时可被 [ApiExec.interruptBackground] 打断让位。
+ */
+enum class ApiLane(val weight: Int) {
+    INTERACTIVE(0),
+    PAGE(1),
+    BACKGROUND(2),
+}
+
+/**
+ * 可打断的后台任务执行器与 Compose 状态封装。
  *
- * ## 为什么必须后台 + 状态回传
- *
- * 所有 [KugouApi] 方法都是阻塞 HTTP 调用。**绝对不能在 composable 里直接调**：
- *
- * 1. 组合发生在渲染线程，网络阻塞会让宿主整个 UI 卡死；
- * 2. 宿主把插件组合期的异常视为 `FATAL_FAILURE`，直接终止进程；
- * 3. 即使不崩，也拿不到「加载中」的中间态，体验很差。
- *
- * 所以统一走：后台线程执行 → 结果写进 Compose `MutableState` → 重组时读。
- *
- * ## 线程池
- *
- * 固定 3 个线程。不用 `Dispatchers.IO`，因为插件不依赖 kotlinx-coroutines
- * （宿主自带但我们不便断言版本），用 JDK 自带的 [Executors] 更稳。
+ * ## 核心能力
+ * - **8 并发 + 优先级通道 + 同通道 LIFO**：交互任务永远优先于后台封面/预拉。
+ * - **真·在途打断（Interruptible Queue）**：每个任务签发 [TaskHandle] 并按 `scope` 归组；
+ *   切页、重试或新请求覆盖旧请求时，不仅跳过未出队的旧任务，还会主动 `workerThread.interrupt()`
+ *   正在阻塞等待的旧 HTTP/IO 线程，并在 `finally` 清空线程中断标记，避免旧任务白白占死工作线程。
  */
 object ApiExec {
 
     private const val TAG = "exec"
+    private const val MAX_CONCURRENCY = 8
+    private const val INTERACTIVE_CONCURRENCY = 4
+    private const val KEEP_ALIVE_SECONDS = 60L
 
     private val counter = AtomicInteger(0)
+    private val interactiveCounter = AtomicInteger(0)
+    private val taskSeq = AtomicLong(0L)
+
+    @Volatile
+    private var pool: ThreadPoolExecutor? = null
 
     /**
-     * 线程池。**可重建**（N18）。
-     *
-     * 早期是 `private val`：`shutdown()` 之后没有任何重建路径，于是同一进程内
-     * 「工坊里禁用 → 再启用」之后，每次提交都抛 RejectedExecutionException
-     * 被静默吞掉，而调用方已把状态置成 Loading —— 所有页面永久「正在加载…」。
+     * 物理隔离的高优先级快车道线程池（专跑 [ApiLane.INTERACTIVE]）：
+     * 哪怕普通池 8 个线程全部被慢速封面、翻页或后台 socket 读占满，
+     * 用户的点歌、插播、收藏、登录、20028 安全验证、歌单操作与评论发送依然 0ms 瞬发。
      */
     @Volatile
-    private var pool: java.util.concurrent.ExecutorService? = null
+    private var interactivePool: ThreadPoolExecutor? = null
 
     private val poolLock = Any()
 
-    /** 取线程池；已关闭则重建。 */
-    private fun ensurePool(): java.util.concurrent.ExecutorService {
+    /** scope 名称 → 当前排队中或在途执行中的任务句柄集合。 */
+    private val scopedTasks = ConcurrentHashMap<String, CopyOnWriteArraySet<TaskHandle>>()
+
+    /** 所有正在排队/执行的 BACKGROUND 通道任务，供高优交互一键打断让位。 */
+    private val backgroundTasks = CopyOnWriteArraySet<TaskHandle>()
+
+    /** 可打断任务句柄：支持取消排队任务并中断正在阻塞的工作线程。 */
+    class TaskHandle internal constructor(
+        internal val scope: String?,
+        internal val lane: ApiLane,
+    ) {
+        private val cancelled = AtomicBoolean(false)
+        private val workerRef = AtomicReference<Thread?>(null)
+
+        val isCancelled: Boolean get() = cancelled.get()
+
+        internal fun attachThread(t: Thread) {
+            workerRef.set(t)
+            if (cancelled.get()) {
+                t.interrupt()
+            }
+        }
+
+        internal fun detachThread() {
+            workerRef.set(null)
+        }
+
+        /** 标记作废；[interrupt] 为 true 时立即向在途工作线程发中断信号。 */
+        fun cancel(interrupt: Boolean = true) {
+            if (cancelled.compareAndSet(false, true) && interrupt) {
+                workerRef.get()?.interrupt()
+            }
+        }
+    }
+
+    /** 按通道权重升序、同通道按提交序号倒序（LIFO）出队。 */
+    private class PrioritizedTask(
+        val lane: ApiLane,
+        val seq: Long,
+        private val action: Runnable,
+    ) : Runnable, Comparable<PrioritizedTask> {
+        override fun compareTo(other: PrioritizedTask): Int {
+            val laneCmp = this.lane.weight.compareTo(other.lane.weight)
+            return if (laneCmp != 0) laneCmp else other.seq.compareTo(this.seq)
+        }
+
+        override fun run() = action.run()
+    }
+
+    /** 取普通优先级线程池（PAGE / BACKGROUND）；已关闭则重建。 */
+    private fun ensurePool(): ThreadPoolExecutor {
         pool?.let { if (!it.isShutdown) return it }
         synchronized(poolLock) {
             pool?.let { if (!it.isShutdown) return it }
-            val created = Executors.newFixedThreadPool(3) { runnable ->
+            val created = ThreadPoolExecutor(
+                MAX_CONCURRENCY,
+                MAX_CONCURRENCY,
+                KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+                PriorityBlockingQueue(),
+            ) { runnable ->
                 Thread(runnable, "kugou-lite-api-${counter.incrementAndGet()}").apply {
-                    // 守护线程：宿主退出时不阻止 JVM 关闭
                     isDaemon = true
-                    // 低优先级，别和 UI 渲染抢 CPU
                     priority = Thread.MIN_PRIORITY + 2
                 }
+            }.apply {
+                allowCoreThreadTimeOut(true)
             }
             pool = created
-            Diag.info(TAG, "线程池已就绪")
+            Diag.info(TAG, "可打断线程池已就绪（concurrency=$MAX_CONCURRENCY, 3-lane LIFO）")
             return created
         }
     }
 
-    /**
-     * 提交后台任务，完成后在主线程之外更新 [onResult]。
-     *
-     * [onResult] 由调用方在 Compose 里用 `state.value = ...` 的写法接收 ——
-     * Compose 的 `MutableState` 本身是线程安全的，可以跨线程写。
-     */
-    fun <T> run(onResult: (Result<T>) -> Unit, block: () -> T) {
-        try {
-            ensurePool().execute {
-                val result = try {
-                    Result.success(block())
-                } catch (e: Throwable) {
-                    // 捕获 Throwable：StackOverflowError（N03）这类 Error
-                    // 若漏出去会让工作线程静默死亡，页面永久「加载中」。
-                    Diag.warn(TAG, "后台任务异常：${e.javaClass.simpleName}: ${e.message}")
-                    Result.failure(e)
+    /** 取独立高优先级交互线程池（INTERACTIVE）；已关闭则重建。 */
+    private fun ensureInteractivePool(): ThreadPoolExecutor {
+        interactivePool?.let { if (!it.isShutdown) return it }
+        synchronized(poolLock) {
+            interactivePool?.let { if (!it.isShutdown) return it }
+            val created = ThreadPoolExecutor(
+                INTERACTIVE_CONCURRENCY,
+                INTERACTIVE_CONCURRENCY,
+                KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+                PriorityBlockingQueue(),
+            ) { runnable ->
+                Thread(runnable, "kugou-lite-fast-${interactiveCounter.incrementAndGet()}").apply {
+                    isDaemon = true
+                    priority = Thread.NORM_PRIORITY + 1
                 }
-                try {
-                    onResult(result)
-                } catch (e: Throwable) {
-                    Diag.warn(TAG, "回传结果异常：${e.javaClass.simpleName}: ${e.message}")
-                }
+            }.apply {
+                allowCoreThreadTimeOut(true)
             }
-        } catch (e: Throwable) {
-            // 提交失败**必须回传**（N18）：否则调用方停在 Loading 永不恢复。
-            Diag.warn(TAG, "提交任务失败：${e.javaClass.simpleName}: ${e.message}")
-            runCatching { onResult(Result.failure(e)) }
+            interactivePool = created
+            Diag.info(TAG, "高优交互快车道已就绪（concurrency=$INTERACTIVE_CONCURRENCY）")
+            return created
         }
     }
 
+    private fun registerHandle(handle: TaskHandle) {
+        handle.scope?.let { sc ->
+            scopedTasks.computeIfAbsent(sc) { CopyOnWriteArraySet() }.add(handle)
+        }
+        if (handle.lane == ApiLane.BACKGROUND) {
+            backgroundTasks.add(handle)
+        }
+    }
+
+    private fun unregisterHandle(handle: TaskHandle) {
+        handle.scope?.let { sc ->
+            scopedTasks[sc]?.remove(handle)
+        }
+        if (handle.lane == ApiLane.BACKGROUND) {
+            backgroundTasks.remove(handle)
+        }
+    }
+
+    /** 兼容旧调用：默认以 [ApiLane.PAGE] 通道提交后台任务。 */
+    fun <T> run(onResult: (Result<T>) -> Unit, block: () -> T) {
+        runScoped(scope = null, lane = ApiLane.PAGE, onResult = onResult, isStale = { false }, block = block)
+    }
+
+    /** 兼容旧调用：带过期检测的后台任务提交。 */
+    fun <T> run(
+        onResult: (Result<T>) -> Unit,
+        isStale: () -> Boolean,
+        block: () -> T,
+    ) {
+        runScoped(scope = null, lane = ApiLane.PAGE, onResult = onResult, isStale = isStale, block = block)
+    }
+
     /**
-     * 关闭线程池。**之后仍可再次 run()** —— [ensurePool] 会自动重建（N18）。
+     * 提交最高优先级用户交互任务（走物理隔离的 [interactivePool]，永不被后台封面/翻页阻塞）。
      *
-     * 插件在工坊里被「禁用 → 再启用」时走的就是这条路径，
-     * 若不可重建则所有页面永久「正在加载…」。
+     * @param cancelPreviousInScope 为 true 且 [scope] 非空时，先打断同作用域上一个在途交互（如连点切歌）。
+     * @param interruptBackground 为 true 时，顺带打断全部 [ApiLane.BACKGROUND] 低优任务让出带宽。
      */
+    fun <T> runInteractive(
+        scope: String? = null,
+        cancelPreviousInScope: Boolean = false,
+        interruptBackground: Boolean = false,
+        onResult: (Result<T>) -> Unit,
+        isStale: () -> Boolean = { false },
+        block: () -> T,
+    ): TaskHandle {
+        if (cancelPreviousInScope && scope != null) {
+            cancelScope(scope, interrupt = true)
+        }
+        if (interruptBackground) {
+            interruptBackground()
+        }
+        return runScoped(
+            scope = scope,
+            lane = ApiLane.INTERACTIVE,
+            onResult = onResult,
+            isStale = isStale,
+            block = block,
+        )
+    }
+
+    /**
+     * 提交可打断、带通道优先级与作用域的后台任务。
+     *
+     * @return [TaskHandle]，可随时调用 `cancel(interrupt = true)` 中断在途阻塞调用。
+     */
+    fun <T> runScoped(
+        scope: String? = null,
+        lane: ApiLane = ApiLane.PAGE,
+        onResult: (Result<T>) -> Unit,
+        isStale: () -> Boolean = { false },
+        block: () -> T,
+    ): TaskHandle {
+        val handle = TaskHandle(scope, lane)
+        registerHandle(handle)
+        fun staleNow(): Boolean = handle.isCancelled || isStale()
+
+        try {
+            val seq = taskSeq.incrementAndGet()
+            val targetPool = if (lane == ApiLane.INTERACTIVE) ensureInteractivePool() else ensurePool()
+            targetPool.execute(
+                PrioritizedTask(lane, seq) {
+                    if (staleNow()) {
+                        unregisterHandle(handle)
+                        return@PrioritizedTask
+                    }
+                    val currentThread = Thread.currentThread()
+                    // 清理残留中断位，确保本次执行起点干净
+                    Thread.interrupted()
+                    handle.attachThread(currentThread)
+                    val result = try {
+                        Result.success(block())
+                    } catch (e: Throwable) {
+                        if (staleNow() || e is InterruptedException || e is java.nio.channels.ClosedByInterruptException) {
+                            // 主动打断属于正常控制流，静默丢弃不刷告警日志
+                            Result.failure(e)
+                        } else {
+                            val topFrames = e.stackTrace.take(6).joinToString(" <- ") {
+                                "${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})"
+                            }
+                            Diag.warn(
+                                TAG,
+                                "后台任务异常：${e.javaClass.simpleName}: ${e.message}" +
+                                    if (topFrames.isNotEmpty()) " | $topFrames" else "",
+                            )
+                            Result.failure(e)
+                        }
+                    } finally {
+                        handle.detachThread()
+                        // 归还线程池前清除中断标记，防止污染下一个任务
+                        Thread.interrupted()
+                        unregisterHandle(handle)
+                    }
+                    if (staleNow()) return@PrioritizedTask
+                    try {
+                        onResult(result)
+                    } catch (e: Throwable) {
+                        Diag.warn(TAG, "回传结果异常：${e.javaClass.simpleName}: ${e.message}")
+                    }
+                },
+            )
+        } catch (e: Throwable) {
+            unregisterHandle(handle)
+            Diag.warn(TAG, "提交任务失败：${e.javaClass.simpleName}: ${e.message}")
+            if (!staleNow()) {
+                runCatching { onResult(Result.failure(e)) }
+            }
+        }
+        return handle
+    }
+
+    /** 批量取消并打断指定作用域下所有排队及在途任务，返回被打断数量。 */
+    fun cancelScope(scope: String, interrupt: Boolean = true): Int {
+        val set = scopedTasks.remove(scope) ?: return 0
+        var count = 0
+        for (h in set) {
+            h.cancel(interrupt = interrupt)
+            count++
+        }
+        return count
+    }
+
+    /** 按前缀批量取消并打断多个作用域（例如切页时一次性打断所有 `page:` 遗留翻页/拉取）。 */
+    fun cancelScopePrefix(prefix: String, interrupt: Boolean = true): Int {
+        var count = 0
+        val keys = scopedTasks.keys.filter { it.startsWith(prefix) }
+        for (k in keys) {
+            count += cancelScope(k, interrupt = interrupt)
+        }
+        return count
+    }
+
+    /** 一键打断全部低优先级后台任务（如切页/切歌时立即为交互让出线程）。 */
+    fun interruptBackground(): Int {
+        var count = 0
+        val snapshot = backgroundTasks.toList()
+        backgroundTasks.clear()
+        for (h in snapshot) {
+            h.cancel(interrupt = true)
+            count++
+        }
+        return count
+    }
+
+    /** 关闭线程池。**之后仍可再次 run()** —— [ensurePool] / [ensureInteractivePool] 会自动重建（N18）。 */
     fun shutdown() {
+        scopedTasks.values.forEach { set -> set.forEach { it.cancel(interrupt = true) } }
+        scopedTasks.clear()
+        backgroundTasks.forEach { it.cancel(interrupt = true) }
+        backgroundTasks.clear()
         synchronized(poolLock) {
             runCatching { pool?.shutdownNow() }
             pool = null
+            runCatching { interactivePool?.shutdownNow() }
+            interactivePool = null
         }
     }
 }
@@ -117,61 +349,57 @@ sealed interface Async<out T> {
 }
 
 /**
- * 手工管理的异步状态容器。
- *
- * 用法：
- * ```
- * val state = rememberAsyncState<List<Song>>()
- * // 在事件回调里（不要写在组合体内）：
- * state.load { KugouApi.search(keyword)?.songs ?: emptyList() }
- * // 重组时读：
- * when (val s = state.value) { ... }
- * ```
- *
- * [load] 内部切后台线程，结果写回 `MutableState`（线程安全），
- * 触发重组时自动刷新 UI。
+ * 手工管理的异步状态容器：页面离场或新请求到来时自动打断旧在途线程。
  */
 @Composable
-fun <T> rememberAsyncState(): MutableAsyncState<T> =
-    remember { MutableAsyncState<T>() }
+fun <T> rememberAsyncState(): MutableAsyncState<T> {
+    val state = remember { MutableAsyncState<T>() }
+    DisposableEffect(state) {
+        onDispose { state.cancel() }
+    }
+    return state
+}
 
 class MutableAsyncState<T> {
     var value: Async<T> by mutableStateOf<Async<T>>(Async.Idle)
         internal set
 
-    /**
-     * 请求代号。
-     *
-     * ## 为什么必须有（BUG-13）
-     *
-     * 早期实现是「谁后完成谁写回」：用户手快切歌单 / 切 Tab / 改搜索词时，
-     * **先发后到**的旧请求会把新结果覆盖掉，界面上出现「点的是 A，显示的是 B」。
-     *
-     * 现在每次 [load] 领一个自增代号，回调写回前比对代号 ——
-     * 只有仍是最新的请求才能落地。`reset()` 也自增，让在飞的请求全部作废。
-     *
-     * 用 `AtomicInteger` 而不是普通 `var`：回调跑在 `ApiExec` 的后台线程上，
-     * 与 UI 线程的 [load] 存在真实的数据竞争。
-     */
-    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
+    private val generation = AtomicInteger(0)
+
+    @Volatile
+    private var activeHandle: ApiExec.TaskHandle? = null
 
     fun load(block: () -> T) {
-        // 先自增再置 Loading：这样先前那次请求的回调即使马上到达也会被判为过期。
+        // 先自增代号并打断上一条在途阻塞任务，释放工作线程
         val mine = generation.incrementAndGet()
+        activeHandle?.cancel(interrupt = true)
         value = Async.Loading
-        ApiExec.run({ result ->
-            if (generation.get() == mine) {
-                value = result.fold(
-                    onSuccess = { Async.Success(it) },
-                    onFailure = { Async.Failure(it.message ?: "请求失败") },
-                )
-            }
-        }, block)
+        activeHandle = ApiExec.runScoped(
+            lane = ApiLane.PAGE,
+            onResult = { result ->
+                if (generation.get() == mine) {
+                    value = result.fold(
+                        onSuccess = { Async.Success(it) },
+                        onFailure = { Async.Failure(it.message ?: "请求失败") },
+                    )
+                }
+            },
+            isStale = { generation.get() != mine },
+            block = block,
+        )
+    }
+
+    /** 作废并打断所有排队中及在途请求，但不改写当前 [value]（用于页面离场清理）。 */
+    fun cancel() {
+        generation.incrementAndGet()
+        activeHandle?.cancel(interrupt = true)
+        activeHandle = null
     }
 
     fun reset() {
-        // 让在飞的请求全部作废，避免 reset 之后又被旧结果填满（BUG-53 的同类问题）。
         generation.incrementAndGet()
+        activeHandle?.cancel(interrupt = true)
+        activeHandle = null
         value = Async.Idle
     }
 }

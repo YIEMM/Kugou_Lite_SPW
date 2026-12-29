@@ -43,7 +43,9 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             SidecarManager.configure(dir)
             AuthStore.configure(dir)
             Settings.configure(dir)
+            cn.spw.kugou.lite.sidecar.CustomWidgetStore.configure(dir)
             DiscoverConfig.configure(dir)
+            cn.spw.kugou.lite.sidecar.RecentPlaylistStore.configure(dir)
         cn.spw.kugou.lite.sidecar.WelfareApi.configure(dir)
         // 关注状态的本地记忆（服务端 user_status 不回落，见裁决 R3）
         cn.spw.kugou.lite.ui.FollowStore.configure(dir)
@@ -90,11 +92,26 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             val welfare = cn.spw.kugou.lite.sidecar.WelfareApi
             if (welfare.autoSignIn && AuthStore.isLoggedIn) {
                 cn.spw.kugou.lite.sidecar.ApiExec.run(onResult = {}) {
+                    // 关键：插件刚加载时边车往往尚未启动，必须先拉起边车再发签到请求，
+                    // 否则会直接命中「签到请求无响应」并误把今日锁死为已尝试。
+                    if (!SidecarManager.isRunning()) {
+                        runCatching { SidecarManager.ensureStarted() }
+                    }
+                    if (!SidecarManager.isRunning()) {
+                        Diag.warn("[welfare] 自动签到暂缓：边车未就绪")
+                        return@run
+                    }
                     val day = cn.spw.kugou.lite.sidecar.receiveDayFrom(welfare.serverTimestampSec())
                     val uid = AuthStore.userId.orEmpty()
                     if (!welfare.alreadyTriedToday(uid, day)) {
-                        welfare.markTriedToday(uid, day)
                         val (ok, msg) = welfare.signIn(day)
+                        // 仅当确实触达服务端（非本地无响应）或成功时才记「今日已尝试」，避免网络/边车瞬断锁死一整天
+                        if (ok || !msg.contains("无响应")) {
+                            welfare.markTriedToday(uid, day)
+                        }
+                        if (ok) {
+                            welfare.markSigned(uid, day)
+                        }
                         welfare.lastResult = (if (ok) "自动签到 ✓ " else "自动签到 ✗ ") + msg
                         Diag.info("[welfare] ${welfare.lastResult}")
                     }
@@ -136,17 +153,20 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
             if (Settings.amllBridge) {
                 // 先把门闩打开：本次是「允许互通」，后续切歌 publish 才能注册。
                 cn.spw.kugou.lite.host.AmllExternalPlayback.setEnabled(true)
+                cn.spw.kugou.lite.host.AmllPlayerExtensions.setEnabled(true)
                 cn.spw.kugou.lite.host.AmllBridge.configure(
                     object : cn.spw.kugou.lite.host.HostIdentityProvider {
                         override fun current(): cn.spw.kugou.lite.host.HostIdentity? =
                             cn.spw.kugou.lite.host.TrackWatcher.currentIdentity()
                     },
                 )
-                Diag.info("[amll] AMLL适配已开启：桥已接线（身份来源=TrackWatcher.currentIdentity），外部播放源待点歌后注册")
+                Diag.info("[amll] AMLL适配已开启：桥已接线（身份来源=TrackWatcher.currentIdentity），频谱扩展已注册，外部播放源待点歌后注册")
             } else {
                 // 关闸 + 注销：两步都要，缺一步 MBean 就会复活或残留。
+                cn.spw.kugou.lite.host.AmllPlayerExtensions.setEnabled(false)
+                cn.spw.kugou.lite.host.AmllCoverBridge.resetProbe()
                 cn.spw.kugou.lite.host.AmllExternalPlayback.setEnabled(false)
-                Diag.info("[amll] AMLL适配已关闭（设置 amllBridge=false）：不接线，外部播放源已注销，AMLL 走原生界面")
+                Diag.info("[amll] AMLL适配已关闭（设置 amllBridge=false）：不接线，外部播放源与扩展已注销，AMLL 走原生界面")
             }
         }.onFailure { Diag.warn("[amll] AMLL适配接线失败（不影响插件）：${it.message}") }
 
@@ -232,6 +252,8 @@ class KugouLitePlugin(pluginContext: PluginContext) : SpwPlugin(pluginContext) {
         // close() 本身也是 fail-safe（内部全 runCatching）：AMLL 没装时它就是
         // 一次空操作，绝不能因此中断后续 stop 流程。
         runCatching { cn.spw.kugou.lite.host.AmllBridge.close() }
+        runCatching { cn.spw.kugou.lite.host.AmllPlayerExtensions.setEnabled(false) }
+        runCatching { cn.spw.kugou.lite.host.AmllCoverBridge.resetProbe() }
         // 同时注销外部播放源（R23）：插件卸载后若 MBean 还挂着，AMLL 会一直
         // 认为「有个外部音源在播」，界面停留在外部播放模式（封面/进度/播放
         // 控制异常），而我们已经不再推送 —— 那是最坏的状态：既没增强，又坏了原生。

@@ -227,7 +227,7 @@ fun DanmakuHost(
     // 切歌即重拉（remember(songHash) 让状态随之重置）。回调里再核对一次 hash：
     // 切歌后迟到的旧结果不得覆盖新曲。
     LaunchedEffect(songHash) {
-        ApiExec.run({ r ->
+        ApiExec.runScoped(scope = "page:danmaku", onResult = { r ->
             if (currentHash == songHash) list = r.getOrNull()
         }) { DanmakuApi.fetchSong(songHash, durationMs) }
     }
@@ -239,7 +239,7 @@ fun DanmakuHost(
                 note?.let { Text3(it, color = KugouTheme.colors.muted, maxLines = 2) }
                 DanmakuInputBar(onSend = { text ->
                     // 写操作：只发一次，不重试（见 DanmakuApi.sendSong）
-                    ApiExec.run({ r ->
+                    ApiExec.runInteractive(scope = "user:danmaku", onResult = { r ->
                         note = r.fold(
                             onSuccess = { res -> if (res.ok) "弹幕已发送" else res.message.ifBlank { "发送失败" } },
                             onFailure = { e -> "发送失败：" + (e.message ?: "") },

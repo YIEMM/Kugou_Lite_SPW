@@ -1500,6 +1500,365 @@ fn qr_png_data_url(url: &str) -> Result<String, String> {
     Ok(format!("data:image/png;base64,{}", base64_encode(&buf)))
 }
 
+/// 生成短超时 ureq Agent，专门用于探测本机桌面版 QQ（127.0.0.1:4301 / 4300），
+/// 避免未启动桌面版 QQ 时卡住请求线程。
+fn local_qq_agent(connect_ms: u64, read_ms: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_millis(connect_ms))
+        .timeout_read(std::time::Duration::from_millis(read_ms))
+        .build()
+}
+
+/// 根据 QQ 本地快捷登录端口奇偶决定协议：QQ / QQNT 奇数端口（4301/4303/4305）为 HTTPS，
+/// 偶数端口（4300/4302/4304）为 HTTP，且证书签发给 `localhost.ptlogin2.qq.com`（公网 DNS 指向 127.0.0.1）。
+fn local_qq_base_url(port: u16) -> String {
+    let scheme = if port % 2 == 1 { "https" } else { "http" };
+    format!("{}://localhost.ptlogin2.qq.com:{}", scheme, port)
+}
+
+/// /login/qq/quick/uins — 探测本机已登录的桌面版 QQ / QQNT 账号列表（4301/4303 HTTPS + 4300/4302 HTTP）。
+pub fn handle_qq_quick_uins(_q: &Value, _ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let pt_local_tk = rand::random::<i32>().to_string();
+    let rand = rand::random::<f64>();
+    let agent = local_qq_agent(500, 1200);
+    let mut last_err = String::new();
+
+    for port in [4301u16, 4303u16, 4300u16, 4302u16, 4305u16, 4304u16] {
+        let base = local_qq_base_url(port);
+        let url = format!(
+            "{}/pt_get_uins?callback=ptui_getuins_CB&r={}&pt_local_tk={}&pt_aid=716027609&daid=381&pt_3rd_aid={}",
+            base, rand, pt_local_tk, QQ_LITE_APPID
+        );
+        let resp = agent
+            .get(&url)
+            .set("Referer", QQ_PTLOGIN_REFERER)
+            .set("Cookie", &format!("pt_local_token={}", pt_local_tk))
+            .set(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            )
+            .call();
+
+        let body = match resp {
+            Ok(r) => match r.into_string() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = format!("{}: {}", port, e);
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = format!("{}: {}", port, e);
+                continue;
+            }
+        };
+
+        let (start, end) = match (body.find('['), body.rfind(']')) {
+            (Some(s), Some(e)) if e > s => (s, e),
+            _ => {
+                let preview: String = body.chars().take(120).collect();
+                last_err = format!("{}: 非法响应 {}", port, preview);
+                continue;
+            }
+        };
+        let arr: Vec<Value> = match serde_json::from_str(&body[start..=end]) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("{}: JSON 解析失败 {}", port, e);
+                continue;
+            }
+        };
+        let accounts: Vec<Value> = arr
+            .into_iter()
+            .filter_map(|item| {
+                let uin = item
+                    .get("uin")
+                    .or_else(|| item.get("account"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })?;
+                if uin.is_empty() {
+                    return None;
+                }
+                let nickname = item
+                    .get("nickname")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&uin)
+                    .to_string();
+                Some(json!({
+                    "uin": uin,
+                    "nickname": nickname,
+                }))
+            })
+            .collect();
+
+        if !accounts.is_empty() {
+            return Ok(ModuleResponse {
+                status: 200,
+                body: BodyValue::Json(json!({
+                    "status": 1,
+                    "port": port,
+                    "pt_local_tk": pt_local_tk,
+                    "accounts": accounts,
+                })),
+                cookie: Vec::new(),
+                headers: HashMap::new(),
+            });
+        }
+    }
+
+    Ok(ModuleResponse {
+        status: 200,
+        body: BodyValue::Json(json!({
+            "status": 0,
+            "accounts": [],
+            "msg": format!("未检测到本机桌面版 QQ（{}）", if last_err.is_empty() { "端口无响应".to_string() } else { last_err }),
+        })),
+        cookie: Vec::new(),
+        headers: HashMap::new(),
+    })
+}
+
+fn qq_quick_fail(msg: String) -> Result<ModuleResponse, ModuleResponse> {
+    Ok(ModuleResponse {
+        status: 200,
+        body: BodyValue::Json(json!({
+            "status": 0,
+            "msg": msg,
+        })),
+        cookie: Vec::new(),
+        headers: HashMap::new(),
+    })
+}
+
+/// 从 URL 的 query 串中提取某个参数的值（保持原始编码或解码后使用）。
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let qs = url.split_once('?')?.1;
+    let qs = qs.split('#').next().unwrap_or(qs);
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// /login/qq/quick/login — 使用本机桌面版 QQ / QQNT 的 pt_get_st + ssl.ptlogin2.qq.com/jump 一键换取酷狗登录态。
+pub fn handle_qq_quick_login(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    let uin = q_str(q, "uin", "");
+    let pt_local_tk = q_str(q, "pt_local_tk", "");
+    let port = q_num(q, "port", 4301) as u16;
+    if uin.is_empty() || pt_local_tk.is_empty() {
+        return qq_quick_fail("缺少 uin 或 pt_local_tk".to_string());
+    }
+
+    // Step 1: 走与 QQ 扫码相同的 m_authorize → xlogin 握手，拿到 pt_login_sig / pt_openlogin_data / s_url
+    let time = now_epoch_secs() as i64;
+    let sign = crypto_md5_str(&format!("{}_{}", QQ_APK_SIG_MD5, time));
+    let auth_params = json!({
+        "cancel_display": "1",
+        "sdkp": "a",
+        "display": "mobile",
+        "format": "json",
+        "sign": sign,
+        "sdkv": "3.5.11.lite",
+        "response_type": "token",
+        "status_os": "11",
+        "client_id": QQ_LITE_APPID,
+        "switch": "1",
+        "status_version": "30",
+        "show_download_ui": "true",
+        "pf": "openmobile_android",
+        "scope": "all",
+        "compat_v": "1",
+        "status_machine": "MEIZU+18+Pro",
+        "style": "qr",
+        "time": time,
+        "redirect_uri": "auth://tauth.qq.com/",
+    });
+    let auth = match crate::request::raw_fetch(
+        "GET",
+        "https://openmobile.qq.com/oauth2.0/m_authorize",
+        &auth_params,
+        BodyData::None,
+        &qq_headers(QQ_PTLOGIN_REFERER, None),
+    ) {
+        Ok(r) => r,
+        Err(e) => return qq_quick_fail(format!("m_authorize 请求失败：{:?}", e.body)),
+    };
+    let xlogin_url = match extract_xlogin_url(&auth.body_text()) {
+        Some(u) => u,
+        None => return qq_quick_fail("m_authorize 未返回 xlogin 地址".to_string()),
+    };
+
+    let mut jar: Vec<(String, String)> = Vec::new();
+    let xlogin = match crate::request::raw_fetch(
+        "GET",
+        &xlogin_url,
+        &json!({}),
+        BodyData::None,
+        &qq_headers(QQ_PTLOGIN_REFERER, None),
+    ) {
+        Ok(r) => r,
+        Err(e) => return qq_quick_fail(format!("xlogin 请求失败：{:?}", e.body)),
+    };
+    merge_cookie_jar(&mut jar, &xlogin.cookies);
+    let pt_login_sig = jar
+        .iter()
+        .find(|(k, _)| k == "pt_login_sig")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let pt_openlogin_data = match xlogin_url.find('?') {
+        Some(i) => crate::util::encode_uri_component(&xlogin_url[i + 1..]),
+        None => String::new(),
+    };
+    let encoded_u1 = extract_query_param(&xlogin_url, "s_url")
+        .unwrap_or_else(|| crate::util::encode_uri_component("http://connect.qq.com"));
+
+    // Step 2: 向本机桌面版 QQ / QQNT 申请 clientkey（pt_get_st，奇数端口走 HTTPS）
+    let rand = rand::random::<f64>();
+    let st_url = format!(
+        "{}/pt_get_st?clientuin={}&callback=ptui_getst_CB&r={}&pt_local_tk={}&pt_aid=716027609&daid=381&pt_3rd_aid={}",
+        local_qq_base_url(port),
+        uin,
+        rand,
+        pt_local_tk,
+        QQ_LITE_APPID
+    );
+    let agent = local_qq_agent(1000, 3000);
+    let st_resp = match agent
+        .get(&st_url)
+        .set("Referer", QQ_PTLOGIN_REFERER)
+        .set("Cookie", &format!("pt_local_token={}", pt_local_tk))
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => return qq_quick_fail(format!("请求本机 QQ 快捷票据失败：{}", e)),
+    };
+    let st_cookies: Vec<String> = st_resp
+        .all("set-cookie")
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    let st_body = st_resp.into_string().unwrap_or_default();
+    merge_cookie_jar(&mut jar, &st_cookies);
+    merge_cookie_jar(
+        &mut jar,
+        &[
+            format!("clientuin={}", uin),
+            format!("pt_local_token={}", pt_local_tk),
+        ],
+    );
+    let has_clientkey = jar
+        .iter()
+        .any(|(k, v)| k == "clientkey" && !v.is_empty());
+    if !has_clientkey {
+        let preview: String = st_body.chars().take(120).collect();
+        return qq_quick_fail(format!("本机 QQ 未返回 clientkey（{}）", preview));
+    }
+
+    // QQNT 的 keyindex 通常为 19，旧版 QQ 为 9；优先读 cookie/响应体里的 keyindex，否则依次尝试 19 与 9
+    let detected_keyindex = jar
+        .iter()
+        .find(|(k, _)| k == "keyindex")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty());
+    let keyindexes: Vec<String> = match detected_keyindex {
+        Some(k) => vec![k],
+        None => vec!["19".to_string(), "9".to_string()],
+    };
+
+    // Step 3: 携 clientkey 调 ssl.ptlogin2.qq.com/jump 拿授权跳转链
+    let mut last_jump_diag = String::new();
+    for keyindex in keyindexes {
+        let jump_url = format!(
+            "https://ssl.ptlogin2.qq.com/jump?clientuin={}&keyindex={}&pt_aid=716027609&daid=381&u1={}&pt_local_tk={}&pt_3rd_aid={}&ptopt=1&style=40&pt_openlogin_data={}&pt_login_sig={}",
+            uin,
+            keyindex,
+            encoded_u1,
+            pt_local_tk,
+            QQ_LITE_APPID,
+            pt_openlogin_data,
+            crate::util::encode_uri_component(&pt_login_sig)
+        );
+        let jump_resp = match crate::request::raw_fetch_no_redirect(
+            "GET",
+            &jump_url,
+            &json!({}),
+            BodyData::None,
+            &qq_headers(&xlogin_url, Some(&cookie_jar_to_string(&jar))),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                last_jump_diag = format!("jump(keyindex={}) 请求失败：{:?}", keyindex, e.body);
+                continue;
+            }
+        };
+        let mut jump_jar = jar.clone();
+        merge_cookie_jar(&mut jump_jar, &jump_resp.cookies);
+
+        let jump_text = jump_resp.body_text();
+        let next_url = jump_resp
+            .location
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                parse_ptui_cb(&jump_text).and_then(|(code, u, _)| {
+                    if code == "0" && !u.is_empty() {
+                        Some(u)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_default();
+
+        let (mut openid, mut access_token) = extract_openid_token(&next_url);
+        if openid.is_none() || access_token.is_none() {
+            let (to, ta) = extract_openid_token(&jump_text);
+            openid = openid.or(to);
+            access_token = access_token.or(ta);
+        }
+        if (openid.is_none() || access_token.is_none()) && !next_url.is_empty() {
+            let (fo, fa) = follow_qq_login_redirect(
+                &next_url,
+                &cookie_jar_to_string(&jump_jar),
+                &xlogin_url,
+            );
+            openid = openid.or(fo);
+            access_token = access_token.or(fa);
+        }
+
+        if let (Some(o), Some(a)) = (openid, access_token) {
+            if !o.is_empty() && !a.is_empty() {
+                return openplat_login(q, ctx, &o, &a, 1, Some(QQ_LITE_APPID));
+            }
+        }
+
+        let preview: String = jump_text.chars().take(160).collect();
+        last_jump_diag = format!(
+            "HTTP {} (keyindex={}): {}",
+            jump_resp.status,
+            keyindex,
+            if !next_url.is_empty() { next_url } else { preview }
+        );
+    }
+
+    qq_quick_fail(format!(
+        "QQ 快捷登录未拿到授权凭据（可改用下方扫码）：{}",
+        last_jump_diag
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

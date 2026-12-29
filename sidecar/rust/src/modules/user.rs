@@ -1273,15 +1273,24 @@ pub fn handle_history(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResp
     dm.insert("userid".to_string(), json!(userid));
     dm.insert("source_classify".to_string(), json!("app"));
     dm.insert("to_subdivide_sr".to_string(), json!(1));
+    let has_bp = q
+        .get("bp")
+        .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()));
     if let Some(v) = q.get("bp") {
         if !v.is_null() {
             dm.insert("bp".to_string(), v.clone());
         }
     }
-    forward(
+    let cloud_res = forward(
         q, ctx, "POST", "/playhistory/v1/get_songs", None, None,
         Some(Value::Object(dm)), "android", &[], false, false,
-    )
+    );
+    // 首页（无翻页游标 bp）实时把本机 3s 落盘的本地历史与云端历史去重合并，避免云端同步延迟
+    if !has_bp {
+        crate::modules::playback_report::merge_with_cloud_history(&userid_str, cloud_res)
+    } else {
+        cloud_res
+    }
 }
 
 /// user_listen.js → /user/listen（用户听歌列表）。

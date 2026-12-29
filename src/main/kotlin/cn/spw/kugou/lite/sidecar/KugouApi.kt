@@ -87,6 +87,17 @@ object KugouApi {
     var lastRiskControl: Boolean = false
         private set
 
+    /** 最近一次 20028 风控响应里携带的验证事件 ID（ssaCode / eventid），供客户端内拉起安全验证。 */
+    @Volatile
+    var lastRiskEventId: String? = null
+        private set
+
+    /** 安全验证通过或切号后显式清除风控状态。 */
+    fun clearRiskControlState() {
+        lastRiskControl = false
+        lastRiskEventId = null
+    }
+
     /**
      * 一次公开调用自己的登录态结论，与别的线程、别的同时在飞的调用无关。
      *
@@ -1942,6 +1953,173 @@ object KugouApi {
         )
     }
 
+    // ------------------------------------------------- 第三方扫码登录（微信 / QQ）
+
+    data class WxQrCreateResult(val uuid: String, val imageBase64: String)
+
+    /** 调用 Rust 边车 `/login/wx/create` 生成微信开放平台（概念版）授权二维码。 */
+    fun wxQrCreate(): WxQrCreateResult? {
+        val json = get("/login/wx/create", mapOf("_t" to System.nanoTime().toString())) ?: return null
+        val uuid = JsonLite.asString(JsonLite.dig(json, "uuid"))?.takeIf { it.isNotBlank() } ?: return null
+        val img = JsonLite.asString(JsonLite.dig(json, "qrcode", "qrcodebase64"))
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        return WxQrCreateResult(uuid = uuid, imageBase64 = img)
+    }
+
+    /** 微信扫码状态：408 等待、404 已扫待确认、403 拒绝、402 过期、405 成功（带 wxCode）。 */
+    data class WxQrStatus(val errcode: Int, val wxCode: String?)
+
+    fun wxQrCheck(uuid: String): WxQrStatus? {
+        val json = get("/login/wx/check", mapOf("uuid" to uuid, "_t" to System.nanoTime().toString())) ?: return null
+        val code = JsonLite.asInt(JsonLite.dig(json, "wx_errcode"), -1)
+        val wxCode = JsonLite.asString(JsonLite.dig(json, "wx_code"))?.takeIf { it.isNotBlank() }
+        return WxQrStatus(errcode = code, wxCode = wxCode)
+    }
+
+    data class OpenplatLoginResult(
+        val token: String,
+        val userId: String,
+        val nickname: String?,
+        val vipToken: String?,
+    )
+
+    /** 用微信 `wx_code` 调用 `/login/openplat` 换取酷狗登录态。 */
+    fun wxOpenplatLogin(code: String): OpenplatLoginResult? {
+        val json = get("/login/openplat", mapOf("code" to code, "_t" to System.nanoTime().toString())) ?: return null
+        if (JsonLite.asInt(JsonLite.dig(json, "status")) != 1) return null
+        val data = JsonLite.dig(json, "data")
+        val token = JsonLite.asString(JsonLite.dig(data, "token"))?.takeIf { it.isNotBlank() } ?: return null
+        val userId = JsonLite.asString(JsonLite.dig(data, "userid"))?.takeIf { it.isNotBlank() } ?: return null
+        val nickname = JsonLite.asString(JsonLite.dig(data, "nickname"))?.takeIf { it.isNotBlank() }
+        val vipToken = JsonLite.asString(JsonLite.dig(data, "vip_token"))?.takeIf { it.isNotBlank() }
+        return OpenplatLoginResult(token = token, userId = userId, nickname = nickname, vipToken = vipToken)
+    }
+
+    /** QQ 扫码会话上下文（来自 `/login/qq/qr/create` 根级扁平字段）。 */
+    data class QqQrSession(
+        val imageBase64: String,
+        val qrsig: String,
+        val ptqrtoken: String,
+        val ptLoginSig: String,
+        val ptOpenloginData: String,
+        val xloginUrl: String,
+        val cookie: String,
+    )
+
+    fun qqQrCreate(): QqQrSession? {
+        val json = get("/login/qq/qr/create", mapOf("_t" to System.nanoTime().toString())) ?: return null
+        val img = JsonLite.asString(JsonLite.dig(json, "qrcode"))?.takeIf { it.isNotBlank() } ?: return null
+        val qrsig = JsonLite.asString(JsonLite.dig(json, "qrsig"))?.takeIf { it.isNotBlank() } ?: return null
+        val ptqrtoken = JsonLite.asString(JsonLite.dig(json, "ptqrtoken"))?.takeIf { it.isNotBlank() } ?: return null
+        val ptLoginSig = JsonLite.asString(JsonLite.dig(json, "pt_login_sig")).orEmpty()
+        val ptOpenloginData = JsonLite.asString(JsonLite.dig(json, "pt_openlogin_data")).orEmpty()
+        val xloginUrl = JsonLite.asString(JsonLite.dig(json, "xlogin_url")).orEmpty()
+        val cookie = JsonLite.asString(JsonLite.dig(json, "cookie")).orEmpty()
+        return QqQrSession(
+            imageBase64 = img,
+            qrsig = qrsig,
+            ptqrtoken = ptqrtoken,
+            ptLoginSig = ptLoginSig,
+            ptOpenloginData = ptOpenloginData,
+            xloginUrl = xloginUrl,
+            cookie = cookie,
+        )
+    }
+
+    /** QQ 扫码轮询结果：进行中时为 wait / scanned / expired / blocked / error；成功时带登录凭据。 */
+    data class QqQrCheckResult(
+        val state: String,
+        val message: String,
+        val login: OpenplatLoginResult? = null,
+    )
+
+    fun qqQrCheck(session: QqQrSession): QqQrCheckResult? {
+        val json = get(
+            "/login/qq/qr/check",
+            mapOf(
+                "qrsig" to session.qrsig,
+                "ptqrtoken" to session.ptqrtoken,
+                "pt_login_sig" to session.ptLoginSig,
+                "pt_openlogin_data" to session.ptOpenloginData,
+                "xlogin_url" to session.xloginUrl,
+                "cookie" to session.cookie,
+                "_t" to System.nanoTime().toString(),
+            ),
+        ) ?: return null
+        // 登录成功时 Rust 直接返回 openplat_login 的 { status: 1, data: { token, userid, ... } }
+        if (JsonLite.asInt(JsonLite.dig(json, "status")) == 1) {
+            val data = JsonLite.dig(json, "data")
+            val token = JsonLite.asString(JsonLite.dig(data, "token"))?.takeIf { it.isNotBlank() }
+            val userId = JsonLite.asString(JsonLite.dig(data, "userid"))?.takeIf { it.isNotBlank() }
+            if (token != null && userId != null) {
+                val nickname = JsonLite.asString(JsonLite.dig(data, "nickname"))?.takeIf { it.isNotBlank() }
+                val vipToken = JsonLite.asString(JsonLite.dig(data, "vip_token"))?.takeIf { it.isNotBlank() }
+                return QqQrCheckResult(
+                    state = "success",
+                    message = "登录成功",
+                    login = OpenplatLoginResult(token, userId, nickname, vipToken),
+                )
+            }
+        }
+        val state = JsonLite.asString(JsonLite.dig(json, "status")).orEmpty().ifBlank { "error" }
+        val msg = JsonLite.asString(JsonLite.dig(json, "msg")).orEmpty()
+        return QqQrCheckResult(state = state, message = msg)
+    }
+
+    /** 本机已登录的桌面版 QQ 账号条目。 */
+    data class QqQuickAccount(val uin: String, val nickname: String)
+
+    /** 本机桌面版 QQ 快捷登录探测结果。 */
+    data class QqQuickProbeResult(
+        val accounts: List<QqQuickAccount>,
+        val ptLocalTk: String,
+        val port: Int,
+        val message: String,
+    )
+
+    /** 探测本机桌面版 QQ（4301 / 4300 端口）已登录的账号列表。 */
+    fun qqQuickUins(): QqQuickProbeResult? {
+        val json = get("/login/qq/quick/uins", mapOf("_t" to System.nanoTime().toString())) ?: return null
+        val tk = JsonLite.asString(JsonLite.dig(json, "pt_local_tk")).orEmpty()
+        val port = JsonLite.asInt(JsonLite.dig(json, "port"), 4301)
+        val msg = JsonLite.asString(JsonLite.dig(json, "msg")).orEmpty()
+        val rawAccounts = JsonLite.asArray(JsonLite.dig(json, "accounts")).orEmpty()
+        val accounts = rawAccounts.mapNotNull { item ->
+            val uin = JsonLite.asString(JsonLite.dig(item, "uin"))?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val nickname = JsonLite.asString(JsonLite.dig(item, "nickname"))?.takeIf { it.isNotBlank() } ?: uin
+            QqQuickAccount(uin = uin, nickname = nickname)
+        }
+        return QqQuickProbeResult(accounts = accounts, ptLocalTk = tk, port = port, message = msg)
+    }
+
+    /** 发起本机桌面版 QQ 快捷登录（pt_get_st + ptlogin2 jump → 换取酷狗登录态）。 */
+    fun qqQuickLogin(uin: String, ptLocalTk: String, port: Int): Pair<OpenplatLoginResult?, String?> {
+        val json = get(
+            "/login/qq/quick/login",
+            mapOf(
+                "uin" to uin,
+                "pt_local_tk" to ptLocalTk,
+                "port" to port.toString(),
+                "_t" to System.nanoTime().toString(),
+            ),
+        ) ?: return null to (lastError ?: "请求本机 QQ 快捷登录失败")
+        if (JsonLite.asInt(JsonLite.dig(json, "status")) == 1) {
+            val data = JsonLite.dig(json, "data")
+            val token = JsonLite.asString(JsonLite.dig(data, "token"))?.takeIf { it.isNotBlank() }
+            val userId = JsonLite.asString(JsonLite.dig(data, "userid"))?.takeIf { it.isNotBlank() }
+            if (token != null && userId != null) {
+                val nickname = JsonLite.asString(JsonLite.dig(data, "nickname"))?.takeIf { it.isNotBlank() }
+                val vipToken = JsonLite.asString(JsonLite.dig(data, "vip_token"))?.takeIf { it.isNotBlank() }
+                return OpenplatLoginResult(token, userId, nickname, vipToken) to null
+            }
+        }
+        val msg = JsonLite.asString(JsonLite.dig(json, "msg"))
+            ?.takeIf { it.isNotBlank() }
+            ?: "QQ 快捷登录未返回有效凭据，请改用下方 QQ 扫码"
+        return null to msg
+    }
+
     // ------------------------------------------------- 登录态维护（P0/P1）
 
     /**
@@ -2007,6 +2185,17 @@ object KugouApi {
         else -> AuthFailure.None
     }
 
+    /** 从 20028 风控响应体提取验证事件 ID（ssaCode / eventid），供客户端拉起腾讯滑块验证。 */
+    internal fun extractRiskEventId(body: String): String? {
+        val root = runCatching { JsonLite.parse(body) }.getOrNull() ?: return null
+        return listOf(
+            JsonLite.asString(JsonLite.dig(root, "ssaCode")),
+            JsonLite.asString(JsonLite.dig(root, "eventid")),
+            JsonLite.asString(JsonLite.dig(root, "data", "ssaCode")),
+            JsonLite.asString(JsonLite.dig(root, "data", "eventid")),
+        ).firstOrNull { !it.isNullOrBlank() }
+    }
+
     /**
      * 响应体是否为「登录态有问题」（风控或失效都算）。纯函数，供单测共用。
      *
@@ -2035,8 +2224,8 @@ object KugouApi {
     private val SENSITIVE_PARAM_RE =
         Regex("(?i)([?&;][ \\t]*(?:[\\w.-]*token|signature|sig|access_?key|dfid|userid|user_id)=)[^&;\"\\s\\\\]+")
 
-    /** `"键":"值"` 或 `"键":数字`，捕获「到值之前」与「值之后」两段。 */
-    private val JSON_FIELD_RE = Regex("(\"[^\"]*\"\\s*:\\s*)(\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+-]*)")
+    /** `"键":"值"` 或 `"键":数字`，捕获「到值之前」与「值之后」两段（用展开循环写法，避免 Java 正则 `(?:a|b)*` 在超长 JSON 字符串上触发 StackOverflowError）。 */
+    private val JSON_FIELD_RE = Regex("(\"[^\"]*\"\\s*:\\s*)(\"[^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+\"|-?[0-9][0-9.eE+-]*)")
 
     /** 日志里上游回复的最大长度：够看清错误码与文案，又不会把整个列表灌进日志。 */
     private const val LOG_BODY_LIMIT = 300
@@ -2092,9 +2281,11 @@ object KugouApi {
         when (classifyAuthBody(body)) {
             AuthFailure.RiskControl -> {
                 if (AuthStore.isLoggedIn) {
+                    val eventId = extractRiskEventId(body)
+                    if (!eventId.isNullOrBlank()) lastRiskEventId = eventId
                     recordAuthFailure(needsLogin = false, riskControl = true)
                     lastError = RISK_CONTROL_MESSAGE
-                    Diag.warn(TAG, "$path 触发酷狗风控（HTTP $code），上游回复：${redactForLog(body)}")
+                    Diag.warn(TAG, "$path 触发酷狗风控（HTTP $code，eventid=${eventId ?: "无"}），上游回复：${redactForLog(body)}")
                 } else {
                     Diag.warn(TAG, "$path 需要先登录（HTTP $code）")
                     markNeedsLogin()
@@ -3169,9 +3360,6 @@ object KugouApi {
         )
         @Suppress("UNCHECKED_CAST")
         val m = resp as? Map<String, Any?> ?: return false
-        // 服务端应答形态（2026-12-06 真机实测）：
-        //   {"status":1,"error_code":0,"data":{"userid":…,"songs":[{"mxid":…,"code":1.0}]}}
-        // code=1 表示该曲已记账。只在失败时记日志，成功不刷屏。
         val errorCode = (m["error_code"] as? Number)?.toInt()
         if (errorCode != null && errorCode != 0) {
             lastError = "历史上传被拒：error_code=" + errorCode + " msg=" + m["msg"]
@@ -3183,5 +3371,63 @@ object KugouApi {
         lastError = "历史上传被拒：status=" + status + " msg=" + m["msg"]
         Diag.warn(TAG, lastError!!)
         return false
+    }
+
+    /**
+     * 向 Rust 边车推送轻量播放事件（`/playback/report/event`）。
+     *
+     * 三链路（CSCC 播放事件、播放历史持久化同步、30s 心跳听歌时长等级差量）的状态机、
+     * 概念版/标准版路由回退、队列落盘与后台三线程调度全部下沉在 Rust 边车中执行；
+     * 本接口在 Rust 侧仅做微秒级入队并立即返回 200，不阻塞 Kotlin。
+     */
+    fun sendPlaybackEvent(
+        trackId: String,
+        mixsongid: String,
+        mxid: String,
+        playing: Boolean,
+        deltaMs: Long,
+        restartSegment: Boolean,
+        thresholdSec: Int,
+        hash: String = "",
+        title: String = "",
+        singer: String = "",
+        albumName: String = "",
+        albumId: String = "",
+        cover: String = "",
+        durationSec: Int = 0,
+    ): Boolean {
+        val resp = get(
+            "/playback/report/event",
+            buildMap {
+                put("track_id", trackId)
+                if (mixsongid.isNotBlank()) put("mixsongid", mixsongid)
+                if (mxid.isNotBlank()) put("mxid", mxid)
+                put("playing", if (playing) "1" else "0")
+                put("delta_ms", deltaMs.coerceAtLeast(0L).toString())
+                put("restart", if (restartSegment) "1" else "0")
+                put("threshold_sec", thresholdSec.coerceAtLeast(0).toString())
+                if (hash.isNotBlank()) put("hash", hash)
+                if (title.isNotBlank()) put("title", title)
+                if (singer.isNotBlank()) put("singer", singer)
+                if (albumName.isNotBlank()) put("album_name", albumName)
+                if (albumId.isNotBlank()) put("album_id", albumId)
+                if (cover.isNotBlank()) put("cover", cover)
+                if (durationSec > 0) put("duration_sec", durationSec.toString())
+            },
+            noCache = true,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val m = resp as? Map<String, Any?> ?: return false
+        val status = (m["status"] as? Number)?.toInt() ?: 0
+        return status == 1 || status == 200
+    }
+
+    /** 通知 Rust 边车结账并落盘当前活跃播放段（停播、关闭开关或插件卸载时调用）。 */
+    fun flushPlaybackReport(): Boolean {
+        val resp = get("/playback/report/flush", emptyMap(), noCache = true)
+        @Suppress("UNCHECKED_CAST")
+        val m = resp as? Map<String, Any?> ?: return false
+        val status = (m["status"] as? Number)?.toInt() ?: 0
+        return status == 1 || status == 200
     }
 }

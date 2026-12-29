@@ -171,7 +171,7 @@ class TrackWatcherDeadRoundTest {
         registerWithoutHandover(songs, startIndex = 1)
         TrackWatcher.sampledPositionForTest = { 30_000L }
         TrackWatcher.hostHasNextForTest = { true }
-        assertTrue(PlaybackBridge.appendToQueue(listOf(plainSong(hashC)), a) { null })
+        assertTrue(PlaybackBridge.appendToQueue(listOf(plainSong(hashC)), a, resolveStream = { null }))
         assertTrue(PlaybackBridge.hasPendingQueueSyncForTest(), "新会话应当有一笔登记的追加")
         TrackWatcher.sampledPositionForTest = null
 
@@ -237,7 +237,7 @@ class TrackWatcherDeadRoundTest {
         // 上一段会话留下的追加：宿主停在 B、已经播开，所以只是登记下来等切歌
         TrackWatcher.sampledPositionForTest = { 30_000L }
         TrackWatcher.hostHasNextForTest = { true }
-        assertTrue(PlaybackBridge.appendToQueue(listOf(plainSong(hashC)), "kugou-$hashB") { null })
+        assertTrue(PlaybackBridge.appendToQueue(listOf(plainSong(hashC)), "kugou-$hashB", resolveStream = { null }))
         assertTrue(PlaybackBridge.hasPendingQueueSyncForTest())
         TrackWatcher.sampledPositionForTest = null
         TrackWatcher.hostHasNextForTest = null
@@ -269,7 +269,7 @@ class TrackWatcherDeadRoundTest {
         // 上一首播放途中登记的追加：播到 30 秒、后面还有歌 → 记下来等切歌时同步
         TrackWatcher.sampledPositionForTest = { 30_000L }
         TrackWatcher.hostHasNextForTest = { true }
-        assertTrue(PlaybackBridge.appendToQueue(listOf(plainSong(hashC)), a) { null })
+        assertTrue(PlaybackBridge.appendToQueue(listOf(plainSong(hashC)), a, resolveStream = { null }))
         assertTrue(PlaybackBridge.hasPendingQueueSyncForTest(), "应当有一笔等切歌同步的追加")
         TrackWatcher.sampledPositionForTest = null
         TrackWatcher.hostHasNextForTest = null

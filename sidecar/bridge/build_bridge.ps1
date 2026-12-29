@@ -1,4 +1,4 @@
-# 构建 JNI 桥接 dll（kugou_bridge.dll）
+﻿# 构建 JNI 桥接 dll（kugou_bridge.dll）
 #
 # 为什么单独写脚本而不用 Cargo：
 #   桥接层只是薄薄一层转发（~200 行 C），不需要整个 Rust 工具链。
@@ -20,12 +20,17 @@ $ErrorActionPreference = 'Stop'
 $Here = $PSScriptRoot
 $Source = Join-Path $Here 'kugou_bridge.c'
 $CaptureSource = Join-Path $Here 'spectrum_capture_jni.cpp'
+$BlurSource = Join-Path $Here 'card_bg_blur_jni.cpp'
+$MvPlayerSource = Join-Path $Here 'mv_player_jni.cpp'
 
 if (-not (Test-Path $Source)) {
     throw "源文件缺失：$Source"
 }
 if (-not (Test-Path $CaptureSource)) {
     throw "源文件缺失：$CaptureSource"
+}
+if (-not (Test-Path $MvPlayerSource)) {
+    throw "源文件缺失：$MvPlayerSource"
 }
 
 # ---- 定位 JDK 的 jni.h --------------------------------------------------
@@ -79,7 +84,7 @@ $OutDll = Join-Path $BuildDir 'kugou_bridge.dll'
 # 用 cmd 串联 vcvars + cl，确保环境变量生效
 $Cmd = @"
 call "$VcVars" >nul 2>&1
-"$ClExe" /nologo /O2 /MT /LD /W3 /utf-8 /EHsc /std:c++17 /Fe:"$OutDll" "$Source" "$CaptureSource" /I"$JniInclude" /I"$JniIncludeWin" /link /DEFAULTLIB:user32.lib /DEFAULTLIB:ole32.lib /DEFAULTLIB:oleaut32.lib /DEFAULTLIB:uuid.lib
+"$ClExe" /nologo /O2 /MT /LD /W3 /utf-8 /EHsc /std:c++17 /Fe:"$OutDll" "$Source" "$CaptureSource" "$BlurSource" "$MvPlayerSource" /I"$JniInclude" /I"$JniIncludeWin" /link /DEFAULTLIB:user32.lib /DEFAULTLIB:ole32.lib /DEFAULTLIB:oleaut32.lib /DEFAULTLIB:uuid.lib /DEFAULTLIB:mmdevapi.lib /DEFAULTLIB:mfplat.lib /DEFAULTLIB:mfuuid.lib /DEFAULTLIB:d3d11.lib /DEFAULTLIB:dxgi.lib
 "@
 
 Write-Host "编译中…" -ForegroundColor Cyan

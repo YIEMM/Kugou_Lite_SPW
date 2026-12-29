@@ -2,7 +2,9 @@ package cn.spw.kugou.lite.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,6 +20,7 @@ import cn.spw.kugou.lite.sidecar.takenOnDisk
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -66,6 +69,14 @@ object CoverLoader {
      */
     private val waitersByUrl = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArrayList<(ImageBitmap?) -> Unit>>()
 
+    /** 正在从本地磁盘读取并解码的 URL，避免同专辑多行同时重复解码同一张缓存图。 */
+    private val diskInFlight = ConcurrentHashMap<String, CompletableFuture<ImageBitmap?>>()
+
+    init {
+        // 禁用 ImageIO 磁盘临时文件缓存（仅兜底解码用），避免冷启动与每次解码写系统临时目录
+        runCatching { javax.imageio.ImageIO.setUseCache(false) }
+    }
+
     /** 磁盘缓存目录（由插件启动时注入）。 */
     @Volatile
     private var cacheDir: File? = null
@@ -81,6 +92,16 @@ object CoverLoader {
     }
 
     fun cached(url: String): ImageBitmap? = memoryCache[url]
+
+    /**
+     * 检查该封面是否已命中内存或磁盘缓存（纯元数据探测，不解码、不发网）。
+     * 供 [rememberCover] 判断是否跳过网络限流，避免重启后已缓存封面仍被 6/秒 节流。
+     */
+    fun hasDiskCache(url: String): Boolean {
+        if (memoryCache.containsKey(url)) return true
+        val dir = cacheDir ?: return false
+        return findCachedFile(dir, index, url) != null
+    }
 
     /**
      * 异步加载封面。
@@ -119,7 +140,10 @@ object CoverLoader {
         }
         cached?.let { onLoaded(it); return }
         if (!owner) return
-        ApiExec.run({ result ->
+        ApiExec.runScoped(
+            scope = "covers",
+            lane = cn.spw.kugou.lite.sidecar.ApiLane.BACKGROUND,
+            onResult = { result ->
             val bmp = result.getOrNull()
             var waiters: List<(ImageBitmap?) -> Unit> = emptyList()
             synchronized(waitersLock) {
@@ -135,38 +159,111 @@ object CoverLoader {
         }
     }
 
-    private fun loadBlocking(url: String, label: String?): ImageBitmap? {
-        try {
-            // 先查磁盘缓存
+    /**
+     * 仅从内存或本地磁盘缓存同步读取并解码封面（绝不发网络请求、不进 ApiExec 低优队列）。
+     *
+     * 重启后内存缓存清空但磁盘已有缓存时，由 [rememberCover] 在 `Dispatchers.IO` 直接调用，
+     * 彻底绕开与页面 API / 慢速网络下载共享的低优先级 `ApiLane.BACKGROUND` 线程池，
+     * 并对同 URL 并发解码做去重。
+     */
+    fun loadDiskCacheBlocking(url: String, label: String? = null): ImageBitmap? {
+        memoryCache[url]?.let { return it }
+        val dir = cacheDir ?: return null
+        val fresh = CompletableFuture<ImageBitmap?>()
+        val existing = diskInFlight.putIfAbsent(url, fresh)
+        if (existing != null) {
+            return runCatching { existing.get() }.getOrNull()
+        }
+        return try {
+            val bytes = readDiskBytesBlocking(dir, index, url, label)
+            val bmp = if (bytes != null) decode(bytes) else null
+            if (bmp != null) memoryCache[url] = bmp
+            fresh.complete(bmp)
+            bmp
+        } catch (e: Throwable) {
+            fresh.complete(null)
+            null
+        } finally {
+            diskInFlight.remove(url, fresh)
+        }
+    }
+
+    /** 仅查本地磁盘缓存字节（依次查索引精确/别名键与旧版 `.img` 文件）。 */
+    private fun readDiskBytesBlocking(dir: File, idx: CacheIndex?, url: String, label: String?): ByteArray? {
+        val keys = diskLookupKeys(url)
+        // 1) 索引里登记的文件（依次查精确键与协议/CDN 别名键）
+        for (k in keys) {
+            idx?.find(k, "")?.let { e ->
+                val f = File(dir, e.fileName)
+                if (f.isFile && f.length() > 0) {
+                    touchMtimeIfStale(f)
+                    return f.readBytes()
+                }
+            }
+        }
+        // 2) 旧命名 <网址哈希>.img：这次知道标签了，顺手改成歌名
+        for (k in keys) {
+            val legacy = File(dir, "$k.img")
+            if (legacy.isFile && legacy.length() > 0) {
+                touchMtimeIfStale(legacy)
+                val known = legacy.readBytes()
+                if (idx != null && label != null) {
+                    runCatching { adoptLegacyThumb(dir, idx, legacy, k, known, label) }
+                }
+                return known
+            }
+        }
+        return null
+    }
+
+    /**
+     * 同步获取封面原始字节（磁盘缓存优先，未命中再下载并落盘）。
+     *
+     * 供 [loadBlocking] 与 [RecognizeCardBgCache] 共用，避免识曲卡片/队列主图绕过 `cover-cache/`
+     * 重启后每次都重新发网络请求。
+     */
+    fun loadBytesBlocking(url: String, label: String? = null): ByteArray? {
+        return try {
             val dir = cacheDir
             if (dir != null) {
-                // 用 SHA-1 前 16 位作缓存键（N14）：
-                // String.hashCode() 只有 32 位，不同封面 URL 完全可能碰撞，
-                // 命中别人的图（表现为封面串台）。
-                val key = sha1Hex(url).take(16)
                 val idx = index
-                // 1) 索引里登记的文件
-                idx?.find(key, "")?.let { e ->
-                    val f = File(dir, e.fileName)
-                    if (f.isFile && f.length() > 0) {
-                        decode(f.readBytes())?.let { return it }
-                    }
-                }
-                // 2) 旧命名 <网址哈希>.img：这次知道标签了，顺手改成歌名
-                val legacy = File(dir, "$key.img")
-                val known = if (legacy.isFile && legacy.length() > 0) legacy.readBytes() else null
-                if (known != null && idx != null && label != null) {
-                    runCatching { adoptLegacyThumb(dir, idx, legacy, key, known, label) }
-                }
-                val bytes = known ?: download(url) ?: return null
-                if (known == null) store(dir, idx, key, bytes, label)
-                return decode(bytes)
+                readDiskBytesBlocking(dir, idx, url, label)?.let { return it }
+                val bytes = download(url) ?: return null
+                store(dir, idx, diskLookupKeys(url).first(), bytes, label)
+                return bytes
             }
-            val bytes = download(url) ?: return null
-            return decode(bytes)
+            download(url)
         } catch (e: Throwable) {
             Diag.warn(TAG, "加载失败：${e.javaClass.simpleName}")
-            return null
+            null
+        }
+    }
+
+    private fun loadBlocking(url: String, label: String?): ImageBitmap? {
+        val bytes = loadBytesBlocking(url, label) ?: return null
+        return decode(bytes)
+    }
+
+    private fun findCachedFile(dir: File, idx: CacheIndex?, url: String): File? {
+        for (k in diskLookupKeys(url)) {
+            idx?.find(k, "")?.let { e ->
+                val f = File(dir, e.fileName)
+                if (f.isFile && f.length() > 0) return f
+            }
+            val legacy = File(dir, "$k.img")
+            if (legacy.isFile && legacy.length() > 0) return legacy
+        }
+        return null
+    }
+
+    /**
+     * 命中磁盘缓存时刷新 mtime（每小时最多写一次），让 [CacheQuota.enforce] 的 LRU 淘汰
+     * 真正按「最近使用时间」工作，而不是退化成「最早下载的最先被删」。
+     */
+    private fun touchMtimeIfStale(file: File) {
+        val now = System.currentTimeMillis()
+        if (now - file.lastModified() > 3_600_000L) {
+            runCatching { file.setLastModified(now) }
         }
     }
 
@@ -180,7 +277,12 @@ object CoverLoader {
             val entry = idx.allocate(
                 key, "", imageExt(bytes), label?.let { displayBase(it, "", key) } ?: key, takenOnDisk(dir, idx),
             )
-            File(dir, entry.fileName).writeBytes(bytes)
+            try {
+                File(dir, entry.fileName).writeBytes(bytes)
+            } catch (t: Throwable) {
+                runCatching { idx.remove(key, "") }
+                throw t
+            }
         }
     }
 
@@ -221,16 +323,184 @@ object CoverLoader {
         }
     }
 
-    private fun decode(bytes: ByteArray): ImageBitmap? = try {
-        val img = javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(bytes))
-        img?.toComposeImageBitmap()
-    } catch (e: Throwable) {
-        null
+    /**
+     * 优先走 Skia 原生解码（直接出 `ImageBitmap`，跳过 AWT ImageIO 冷启动 SPI 扫描与 BufferedImage 像素拷贝），
+     * 无 Skia 原生环境的单测或异常格式再自动回退 ImageIO。
+     */
+    private fun decode(bytes: ByteArray): ImageBitmap? {
+        val skiaBmp = try {
+            org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap()
+        } catch (_: Throwable) {
+            null
+        }
+        if (skiaBmp != null) return skiaBmp
+        return try {
+            val img = javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(bytes))
+            img?.toComposeImageBitmap()
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun clearMemory() {
         memoryCache.clear()
     }
+
+    /** 统计封面磁盘缓存 (总字节数, 封面图片数)，使用 NIO walkFileTree 避免逐文件 stat。 */
+    fun usageStats(): Pair<Long, Int> {
+        val d = cacheDir ?: return 0L to 0
+        if (!d.isDirectory) return 0L to 0
+        var totalBytes = 0L
+        var count = 0
+        runCatching {
+            java.nio.file.Files.walkFileTree(
+                d.toPath(),
+                emptySet(),
+                1,
+                object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                    override fun visitFile(
+                        file: java.nio.file.Path,
+                        attrs: java.nio.file.attribute.BasicFileAttributes,
+                    ): java.nio.file.FileVisitResult {
+                        if (attrs.isRegularFile) {
+                            totalBytes += attrs.size()
+                            val name = file.fileName?.toString().orEmpty()
+                            if (!name.equals("index.tsv", ignoreCase = true)) {
+                                count++
+                            }
+                        }
+                        return java.nio.file.FileVisitResult.CONTINUE
+                    }
+                },
+            )
+        }
+        return totalBytes to count
+    }
+
+    /** 清空全部封面内存与磁盘缓存（含识曲/拼接墙离屏背景缓存与索引）。 */
+    fun clearDiskAndMemory() {
+        memoryCache.clear()
+        RecognizeCardBgCache.clear()
+        runCatching {
+            val d = cacheDir ?: return@runCatching
+            if (d.isDirectory) {
+                java.nio.file.Files.newDirectoryStream(d.toPath()).use { stream ->
+                    for (p in stream) {
+                        runCatching { java.nio.file.Files.deleteIfExists(p) }
+                    }
+                }
+            }
+        }
+        runCatching { index?.clear() }
+        Diag.info(TAG, "封面缓存已清空")
+    }
+
+    /** 同步查本地缓存音频的封面内存快照（0ms，供缓存管理页 LazyColumn 首帧直出）。 */
+    fun peekLocalAudioCover(audio: File): ImageBitmap? = memoryCache["local:${audio.absolutePath}"]
+
+    /**
+     * 读取本地已缓存音频对应的封面（供缓存管理页展示，走 Dispatchers.IO，零网络请求）：
+     * 1. 内存缓存命中直接返回；
+     * 2. 同目录 sidecar 图片（.jpg/.jpeg/.png/.webp）；
+     * 3. cover-cache 目录按曲目标签匹配；
+     * 4. MP3 文件头部 ID3v2 APIC 内嵌封面（仅读标签头字节，不扫整首音频）。
+     */
+    fun loadLocalAudioCover(audio: File, sidecars: List<File>, label: String): ImageBitmap? {
+        val memKey = "local:${audio.absolutePath}"
+        memoryCache[memKey]?.let { return it }
+
+        val bytes: ByteArray? =
+            // 1) 同目录 sidecar 图片
+            sidecars.firstOrNull { f ->
+                val e = f.extension.lowercase()
+                e == "jpg" || e == "jpeg" || e == "png" || e == "webp"
+            }?.let { runCatching { it.readBytes() }.getOrNull() }
+                // 2) cover-cache 目录按标签主干命中
+                ?: findCoverInDiskCache(label)?.let { runCatching { it.readBytes() }.getOrNull() }
+                // 3) MP3 内嵌 ID3v2 APIC 封面
+                ?: if (audio.extension.equals("mp3", ignoreCase = true)) {
+                    extractId3v2ApicBytes(audio)
+                } else null
+
+        if (bytes == null || bytes.isEmpty()) return null
+        val bmp = decode(bytes) ?: return null
+        memoryCache[memKey] = bmp
+        return bmp
+    }
+
+    private fun findCoverInDiskCache(label: String): File? {
+        val dir = cacheDir ?: return null
+        if (label.isBlank() || !dir.isDirectory) return null
+        val base = displayBase(label, "", "")
+        if (base.isBlank()) return null
+        for (ext in listOf("jpg", "jpeg", "png", "webp", "img")) {
+            val f = File(dir, "$base.$ext")
+            if (f.isFile && f.length() > 0L) return f
+        }
+        return null
+    }
+
+    /** 读取 MP3 头部 ID3v2 APIC 内嵌封面字节（只读文件头标签区，单首 < 1ms）。 */
+    private fun extractId3v2ApicBytes(mp3: File): ByteArray? = runCatching {
+        java.io.RandomAccessFile(mp3, "r").use { raf ->
+            if (raf.length() < 10L) return@use null
+            val hdr = ByteArray(10)
+            raf.readFully(hdr)
+            if (hdr[0] != 'I'.code.toByte() || hdr[1] != 'D'.code.toByte() || hdr[2] != '3'.code.toByte()) {
+                return@use null
+            }
+            val verMajor = hdr[3].toInt() and 0xFF
+            if (verMajor != 3 && verMajor != 4) return@use null
+            val tagSize = ((hdr[6].toInt() and 0x7F) shl 21) or
+                ((hdr[7].toInt() and 0x7F) shl 14) or
+                ((hdr[8].toInt() and 0x7F) shl 7) or
+                (hdr[9].toInt() and 0x7F)
+            if (tagSize <= 0 || tagSize > 8 * 1024 * 1024) return@use null
+            val tag = ByteArray(tagSize)
+            raf.readFully(tag)
+            var pos = 0
+            while (pos + 10 <= tag.size) {
+                val id0 = tag[pos].toInt() and 0xFF
+                if (id0 == 0) break
+                val frameId = String(tag, pos, 4, Charsets.ISO_8859_1)
+                val frameSize = if (verMajor == 4) {
+                    ((tag[pos + 4].toInt() and 0x7F) shl 21) or
+                        ((tag[pos + 5].toInt() and 0x7F) shl 14) or
+                        ((tag[pos + 6].toInt() and 0x7F) shl 7) or
+                        (tag[pos + 7].toInt() and 0x7F)
+                } else {
+                    ((tag[pos + 4].toInt() and 0xFF) shl 24) or
+                        ((tag[pos + 5].toInt() and 0xFF) shl 16) or
+                        ((tag[pos + 6].toInt() and 0xFF) shl 8) or
+                        (tag[pos + 7].toInt() and 0xFF)
+                }
+                val bodyStart = pos + 10
+                if (frameSize <= 0 || bodyStart + frameSize > tag.size) break
+                if (frameId == "APIC") {
+                    val encoding = tag[bodyStart].toInt() and 0xFF
+                    var p = bodyStart + 1
+                    val end = bodyStart + frameSize
+                    // 跳过 MIME type (null-terminated)
+                    while (p < end && tag[p] != 0.toByte()) p++
+                    p++ // null
+                    if (p >= end) return@use null
+                    p++ // picture type byte
+                    // 跳过 description (UTF-16 双字节 00 00，其余单字节 00)
+                    if (encoding == 1 || encoding == 2) {
+                        while (p + 1 < end && !(tag[p] == 0.toByte() && tag[p + 1] == 0.toByte())) p += 2
+                        p += 2
+                    } else {
+                        while (p < end && tag[p] != 0.toByte()) p++
+                        p++
+                    }
+                    if (p < end) return@use tag.copyOfRange(p, end)
+                    return@use null
+                }
+                pos = bodyStart + frameSize
+            }
+            null
+        }
+    }.getOrNull()
 }
 
 /**
@@ -245,6 +515,32 @@ private fun sha1Hex(text: String): String =
             .digest(text.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
     }.getOrElse { text.hashCode().toUInt().toString(16) }
+
+/**
+ * 封面磁盘查找键列表：首位始终是精确 URL 的 SHA-1 前 16 位（完全兼容既有 index.tsv 与单测），
+ * 随后附带协议（http/https）及酷狗封面 CDN 别名（imge.kugou.com ↔ imgessl.kugou.com）的等价键，
+ * 避免不同接口或重启后返回等价镜像地址时白白重新下载同一张封面。
+ */
+internal fun diskLookupKeys(url: String): List<String> {
+    val urls = LinkedHashSet<String>(4)
+    urls.add(url)
+    val schemeAlt = when {
+        url.startsWith("https:", ignoreCase = true) -> "http:" + url.substring(6)
+        url.startsWith("http:", ignoreCase = true) -> "https:" + url.substring(5)
+        else -> null
+    }
+    if (schemeAlt != null) urls.add(schemeAlt)
+    val snapshot = urls.toList()
+    for (u in snapshot) {
+        when {
+            u.contains("imge.kugou.com", ignoreCase = true) ->
+                urls.add(u.replace("imge.kugou.com", "imgessl.kugou.com", ignoreCase = true))
+            u.contains("imgessl.kugou.com", ignoreCase = true) ->
+                urls.add(u.replace("imgessl.kugou.com", "imge.kugou.com", ignoreCase = true))
+        }
+    }
+    return urls.map { sha1Hex(it).take(16) }.distinct()
+}
 
 /** 封面加载失败后最多重试几次。3 次足够扛过普通网络抖动，又不会打爆限流配额。 */
 internal const val COVER_MAX_RETRIES = 3
@@ -314,7 +610,13 @@ fun rememberCover(url: String?, visible: Boolean = true, label: String? = null):
             val plan = coverRetryPlan(failures)
             if (failures > 0 && !plan.shouldRetry) return@LaunchedEffect
             if (plan.delayMs > 0L) delay(plan.delayMs)
-            // 配额耗尽时先取延迟再挂起等待，窗口滑出后自动放行。
+            // 快车道：磁盘已有缓存时直接在 Dispatchers.IO 一次读盘 + Skia 原生解码出图，
+            // 不再二次查盘、不再进低优先级 ApiExec 队列，也不被页面接口与网络下载堵住。
+            val diskBmp = withContext(Dispatchers.IO) { CoverLoader.loadDiskCacheBlocking(url, label) }
+            if (diskBmp != null) {
+                bitmap = diskBmp
+                return@LaunchedEffect
+            }
             while (!CoverRateLimiter.DEFAULT.tryAcquire(visible)) {
                 delay(CoverRateLimiter.DEFAULT.retryDelayMs(visible).coerceAtLeast(50L))
             }

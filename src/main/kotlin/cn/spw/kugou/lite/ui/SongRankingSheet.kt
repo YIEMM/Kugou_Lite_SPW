@@ -1,17 +1,21 @@
 package cn.spw.kugou.lite.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -22,7 +26,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cn.spw.kugou.lite.diag.Diag
@@ -75,7 +84,7 @@ internal fun SongRankingSheet(
                 if (ranking != null) Async.Success(ranking) else Async.Failure("暂无成绩单")
             },
             onFailure = { e ->
-                Diag.warn("[ranking] 成绩单加载失败：${'$'}{e.javaClass.simpleName}: ${'$'}{e.message}")
+                Diag.warn("[ranking] 成绩单加载失败：${e.javaClass.simpleName}: ${e.message}")
                 Async.Failure("加载失败")
             },
         )
@@ -86,32 +95,62 @@ internal fun SongRankingSheet(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val c = KugouTheme.colors
+        val shape = RoundedCornerShape(18.dp)
         Column(
             Modifier
-                .widthIn(min = 320.dp, max = 480.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .widthIn(min = 340.dp, max = 480.dp)
+                .clip(shape)
                 .background(c.cardBackground)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             when (val s = state) {
                 is Async.Loading -> Text3(text = "正在获取成绩单…", color = c.muted)
                 is Async.Failure -> Text3(text = s.message, color = c.muted)
                 is Async.Success -> {
                     val r = s.value
-                    Text3(text = r.title, color = c.text, maxLines = 1)
-                    if (r.summary.isNotEmpty()) {
-                        Text3(text = r.summary, color = c.faint, maxLines = 2)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(c.accent.copy(alpha = 0.14f))
+                                .border(1.dp, c.accent.copy(alpha = 0.24f), RoundedCornerShape(9.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KugouIcon(GameIcons.Chart, size = 16.dp, tint = c.accent)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            BasicText(
+                                text = r.title,
+                                style = TextStyle(color = c.text, fontSize = 15.5.sp, fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (r.summary.isNotEmpty()) {
+                                BasicText(
+                                    text = r.summary,
+                                    style = TextStyle(color = c.muted, fontSize = 12.sp),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
                     if (r.entries.isEmpty()) {
                         Text3(text = "暂无榜单成绩", color = c.muted)
                     } else {
-                        // 榜单可能多达十几个平台，超出高度必须可滚动
                         Column(
                             Modifier
                                 .heightIn(max = 360.dp)
                                 .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
                             r.entries.forEach { e -> RankingEntryRow(e) }
                         }
@@ -119,15 +158,21 @@ internal fun SongRankingSheet(
                 }
                 is Async.Idle -> Unit
             }
-            // 关闭按钮：弹层内明确的退出路径（Dialog 点外部也可关）
             Box(
-                Modifier
+                modifier = Modifier
                     .align(Alignment.End)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onDismiss() }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.08f))
+                    .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                    .clickable(onClick = onDismiss)
+                    .padding(horizontal = 16.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text3(text = "关闭", color = c.accent, maxLines = 1)
+                BasicText(
+                    text = "关闭",
+                    style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                )
             }
         }
     }
@@ -138,35 +183,55 @@ internal fun SongRankingSheet(
 private fun RankingEntryRow(entry: SongRankingApi.RankingEntry) {
     val c = KugouTheme.colors
     val name = entry.platformName.ifEmpty { "未知榜单" }
+    val shape = RoundedCornerShape(10.dp)
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
-            .background(c.subtle)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), shape)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(Modifier.weight(1f)) {
-            Text3(text = name, color = c.text, maxLines = 1)
-            // 累计/最近都缺就不显示摘要行，避免「累计上榜：未知 · 最近上榜：未知」噪音
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = name,
+                style = TextStyle(color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (entry.rankingTimes > 0 || entry.lastTime.isNotEmpty()) {
-                val times = if (entry.rankingTimes > 0) "${'$'}{entry.rankingTimes} 次" else "未知"
+                val times = if (entry.rankingTimes > 0) "${entry.rankingTimes} 次" else "未知"
                 val last = entry.lastTime.ifEmpty { "未知" }
-                Text3(text = "累计上榜：${'$'}times · 最近上榜：${'$'}last", color = c.faint, maxLines = 1)
+                BasicText(
+                    text = "累计上榜：$times · 最近上榜：$last",
+                    style = TextStyle(color = c.faint, fontSize = 11.5.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         if (entry.rankingNum > 0) {
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(c.accentSoft)
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.accent.copy(alpha = 0.16f))
+                    .border(1.dp, c.accent.copy(alpha = 0.30f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
             ) {
-                Text3(text = "第 ${'$'}{entry.rankingNum} 名", color = c.accent, maxLines = 1)
+                BasicText(
+                    text = "第 ${entry.rankingNum} 名",
+                    style = TextStyle(color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                )
             }
         } else {
-            Text3(text = "暂无排名", color = c.faint, maxLines = 1)
+            BasicText(
+                text = "暂无排名",
+                style = TextStyle(color = c.faint, fontSize = 11.5.sp),
+                maxLines = 1,
+            )
         }
     }
 }

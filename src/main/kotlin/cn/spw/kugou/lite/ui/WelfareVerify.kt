@@ -345,7 +345,12 @@ internal fun buildHelperCommand(exe: File, txappid: String, timeoutSec: Int): Li
  */
 internal fun parseHelperTicket(stdout: String): String? {
     if (stdout.isBlank()) return null
-    val root = runCatching { JsonLite.parse(stdout.trim()) }.getOrNull() ?: return null
+    val line = stdout.lineSequence()
+        .map { it.trim() }
+        .filter { it.startsWith("{") && it.endsWith("}") }
+        .lastOrNull()
+        ?: stdout.trim()
+    val root = runCatching { JsonLite.parse(line) }.getOrNull() ?: return null
     val ticket = JsonLite.asString(JsonLite.dig(root, "ticket")).orEmpty()
     return ticket.takeIf { it.isNotBlank() }
 }

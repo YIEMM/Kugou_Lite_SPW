@@ -149,7 +149,18 @@ internal object AmllExternalPlayback {
         }
     }
 
-    /** playing 判定：位置推进 → 在播；连续 [STALL_THRESHOLD_FOR_PAUSE] 次停滞 → 暂停。 */
+    /**
+     * playing 实时判定：优先直读宿主真实播放态（`PlaybackBridge.isHostPlaying()`），
+     * 避免旧版「位置停滞 3 轮（≈2.1s）才判暂停」导致的暂停延迟、歌词继续外推与回拖误判。
+     * 仅在宿主播放态不可得（返回 null，如单测或启动极早期）时回退至位置推进迟滞判定。
+     */
+    private fun effectivePlaying(): Boolean {
+        val hostPlaying = runCatching { PlaybackBridge.isHostPlaying() }.getOrNull()
+        if (hostPlaying != null) return hostPlaying
+        return playingByProgress()
+    }
+
+    /** 兜底 playing 判定：位置推进 → 在播；连续 [STALL_THRESHOLD_FOR_PAUSE] 次停滞 → 暂停。 */
     private fun playingByProgress(): Boolean {
         // 读到的两个值可能跨一次采样更新，但误差方向只会更保守（不会谎报在播）。
         val prev = previousProgressMs
@@ -487,6 +498,7 @@ internal object AmllExternalPlayback {
         "uri", "title", "artist", "album", "coverUrl",
         "durationMs", "positionMs", "sampledAtNanos", "playing",
         "activatedAtNanos", "updatedAtNanos", "volumePercent", "playbackSpeed",
+        "queueAvailable", "spectrumAvailable",
     )
 
     private val SNAPSHOT_TYPES: Array<OpenType<*>> = arrayOf(
@@ -494,6 +506,7 @@ internal object AmllExternalPlayback {
         SimpleType.STRING, SimpleType.STRING, SimpleType.STRING, SimpleType.STRING, SimpleType.STRING,
         SimpleType.LONG, SimpleType.LONG, SimpleType.LONG, SimpleType.BOOLEAN,
         SimpleType.LONG, SimpleType.LONG, SimpleType.INTEGER, SimpleType.DOUBLE,
+        SimpleType.BOOLEAN, SimpleType.BOOLEAN,
     )
 
     private val snapshotType: CompositeType by lazy {
@@ -539,7 +552,7 @@ internal object AmllExternalPlayback {
             // ④进度：经 reportProgress 采样的真实值；无宿主样本时降级占位（可解析不崩溃）。
             lastProgressMs,                 // positionMs
             lastProgressAtNanos.takeIf { it > 0 } ?: System.nanoTime(),  // sampledAtNanos
-            playingByProgress(),            // playing（两次采样位置推进判定）
+            effectivePlaying(),             // playing（优先直读宿主真实播放态，不可得时回退位置推进判定）
             track?.activatedAtNanos ?: 0L,  // activatedAtNanos
             // updatedAtNanos 改为「采样时打点」：读快照现取会让 15s 过期判定永不触发，
             // 停止采样后（播本地文件等）外部源会卡死在上一首（真机缺陷，第 ⑥ 项同步修）。
@@ -548,6 +561,8 @@ internal object AmllExternalPlayback {
             // 失败降级 100（R22：中文日志一次性诊断，绝不抛出拖垮 Snapshot）。
             hostVolumePercent(),            // volumePercent
             lastProgressSpeed,              // playbackSpeed（④：PlaybackController.getPlaybackSpeed 采样）
+            runCatching { TrackWatcher.snapshot().isNotEmpty() }.getOrDefault(false), // queueAvailable
+            runCatching { AmllPlayerExtensions.isSpectrumAvailable() }.getOrDefault(false), // spectrumAvailable
         )
         return CompositeDataSupport(snapshotType, SNAPSHOT_KEYS, values)
     }
@@ -569,7 +584,7 @@ internal object AmllExternalPlayback {
     private var volumeLookupFailed = false
 
     /** 读宿主音量百分比（0..100）；读不到降级 100（等于「不知道就显示满格」的旧行为）。 */
-    private fun hostVolumePercent(): Int {
+    internal fun hostVolumePercent(): Int {
         val method = appConfigMethod
         val inst = appConfigInstance
         if (method != null && inst != null) {
@@ -651,6 +666,15 @@ internal object AmllExternalPlayback {
         fun pause()
         fun previous()
         fun next()
+
+        /** 统一外部控制命令（ExternalPlayback v1 最新规范）：校验身份后按 command 分发。 */
+        fun control(sessionId: String, trackRevision: Long, uri: String, command: String, value: Long): Boolean
+
+        /** 可选队列扩展：每行 `[正整数令牌, 曲名, 歌手]`，最多 500 首。 */
+        fun queue(sessionId: String, trackRevision: Long, uri: String): Array<Array<String>>
+
+        /** 可选频谱扩展：返回 `[Integer 采样率, float[] 线性 FFT 幅值, float[] 短窗幅值]`。 */
+        fun spectrum(sessionId: String, trackRevision: Long, uri: String): Array<Any?>?
     }
 
     private class Receiver : ExternalPlaybackMBean {
@@ -658,9 +682,16 @@ internal object AmllExternalPlayback {
         override fun getSnapshot(): CompositeData = snapshotData()
         override fun getLyrics(): CompositeData? = runCatching { lyricsData() }.getOrNull()
 
+        private fun matchesIdentity(reqSessionId: String, reqTrackRevision: Long, reqUri: String): Boolean {
+            val track = current ?: return false
+            return reqSessionId == sessionId &&
+                reqTrackRevision == trackRevision.get() &&
+                reqUri == track.uri
+        }
+
         // ③播放控制：统一走「宿主控制器按名反射调用」。转发失败只记中文日志降级
         //（R22）：单测/宿主未就绪时安静返回 void，绝不能打断 AMLL 的轮询线程。
-        private fun forwardTransport(name: String) {
+        private fun forwardTransport(name: String): Boolean {
             // S1（审查）：原实现「?: return」在方法缺失时直接退出，失败日志一行不打（R22）。
             // 改为「?: false」把缺失折算成失败，统一走下方日志。
             val ok = runCatching {
@@ -676,12 +707,81 @@ internal object AmllExternalPlayback {
                 } ?: false
             }.getOrDefault(false)
             if (!ok) Diag.debug(TAG, "转发 $name 失败（忽略）：控制器未就绪或方法缺失")
+            return ok
         }
 
-        override fun play() = forwardTransport("play")
-        override fun pause() = forwardTransport("pause")
-        override fun previous() = forwardTransport("previous")
-        override fun next() = forwardTransport("next")
+        private fun syncTransportState(playing: Boolean) {
+            synchronized(this@AmllExternalPlayback) {
+                current = current?.copy(playing = playing)
+                lastProgressAtNanos = System.nanoTime()
+                stallCount = if (playing) 0 else STALL_THRESHOLD_FOR_PAUSE
+            }
+            revision.incrementAndGet()
+        }
+
+        override fun play() {
+            if (forwardTransport("play")) syncTransportState(true)
+        }
+
+        override fun pause() {
+            if (forwardTransport("pause")) syncTransportState(false)
+        }
+
+        override fun previous() {
+            forwardTransport("previous")
+        }
+
+        override fun next() {
+            forwardTransport("next")
+        }
+
+        override fun control(
+            sessionId: String,
+            trackRevision: Long,
+            uri: String,
+            command: String,
+            value: Long,
+        ): Boolean {
+            if (!matchesIdentity(sessionId, trackRevision, uri)) return false
+            return when (command) {
+                "play" -> forwardTransport("play").also { if (it) syncTransportState(true) }
+                "pause" -> forwardTransport("pause").also { if (it) syncTransportState(false) }
+                "previous" -> forwardTransport("previous")
+                "next" -> forwardTransport("next")
+                "seek" -> seekTo(uri, value)
+                "volume" -> setVolume(value.toInt())
+                "queue" -> runCatching {
+                    val idx = (value - 1L).toInt()
+                    val snap = TrackWatcher.snapshot()
+                    if (idx !in snap.indices) return false
+                    cn.spw.kugou.lite.ui.playSongsFromQueue(
+                        snap,
+                        idx,
+                        queueSource = cn.spw.kugou.lite.ui.DiscoverSession.activeQueueSource,
+                        sourceLabel = cn.spw.kugou.lite.ui.DiscoverSession.activeQueueSourceLabel,
+                        sourceAction = cn.spw.kugou.lite.ui.DiscoverSession.activeQueueSourceAction,
+                    )
+                    true
+                }.getOrDefault(false)
+                else -> false
+            }
+        }
+
+        override fun queue(sessionId: String, trackRevision: Long, uri: String): Array<Array<String>> {
+            if (!matchesIdentity(sessionId, trackRevision, uri)) return emptyArray()
+            return runCatching {
+                val snap = TrackWatcher.snapshot().take(500)
+                Array(snap.size) { i ->
+                    val s = snap[i]
+                    arrayOf((i + 1).toString(), s.title, s.singer)
+                }
+            }.getOrDefault(emptyArray())
+        }
+
+        override fun spectrum(sessionId: String, trackRevision: Long, uri: String): Array<Any?>? {
+            if (!matchesIdentity(sessionId, trackRevision, uri)) return null
+            return AmllPlayerExtensions.readSpectrumFrame()
+        }
 
         override fun setVolume(percent: Int): Boolean {
             // ②音量：转发宿主 PlaybackController.changeVolume(float 0..1)。

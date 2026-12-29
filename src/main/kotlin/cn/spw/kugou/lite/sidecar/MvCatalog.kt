@@ -16,7 +16,7 @@ data class MvSource(
     val size: Long = 0L,
 )
 
-/** 一首歌关联的一支 MV（已筛选为「可播放的官方曲库 MV」）。 */
+/** 一首歌关联的一支 MV（官方优先；仅存在用户制作/UGC 视频时 [isOfficial] 为 false）。 */
 data class MvInfo(
     /** /video/detail 用的视频 id。 */
     val videoId: String,
@@ -24,6 +24,12 @@ data class MvInfo(
     val durationSec: Int,
     /** 全部可用清晰度，按画质从高到低。至少一项。 */
     val sources: List<MvSource>,
+    /** 是否为官方曲库 MV；false 表示为用户制作/UGC 视频（播放前需弹窗确认）。 */
+    val isOfficial: Boolean = true,
+    /** 视频标题（用于 UGC 弹窗展示「用户制作的 XXX」）。 */
+    val title: String? = null,
+    /** 作者/上传者名称（可选）。 */
+    val author: String? = null,
 )
 
 /**
@@ -58,10 +64,10 @@ object MvCatalog {
         "ld" to "270P",
     )
 
-    /** 编码族 → 展示名。顺序即优先级：同档位 H.265 优先（体积更小、画质相当）。 */
+    /** 编码族 → 展示名。顺序即优先级：同档位 H.264 优先（浏览器/WebView 内置 HTML5 播放器通解，无需额外 HEVC 扩展）。 */
     private val CODECS = listOf(
-        "h265" to "H.265",
         "h264" to "H.264",
+        "h265" to "H.265",
         "mkv" to "MKV",
     )
 
@@ -161,8 +167,17 @@ object MvCatalog {
             short == 0L &&
             other == 0L
 
+        val title = text(record, "title", "video_name", "name", "mv_name")
+        val author = authorText(record)
         val info = if (!videoId.isNullOrBlank()) {
-            MvInfo(videoId = videoId, durationSec = durationSec, sources = sources)
+            MvInfo(
+                videoId = videoId,
+                durationSec = durationSec,
+                sources = sources,
+                isOfficial = official,
+                title = title,
+                author = author,
+            )
         } else {
             null
         }
@@ -218,5 +233,17 @@ object MvCatalog {
             if (!v.isNullOrBlank()) return v
         }
         return null
+    }
+
+    private fun authorText(record: Map<String, Any?>): String? {
+        val authors = record["authors"] as? List<*>
+        if (authors != null) {
+            val names = authors.mapNotNull { item ->
+                val obj = JsonLite.asObject(item) ?: return@mapNotNull null
+                text(obj, "author_name", "name", "nickname", "user_name")
+            }.filter { it.isNotBlank() }.distinct()
+            if (names.isNotEmpty()) return names.joinToString(" / ")
+        }
+        return text(record, "author_name", "singer_name", "user_name", "uploader")
     }
 }

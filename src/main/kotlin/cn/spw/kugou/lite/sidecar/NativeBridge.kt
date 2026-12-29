@@ -48,6 +48,9 @@ internal object NativeBridge {
     @Volatile
     private var prepared = false
 
+    /** 桥接层与上游 dll 是否已完成初始化。 */
+    fun isPrepared(): Boolean = prepared
+
     /**
      * 加载桥接 dll，并把上游 dll 的绝对路径传给它。
      *
@@ -137,6 +140,85 @@ internal object NativeBridge {
     /** 取走并清空当前已采集的原始交错 PCM；无数据返回空数组。 */
     fun spectrumCaptureTake(): ByteArray = if (prepared) nSpectrumCaptureTake() else ByteArray(0)
 
+    /** 进程级 WASAPI 环回（仅采集 Salt Player 自身进程树音频，不混入其它应用）。 */
+    fun processSpectrumCaptureStart(pid: Int = 0): Int =
+        if (prepared) runCatching { nProcessSpectrumCaptureStart(pid) }.getOrDefault(0) else 0
+
+    fun processSpectrumCaptureStop() {
+        if (prepared) runCatching { nProcessSpectrumCaptureStop() }
+    }
+
+    fun processSpectrumCaptureActive(): Boolean =
+        prepared && runCatching { nProcessSpectrumCaptureActive() }.getOrDefault(false)
+
+    fun processSpectrumCaptureSampleRate(): Int =
+        if (prepared) runCatching { nProcessSpectrumCaptureSampleRate() }.getOrDefault(0) else 0
+
+    fun processSpectrumCaptureChannels(): Int =
+        if (prepared) runCatching { nProcessSpectrumCaptureChannels() }.getOrDefault(0) else 0
+
+    fun processSpectrumCaptureEncoding(): Int =
+        if (prepared) runCatching { nProcessSpectrumCaptureEncoding() }.getOrDefault(0) else 0
+
+    fun processSpectrumCaptureTake(): ByteArray =
+        if (prepared) runCatching { nProcessSpectrumCaptureTake() }.getOrDefault(ByteArray(0)) else ByteArray(0)
+
+    /**
+     * C++ 离屏高速盒式模糊（O(W·H) 滑动窗口）。
+     * 旧版 DLL 无此符号或未准备就绪时返回 null，调用方自动回退 Kotlin 实现。
+     */
+    fun boxBlurArgb(pixels: IntArray, width: Int, height: Int, radius: Int, passes: Int = 2): IntArray? {
+        if (!prepared || width <= 0 || height <= 0 || pixels.size < width * height) return null
+        return runCatching { nBoxBlurArgb(pixels, width, height, radius, passes) }.getOrNull()
+    }
+
+    // ----------------------------------------- 原生内嵌 MV 播放器（Windows Media Foundation）
+
+    fun mvOpen(url: String): Long =
+        if (prepared) runCatching { nMvOpen(url) }.getOrDefault(0L) else 0L
+
+    fun mvPlay(handle: Long) {
+        if (prepared && handle != 0L) runCatching { nMvPlay(handle) }
+    }
+
+    fun mvPause(handle: Long) {
+        if (prepared && handle != 0L) runCatching { nMvPause(handle) }
+    }
+
+    fun mvSeek(handle: Long, seconds: Double) {
+        if (prepared && handle != 0L) runCatching { nMvSeek(handle, seconds) }
+    }
+
+    fun mvSetVolume(handle: Long, volume01: Double) {
+        if (prepared && handle != 0L) runCatching { nMvSetVolume(handle, volume01) }
+    }
+
+    fun mvGetState(handle: Long, outState4: DoubleArray): Boolean =
+        prepared && handle != 0L && outState4.size >= 4 &&
+            runCatching { nMvGetState(handle, outState4) }.getOrDefault(false)
+
+    fun mvPollFrame(handle: Long, outDims2: IntArray): IntArray? =
+        if (prepared && handle != 0L && outDims2.size >= 2) {
+            runCatching { nMvPollFrame(handle, outDims2) }.getOrNull()
+        } else {
+            null
+        }
+
+    /** 零分配 BGRA 帧拉取：返回 1=成功写入，0=无新帧，-1=缓冲偏小（outDims2 已更新），-2=桥接未提供该接口。 */
+    fun mvPollFrameInto(handle: Long, dstBgra: ByteArray, outDims2: IntArray): Int =
+        if (prepared && handle != 0L && outDims2.size >= 2) {
+            runCatching { nMvPollFrameInto(handle, dstBgra, outDims2) }.getOrDefault(-2)
+        } else {
+            0
+        }
+
+    fun mvClose(handle: Long) {
+        if (prepared && handle != 0L) runCatching { nMvClose(handle) }
+    }
+
+    fun mvLastError(): String =
+        if (prepared) runCatching { nMvLastError() }.getOrDefault("") else "NativeBridge 未初始化"
+
     /** 轻量 HTTP 探活，确认 tiny_http 已在监听。 */
 
     fun probe(): Boolean = try {
@@ -196,6 +278,42 @@ internal object NativeBridge {
     private external fun nSpectrumCaptureEncoding(): Int
 
     private external fun nSpectrumCaptureTake(): ByteArray
+
+    private external fun nProcessSpectrumCaptureStart(pid: Int): Int
+
+    private external fun nProcessSpectrumCaptureStop()
+
+    private external fun nProcessSpectrumCaptureActive(): Boolean
+
+    private external fun nProcessSpectrumCaptureSampleRate(): Int
+
+    private external fun nProcessSpectrumCaptureChannels(): Int
+
+    private external fun nProcessSpectrumCaptureEncoding(): Int
+
+    private external fun nProcessSpectrumCaptureTake(): ByteArray
+
+    private external fun nBoxBlurArgb(pixels: IntArray, width: Int, height: Int, radius: Int, passes: Int): IntArray?
+
+    private external fun nMvOpen(url: String): Long
+
+    private external fun nMvPlay(handle: Long)
+
+    private external fun nMvPause(handle: Long)
+
+    private external fun nMvSeek(handle: Long, seconds: Double)
+
+    private external fun nMvSetVolume(handle: Long, volume01: Double)
+
+    private external fun nMvGetState(handle: Long, outState4: DoubleArray): Boolean
+
+    private external fun nMvPollFrame(handle: Long, outDims2: IntArray): IntArray?
+
+    private external fun nMvPollFrameInto(handle: Long, dstBgra: ByteArray, outDims2: IntArray): Int
+
+    private external fun nMvClose(handle: Long)
+
+    private external fun nMvLastError(): String
 }
 
 

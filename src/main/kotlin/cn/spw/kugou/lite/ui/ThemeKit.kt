@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -257,14 +259,23 @@ fun StateHint(
     action: (@Composable () -> Unit)? = null,
 ) {
     val c = KugouTheme.colors
+    val fillHeight = LocalSaltCardFillHeight.current
     Column(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 32.dp),
+            .let { if (fillHeight) it.fillMaxHeight() else it }
+            .padding(horizontal = if (fillHeight) 18.dp else 24.dp, vertical = if (fillHeight) 16.dp else 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = if (fillHeight) {
+            Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+        } else {
+            Arrangement.spacedBy(10.dp)
+        },
     ) {
-        BasicText(text = text, style = TextStyle(color = c.muted, fontSize = 13.sp))
+        BasicText(
+            text = text,
+            style = TextStyle(color = c.muted, fontSize = 13.sp, textAlign = TextAlign.Center),
+        )
         action?.invoke()
     }
 }

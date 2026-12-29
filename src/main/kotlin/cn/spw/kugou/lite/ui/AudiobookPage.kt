@@ -1,24 +1,24 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package cn.spw.kugou.lite.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -28,30 +28,30 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.ApiExec
+import cn.spw.kugou.lite.sidecar.KugouApi
 import cn.spw.kugou.lite.sidecar.LongaudioApi
 import cn.spw.kugou.lite.sidecar.LongaudioApi.AlbumResult
 import cn.spw.kugou.lite.sidecar.LongaudioApi.LongaudioAlbum
-import cn.spw.kugou.lite.sidecar.KugouApi
 
 /**
- * 有声书（长音频）页面：首页 + 专辑详情 + 搜索结果区块（第二阶段 T-H）。
- *
- * 三个入口都是**可独立组合**的 composable，接线（Tab 枚举 / 侧栏 / 路由 / 搜索页分区）
- * 由 lead 合并时统一做，见 task-H 报告的「接入补丁清单」。
- *
- * 所有请求都走 [ApiExec.run]（阻塞 HTTP 绝不进组合期），结果写回 MutableState。
+ * 有声书（长音频）页面（Apple Music + SaltUI 通透重构）：
+ * - [AudiobookPage]：胶囊搜索入口 + `AppleSegmentedPills` 推荐画廊 + 分类玻璃筛选 + 免费听书库；
+ * - [AudiobookAlbumPage]：沉浸式氛围 Hero 头图 + 可折叠简介 + `DataTableRow` 分页章节列表；
+ * - [AudiobookSearchSection]：搜索页有声书分区。
  */
-
-/**
- * 有声书首页：分类标签筛选 + 四个推荐区块（横向卡片）+ 分类 / 免费库列表（分页）。
- *
- * @param onOpenAlbum 点击专辑时回调（通常接 PageNav 路由到 [AudiobookAlbumPage]）；
- *    不传则不响应点击，方便预览 / 测试。
- */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AudiobookPage(
     modifier: Modifier = Modifier,
@@ -59,18 +59,17 @@ fun AudiobookPage(
     onSearch: () -> Unit = {},
 ) {
     val c = KugouTheme.colors
-    // 四个推荐区块各自独立加载：一个失败不拖累其余三个
     var daily by remember { mutableStateOf(AlbumResult(emptyList())) }
     var rank by remember { mutableStateOf(AlbumResult(emptyList())) }
     var week by remember { mutableStateOf(AlbumResult(emptyList())) }
     var vip by remember { mutableStateOf(AlbumResult(emptyList())) }
     var sectionsLoading by remember { mutableStateOf(true) }
     var sectionsRetry by remember { mutableIntStateOf(0) }
+    var activeSpotlight by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(sectionsRetry) {
         sectionsLoading = true
         ApiExec.run(onResult = { res ->
-            // 四个请求在同一个后台任务里串行发：它们互不依赖，但并发射满 3 线程的池会挤占播放相关请求
             res.fold(
                 onSuccess = { four ->
                     daily = four[0]
@@ -90,7 +89,6 @@ fun AudiobookPage(
         }
     }
 
-    // 分类标签：拿不到就不显示筛选条（列表仍可用默认分类 906）
     var tags by remember { mutableStateOf(emptyList<LongaudioApi.LongaudioTag>()) }
     var tagsRetry by remember { mutableIntStateOf(0) }
     var tagsFailed by remember { mutableStateOf(false) }
@@ -101,7 +99,6 @@ fun AudiobookPage(
         }) { LongaudioApi.fetchTagList() }
     }
 
-    // 分类 / 免费库列表（分页）。切分类 = 清空重来
     var activeTag by remember { mutableIntStateOf(AUDIOBOOK_TAG_ALL) }
     var library by remember { mutableStateOf(emptyList<LongaudioAlbum>()) }
     var libraryPage by remember { mutableIntStateOf(0) }
@@ -123,16 +120,13 @@ fun AudiobookPage(
         val next = audiobookNextPage(libraryPage)
         ApiExec.run(onResult = { res ->
             val page = res.getOrNull()
-            // 失败判定同时看异常和 failed 标志（接口失败回的是 failed=true 的空页，与详情页同口径）
             if (page == null || page.failed) {
-                // 保留已加载部分，页码不前进：失败后按钮就是重试入口
                 libraryFailed = true
                 libraryError = page?.error ?: res.exceptionOrNull()?.message ?: KugouApi.lastError
                 libraryLoading = false
-                Diag.warn("audiobook", "分类 $tag 第 $next 页失败：${libraryError}")
+                Diag.warn("audiobook", "分类 $tag 第 $next 页失败：$libraryError")
                 return@run
             }
-            // 切过分类后到达的旧结果直接丢弃（tag 已变）
             if (tag != activeTag) { libraryLoading = false; return@run }
             library = mergeDistinctByKey(library, page.items) { it.id }
             libraryPage = next
@@ -143,73 +137,215 @@ fun AudiobookPage(
 
     LaunchedEffect(activeTag) { loadLibrary(reset = true) }
 
-    Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        // 搜索入口：一行可点的提示条（真正的搜索页接线见接入补丁清单）
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-                .clickable(onClick = onSearch)
-                .background(c.subtle, RoundedCornerShape(8.dp))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text3(text = "搜索有声书、评书、广播剧", color = c.muted)
-        }
+    val spotlightTabs = listOf("每日推荐", "排行榜", "每周精选", "VIP 推荐")
+    val activeResult = when (activeSpotlight) {
+        0 -> daily
+        1 -> rank
+        2 -> week
+        else -> vip
+    }
 
-        if (tags.size > 1 || tagsFailed) {
-            SaltGroupTitle("分类")
-            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                AudiobookChip("全部", activeTag == AUDIOBOOK_TAG_ALL) { activeTag = AUDIOBOOK_TAG_ALL }
-                tags.take(24).forEach { tag ->
-                    AudiobookChip(tag.name, activeTag == tag.tagId) { activeTag = tag.tagId }
-                }
-                if (tagsFailed) {
-                    Text3(
-                        text = "分类标签加载失败，点击重试",
-                        color = c.muted,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp).clickable { tagsRetry++ },
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 88.dp),
+    ) {
+        val gridCols = when {
+            maxWidth >= 920.dp -> 6
+            maxWidth >= 680.dp -> 4
+            else -> 3
+        }
+        val listCols = if (maxWidth >= 780.dp) 2 else 1
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // 1) 顶部搜索入口 + 推荐分段胶囊
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                AppleSegmentedPills(
+                    tabs = spotlightTabs,
+                    selected = activeSpotlight,
+                    onSelect = { activeSpotlight = it },
+                )
+                Spacer(Modifier.weight(1f))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(c.subtle)
+                        .border(0.8.dp, c.line.copy(alpha = 0.65f), RoundedCornerShape(17.dp))
+                        .clickable(onClick = onSearch)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    KugouIcon(GameIcons.Search, size = 14.dp, tint = c.muted)
+                    BasicText(
+                        text = "搜索有声书、评书、广播剧",
+                        style = TextStyle(color = c.muted, fontSize = 12.sp),
+                        maxLines = 1,
                     )
                 }
             }
-        }
 
-        AudiobookSection("每日推荐", daily, sectionsLoading, onRetry = { sectionsRetry++ }, onOpen = onOpenAlbum)
-        AudiobookSection("排行榜推荐", rank, sectionsLoading, onRetry = { sectionsRetry++ }, onOpen = onOpenAlbum)
-        AudiobookSection("每周推荐", week, sectionsLoading, onRetry = { sectionsRetry++ }, onOpen = onOpenAlbum)
-        AudiobookSection("VIP 推荐（仅显示无需听书会员的章节）", vip, sectionsLoading, onRetry = { sectionsRetry++ }, onOpen = onOpenAlbum)
-
-        SaltGroupTitle("免费听书库")
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                if (library.isEmpty() && !libraryFailed) {
-                    ListRow(if (libraryLoading) "正在加载…" else "暂无内容", "")
-                }
-                library.forEach { album ->
-                    AudiobookListRow(album, onClick = { onOpenAlbum(album) })
-                }
-                if (libraryFailed) {
-                    ListRow("加载失败：${libraryError ?: "网络异常"}，点击重试", "", onClick = { loadLibrary(reset = false) })
-                } else if (libraryHasMore && library.isNotEmpty()) {
-                    ListRow(if (libraryLoading) "加载中…" else "加载更多", "", onClick = {
-                        if (audiobookShouldLoadMore(libraryHasMore, libraryLoading, libraryFailed, libraryPage, AUDIOBOOK_FREE_MAX_PAGES)) {
-                            loadLibrary(reset = false)
+            // 2) 推荐精选封面画廊卡片
+            SaltCard(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        BasicText(
+                            text = if (activeSpotlight == 3) "VIP 推荐（仅展示可免费收听章节）" else spotlightTabs[activeSpotlight],
+                            style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { sectionsRetry++ }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        ) {
+                            KugouIcon(GameIcons.Refresh, size = 14.dp, tint = c.muted)
                         }
-                    })
+                    }
+
+                    when {
+                        sectionsLoading -> StateHint("正在加载有声书推荐…")
+                        activeResult.failed -> StateHint("加载失败：${activeResult.error ?: KugouApi.lastError ?: "网络异常"}") {
+                            Text3("点击重试", color = c.text, modifier = Modifier.clickable { sectionsRetry++ })
+                        }
+                        activeResult.items.isEmpty() -> StateHint("该分区暂无推荐内容")
+                        else -> {
+                            activeResult.items.take(gridCols * 2).chunked(gridCols).forEach { rowAlbums ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    rowAlbums.forEach { album ->
+                                        AudiobookGridTile(
+                                            album = album,
+                                            onClick = { onOpenAlbum(album) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    repeat(gridCols - rowAlbums.size) {
+                                        Box(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3) 分类标签筛选
+            if (tags.size > 1 || tagsFailed) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BasicText(
+                        text = "全部分类",
+                        style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.padding(start = 2.dp),
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AudiobookChip("全部", activeTag == AUDIOBOOK_TAG_ALL) { activeTag = AUDIOBOOK_TAG_ALL }
+                        tags.take(24).forEach { tag ->
+                            AudiobookChip(tag.name, activeTag == tag.tagId) { activeTag = tag.tagId }
+                        }
+                        if (tagsFailed) {
+                            BasicText(
+                                text = "分类加载失败，点击重试",
+                                style = TextStyle(color = c.danger, fontSize = 12.sp),
+                                modifier = Modifier
+                                    .clickable { tagsRetry++ }
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4) 免费听书库列表
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BasicText(
+                    text = "免费听书库",
+                    style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.padding(start = 2.dp),
+                )
+                SaltCard(Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (library.isEmpty() && !libraryFailed) {
+                            StateHint(if (libraryLoading) "正在加载听书库…" else "该分类暂无内容")
+                        } else {
+                            if (listCols == 1) {
+                                library.forEach { album ->
+                                    AudiobookListRow(album, onClick = { onOpenAlbum(album) })
+                                }
+                            } else {
+                                library.chunked(2).forEach { pair ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        pair.forEach { album ->
+                                            Box(Modifier.weight(1f)) {
+                                                AudiobookListRow(album, onClick = { onOpenAlbum(album) })
+                                            }
+                                        }
+                                        if (pair.size < 2) Box(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (libraryFailed) {
+                            AudiobookFooterPill(
+                                text = "加载失败：${libraryError ?: "网络异常"} · 点击重试",
+                                danger = true,
+                                onClick = { loadLibrary(reset = false) },
+                            )
+                        } else if (libraryHasMore && library.isNotEmpty()) {
+                            AudiobookFooterPill(
+                                text = if (libraryLoading) "正在加载更多…" else "加载更多",
+                                danger = false,
+                                enabled = !libraryLoading,
+                                onClick = {
+                                    if (audiobookShouldLoadMore(libraryHasMore, libraryLoading, libraryFailed, libraryPage, AUDIOBOOK_FREE_MAX_PAGES)) {
+                                        loadLibrary(reset = false)
+                                    }
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-
 /**
- * 听书专辑详情：封面 + 简介 + 分页章节列表。
- *
- * @param albumId 专辑 id；
- * @param albumHint 从列表带过来的信息（封面 / 名字），详情还没回来时先用它占位；
- * @param onBack 返回回调（外层页框由调用方提供，见接入补丁清单）——本页不自己套 SaltScreen，
- *    避免 SubPage 双标题栏。
+ * 听书专辑详情页（Apple Music 沉浸式 Hero 重构）：
+ * 顶部大封面 + 渐变氛围卡 + 播放全部主按钮 + 可折叠简介 + `DataTableRow` 分页章节列表。
  */
 @Composable
 fun AudiobookAlbumPage(
@@ -221,8 +357,8 @@ fun AudiobookAlbumPage(
     var detail by remember(albumId) { mutableStateOf(LongaudioApi.AlbumDetailResult.EMPTY) }
     var detailLoading by remember(albumId) { mutableStateOf(true) }
     var retry by remember(albumId) { mutableIntStateOf(0) }
+    var introExpanded by remember(albumId) { mutableStateOf(false) }
 
-    // 章节分页状态（切换专辑时整体重置）
     var audios by remember(albumId) { mutableStateOf(emptyList<LongaudioApi.LongaudioAudio>()) }
     var pagesLoaded by remember(albumId) { mutableIntStateOf(0) }
     var hasMore by remember(albumId) { mutableStateOf(true) }
@@ -244,11 +380,10 @@ fun AudiobookAlbumPage(
         ApiExec.run(onResult = { res ->
             val page = res.getOrNull()
             if (page == null || page.failed) {
-                // 失败：保留已加载章节，页码不前进；hasMore 保持真，按钮就是重试入口
                 moreFailed = true
                 moreError = page?.error ?: res.exceptionOrNull()?.message ?: KugouApi.lastError
                 loadingMore = false
-                Diag.warn("audiobook", "专辑 $id 第 $next 页章节失败：${moreError}")
+                Diag.warn("audiobook", "专辑 $id 第 $next 页章节失败：$moreError")
                 return@run
             }
             if (id != albumId) { loadingMore = false; return@run }
@@ -270,49 +405,153 @@ fun AudiobookAlbumPage(
 
     val album = detail.album ?: albumHint
     val rows = audiobookChapterRows(audios)
-    // 隐藏的付费章节数 = 已加载原始条数 - 可播放行数
     val hidden = (audios.size - rows.size).coerceAtLeast(0)
 
-    Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        // 头部：大封面 + 名字 + 作者 · 集数 + 简介
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.Top) {
-            AudiobookCover(album?.coverTemplate?.replace("{size}", "300"), album?.name, sizeDp = 140)
-            Column(Modifier.padding(start = 16.dp)) {
-                Text3(text = album?.name ?: "有声书", color = c.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val meta = audiobookAlbumMeta(album?.author ?: album?.authors?.joinToString("、"), album?.audioCount ?: 0)
-                if (meta.isNotBlank()) Text3(text = meta, color = c.muted, modifier = Modifier.padding(top = 6.dp))
-                if (detail.failed) {
-                    Text3(
-                        text = "详情加载失败，点击重试",
-                        color = c.muted,
-                        modifier = Modifier.padding(top = 6.dp).clickable { retry++ },
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 88.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 1) 沉浸式 Hero 头部卡片
+        SaltCard(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                c.accent.copy(alpha = if (c.isDark) 0.16f else 0.09f),
+                                Color.Transparent,
+                            ),
+                        ),
                     )
+                    .padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                AudiobookCover(album?.coverTemplate?.replace("{size}", "300"), album?.name, sizeDp = 152)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c.accent.copy(alpha = 0.16f))
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                    ) {
+                        BasicText(
+                            text = album?.category?.takeIf { it.isNotBlank() } ?: "有声书",
+                            style = TextStyle(color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                    BasicText(
+                        text = album?.name ?: "有声书",
+                        style = TextStyle(color = c.text, fontSize = 21.sp, fontWeight = FontWeight.Bold),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val meta = audiobookAlbumMeta(album?.author ?: album?.authors?.joinToString("、"), album?.audioCount ?: 0)
+                    if (meta.isNotBlank()) {
+                        BasicText(
+                            text = meta,
+                            style = TextStyle(color = c.muted, fontSize = 13.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(top = 4.dp),
+                    ) {
+                        AppleHeroActionButton(
+                            text = "播放全部",
+                            icon = GameIcons.Play,
+                            primary = true,
+                            enabled = rows.isNotEmpty(),
+                            onDark = c.isDark,
+                            onClick = {
+                                if (rows.isNotEmpty()) {
+                                    val label = album?.name?.takeIf { it.isNotBlank() } ?: PageNav.detailTitle.ifBlank { "有声书" }
+                                    val jump = album?.let { a -> ({ PageNav.openAudiobookAlbum(a) }) }
+                                    playSongsFromQueue(rows.map { it.song }, 0, sourceLabel = label, sourceAction = jump)
+                                }
+                            },
+                        )
+                        audiobookHiddenChapterText(hidden)?.let {
+                            BasicText(
+                                text = it,
+                                style = TextStyle(color = c.faint, fontSize = 11.sp),
+                            )
+                        }
+                    }
+                    if (detail.failed && !detailLoading) {
+                        BasicText(
+                            text = "详情加载失败，点击重试",
+                            style = TextStyle(color = c.danger, fontSize = 12.sp),
+                            modifier = Modifier.clickable { retry++ },
+                        )
+                    }
                 }
             }
         }
-        album?.intro?.let { intro ->
-            SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Text3(text = intro, color = c.muted, modifier = Modifier.padding(14.dp))
+
+        // 2) 可折叠简介卡片
+        album?.intro?.takeIf { it.isNotBlank() }?.let { intro ->
+            SaltCard(Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { introExpanded = !introExpanded }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    BasicText(
+                        text = intro,
+                        style = TextStyle(color = c.muted, fontSize = 13.sp, lineHeight = 19.sp),
+                        maxLines = if (introExpanded) Int.MAX_VALUE else 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (intro.length > 90) {
+                        BasicText(
+                            text = if (introExpanded) "收起简介" else "展开全部简介",
+                            style = TextStyle(color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
+                }
             }
         }
 
-        // 章节操作：从第 1 章起播（队列 = 过滤付费后的全部已加载章节）
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        // 3) 章节列表卡片
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            BasicText(
+                text = "章节列表",
+                style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            )
             if (rows.isNotEmpty()) {
-                Text3(
-                    text = "播放全部",
-                    color = c.text,
-                    modifier = Modifier.clickable { playSongsFromQueue(rows.map { it.song }, 0) },
+                BasicText(
+                    text = "已加载 ${rows.size} 章",
+                    style = TextStyle(color = c.muted, fontSize = 12.sp),
                 )
             }
-            audiobookHiddenChapterText(hidden)?.let { Text3(text = it, color = c.faint) }
         }
 
-        SaltGroupTitle("章节")
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        SaltCard(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+            ) {
                 if (rows.isEmpty() && !moreFailed) {
-                    ListRow(if (loadingMore) "正在加载…" else "暂无可播放章节", "")
+                    StateHint(if (loadingMore) "正在加载章节…" else "暂无可播放章节")
                 }
                 rows.forEach { row ->
                     DataTableRow(
@@ -323,28 +562,37 @@ fun AudiobookAlbumPage(
                         album = null,
                         duration = row.song.durationText,
                         showAlbum = false,
-                        onRowClick = { playSongsFromQueue(rows.map { it.song }, rows.indexOf(row)) },
+                        onRowClick = {
+                            val label = album?.name?.takeIf { it.isNotBlank() } ?: PageNav.detailTitle.ifBlank { "有声书" }
+                            val jump = album?.let { a -> ({ PageNav.openAudiobookAlbum(a) }) }
+                            playSongsFromQueue(rows.map { it.song }, rows.indexOf(row), sourceLabel = label, sourceAction = jump)
+                        },
                     )
                 }
                 if (moreFailed) {
-                    ListRow("加载失败：${moreError ?: "网络异常"}，点击重试", "", onClick = { loadPage(reset = false) })
-                } else if (hasMore) {
-                    ListRow(if (loadingMore) "加载中…" else "加载更多", "", onClick = {
-                        if (audiobookShouldLoadMore(hasMore, loadingMore, moreFailed, pagesLoaded)) loadPage(reset = false)
-                    })
+                    AudiobookFooterPill(
+                        text = "加载失败：${moreError ?: "网络异常"} · 点击重试",
+                        danger = true,
+                        onClick = { loadPage(reset = false) },
+                    )
+                } else if (hasMore && rows.isNotEmpty()) {
+                    AudiobookFooterPill(
+                        text = if (loadingMore) "正在加载更多章节…" else "加载更多章节",
+                        danger = false,
+                        enabled = !loadingMore,
+                        onClick = {
+                            if (audiobookShouldLoadMore(hasMore, loadingMore, moreFailed, pagesLoaded)) {
+                                loadPage(reset = false)
+                            }
+                        },
+                    )
                 }
             }
         }
     }
 }
 
-/**
- * 搜索页「有声书」分区：按关键词搜听书专辑。
- *
- * @param keyword 搜索词；空白时不发请求（显示空态）
- * @param active 该分区当前是否可见：不可见时不发请求（懒加载，与搜索页其它 Tab 同口径）
- * @param requestKey 搜索页每次发起搜索时自增的令牌，用来区分「同一个词再搜一次」
- */
+/** 搜索页「有声书」分区。 */
 @Composable
 fun AudiobookSearchSection(
     keyword: String,
@@ -353,7 +601,6 @@ fun AudiobookSearchSection(
     requestKey: Int = 0,
     onOpenAlbum: (LongaudioAlbum) -> Unit = {},
 ) {
-    val c = KugouTheme.colors
     var result by remember { mutableStateOf<AlbumResult?>(null) }
     var loading by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
@@ -363,23 +610,32 @@ fun AudiobookSearchSection(
         loading = true
         val kw = keyword
         ApiExec.run(onResult = { res ->
-            // 先发后到：词已经变了就丢弃
             if (kw != keyword) { loading = false; return@run }
             result = res.getOrNull() ?: AlbumResult(emptyList(), failed = true, error = res.exceptionOrNull()?.message)
             loading = false
         }) { LongaudioApi.search(kw) }
     }
 
-    Column(modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-        SaltGroupTitle("有声书")
-        SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+    ) {
+        SaltCard(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 val r = result
                 when {
-                    loading -> ListRow("正在搜索…", "")
-                    r == null -> ListRow("输入关键词搜索有声书", "")
-                    r.failed -> ListRow("搜索失败：${r.error ?: KugouApi.lastError ?: "网络异常"}，点击重试", "", onClick = { retry++ })
-                    r.items.isEmpty() -> ListRow("没有找到相关的有声书", "")
+                    loading -> StateHint("正在搜索有声书…")
+                    r == null -> StateHint("输入关键词搜索有声书")
+                    r.failed -> StateHint("搜索失败：${r.error ?: KugouApi.lastError ?: "网络异常"}") {
+                        Text3("点击重试", color = KugouTheme.colors.text, modifier = Modifier.clickable { retry++ })
+                    }
+                    r.items.isEmpty() -> StateHint("没有找到相关的有声书")
                     else -> r.items.forEach { album -> AudiobookListRow(album, onClick = { onOpenAlbum(album) }) }
                 }
             }
@@ -387,71 +643,95 @@ fun AudiobookSearchSection(
     }
 }
 
-/** 推荐区块：标题 + 横向滚动的专辑卡片；空则整块折叠，失败给一行可点重试。 */
 @Composable
-private fun AudiobookSection(
-    title: String,
-    result: AlbumResult,
-    loading: Boolean,
-    onRetry: () -> Unit,
-    onOpen: (LongaudioAlbum) -> Unit,
+private fun AudiobookGridTile(
+    album: LongaudioAlbum,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val c = KugouTheme.colors
-    when {
-        loading -> Unit
-        result.failed -> {
-            SaltGroupTitle(title)
-            SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                ListRow("加载失败：${result.error ?: KugouApi.lastError ?: "网络异常"}，点击重试", "", onClick = onRetry)
-            }
-        }
-        result.items.isEmpty() -> Unit // 折叠，不占高度
-        else -> {
-            SaltGroupTitle(title)
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                result.items.take(20).forEach { album ->
-                    Column(
-                        Modifier.width(128.dp).clickable { onOpen(album) }.padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        AudiobookCover(album.coverTemplate?.replace("{size}", "300"), album.name, sizeDp = 128)
-                        Text3(text = album.name, color = c.text, modifier = Modifier.padding(top = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text3(text = album.author.orEmpty(), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
+    var hovered by remember { mutableStateOf(false) }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (hovered) c.hover else Color.Transparent)
+            .clickable(onClick = onClick)
+            .onPointerEvent(PointerEventType.Enter) { hovered = true }
+            .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            .padding(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        AudiobookCover(album.coverTemplate?.replace("{size}", "300"), album.name, sizeDp = 104)
+        BasicText(
+            text = album.name,
+            style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 7.dp),
+        )
+        val sub = album.author?.takeIf { it.isNotBlank() }
+            ?: if (album.audioCount > 0) "${album.audioCount} 集" else ""
+        if (sub.isNotBlank()) {
+            BasicText(
+                text = sub,
+                style = TextStyle(color = c.muted, fontSize = 11.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
     }
 }
 
-/** 专辑列表行：小封面 + 名字 + 作者 · 集数。 */
 @Composable
 private fun AudiobookListRow(album: LongaudioAlbum, onClick: () -> Unit) {
     val c = KugouTheme.colors
+    var hovered by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (hovered) c.hover else Color.Transparent)
+            .clickable(onClick = onClick)
+            .onPointerEvent(PointerEventType.Enter) { hovered = true }
+            .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        AudiobookCover(album.coverTemplate?.replace("{size}", "120"), album.name, sizeDp = 56)
+        AudiobookCover(album.coverTemplate?.replace("{size}", "120"), album.name, sizeDp = 54)
         Column(Modifier.weight(1f)) {
-            Text3(text = album.name, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BasicText(
+                text = album.name,
+                style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             val meta = audiobookAlbumMeta(album.author ?: album.authors.joinToString("、"), album.audioCount)
-            if (meta.isNotBlank()) Text3(text = meta, color = c.muted, modifier = Modifier.padding(top = 2.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (meta.isNotBlank()) {
+                BasicText(
+                    text = meta,
+                    style = TextStyle(color = c.muted, fontSize = 12.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 3.dp),
+                )
+            }
         }
+        KugouIcon(GameIcons.ChevronRight, size = 14.dp, tint = c.faint)
     }
 }
 
-/** 方形封面；加载中 / 失败显示音符占位（与 AlbumPage.AlbumCover 同款）。 */
 @Composable
 private fun AudiobookCover(url: String?, label: String?, sizeDp: Int) {
     val bitmap = rememberCover(url, label = label)
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(10.dp)
     Box(
-        Modifier.size(sizeDp.dp).background(KugouTheme.colors.coverPlaceholder, shape),
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(shape)
+            .background(KugouTheme.colors.coverPlaceholder)
+            .border(0.6.dp, KugouTheme.colors.line.copy(alpha = 0.5f), shape),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
@@ -462,22 +742,73 @@ private fun AudiobookCover(url: String?, label: String?, sizeDp: Int) {
                 modifier = Modifier.size(sizeDp.dp).clip(shape),
             )
         } else {
-            Text3("♪", color = KugouTheme.colors.faint)
+            KugouIcon(GameIcons.Audiobook, size = (sizeDp / 3).coerceIn(18, 36).dp, tint = KugouTheme.colors.faint)
         }
     }
 }
 
-/** 可点的分类 chip（选中底色 / 未选中浅底）。 */
 @Composable
 private fun AudiobookChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val c = KugouTheme.colors
-    Text3(
-        text = label,
-        color = if (selected) c.text else c.muted,
+    val shape = RoundedCornerShape(999.dp)
+    Box(
         modifier = Modifier
-            .padding(end = 8.dp, bottom = 8.dp)
-            .background(if (selected) c.selectedBackground else c.subtle, RoundedCornerShape(999.dp))
+            .clip(shape)
+            .background(if (selected) c.accent.copy(alpha = 0.18f) else c.subtle)
+            .border(
+                width = 0.8.dp,
+                color = if (selected) c.accent.copy(alpha = 0.45f) else c.line.copy(alpha = 0.55f),
+                shape = shape,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 5.dp),
-    )
+    ) {
+        BasicText(
+            text = label,
+            style = TextStyle(
+                color = if (selected) c.accent else c.muted,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun AudiobookFooterPill(
+    text: String,
+    danger: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val c = KugouTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (danger) c.danger.copy(alpha = 0.14f) else c.subtle)
+                .border(
+                    width = 0.8.dp,
+                    color = if (danger) c.danger.copy(alpha = 0.35f) else c.line.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(999.dp),
+                )
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+        ) {
+            BasicText(
+                text = text,
+                style = TextStyle(
+                    color = if (danger) c.danger else c.text,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+            )
+        }
+    }
 }

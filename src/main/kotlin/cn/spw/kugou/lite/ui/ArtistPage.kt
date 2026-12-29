@@ -1,15 +1,38 @@
 package cn.spw.kugou.lite.ui
 
 import java.util.Locale
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,7 +94,8 @@ fun ArtistPage() {
     // 首屏状态：只表示「第一页」的加载结果（Idle/Loading/Failure/Success）
     val hotState = rememberAsyncState<KugouApi.ArtistSongPage>()
     val albumState = rememberAsyncState<ExploreApi.AlbumPage>()
-    var tab by remember { mutableStateOf(0) }
+    var tab by remember(artistId) { mutableStateOf(0) }
+    var searchQuery by remember(artistId) { mutableStateOf("") }
     var following by remember { mutableStateOf(false) }
     var followBusy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -138,9 +162,9 @@ fun ArtistPage() {
         // 发请求前清掉上一轮的失败提示（重试入口就是那条提示，见 artistMoreFailedHint）：
         // 否则重试成功后页脚还写着「后续加载失败」。
         hotLoadError = null
-        ApiExec.run(onResult = { res ->
+        ApiExec.runScoped(scope = "page:artist", onResult = { res ->
             // 页面已经切到别的歌手：这批结果作废，不能写进新歌手的列表
-            if (PageNav.artistId != artistId) return@run
+            if (PageNav.artistId != artistId) return@runScoped
             val page = res.getOrNull()
             if (res.isFailure || page == null || page.failed) {
                 // 失败**保留已加载部分**（R22）：只记诊断 + 一条轻提示，不清空列表
@@ -154,7 +178,7 @@ fun ArtistPage() {
                 hotHasMore = detailPageAfterFailedMore(pageBeforeRequest = next - 1).hasMore
                 hotLoadingMore = false
                 Diag.warn("[artist] 热门歌曲第 $next 页失败，保留已加载 ${hotSongs.size} 首：$msg")
-                return@run
+                return@runScoped
             }
             hotPage = next
             // 总数只有首页可信（与 DetailPage 的教训一致：后续页的 total 常被服务端
@@ -201,8 +225,8 @@ fun ArtistPage() {
         albumLoadingMore = true
         // 同上：发请求前清掉上一轮的失败提示
         albumLoadError = null
-        ApiExec.run(onResult = { res ->
-            if (PageNav.artistId != artistId) return@run
+        ApiExec.runScoped(scope = "page:artist", onResult = { res ->
+            if (PageNav.artistId != artistId) return@runScoped
             val page = res.getOrNull()
             // page.failed：接口失败回的是 failed=true 的空页，不是「这一页到底」（AlbumPage 2026-12-13 起带该标记）
             if (res.isFailure || page == null || page.failed) {
@@ -212,7 +236,7 @@ fun ArtistPage() {
                 albumHasMore = detailPageAfterFailedMore(pageBeforeRequest = next - 1).hasMore
                 albumLoadingMore = false
                 Diag.warn("[artist] 专辑第 $next 页失败，保留已加载 ${albumItems.size} 张：$msg")
-                return@run
+                return@runScoped
             }
             albumPage = next
             if (albumTotal <= 0 && page.total > 0) albumTotal = page.total
@@ -303,56 +327,241 @@ fun ArtistPage() {
     // 整个插件页而不是弹栈（整分支审查 Critical）。
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val showAlbum = maxWidth.value >= TABLE_ALBUM_MIN_WIDTH_DP
-        Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
-                PageHero(coverUrl = detail?.avatarUrl?.replace("{size}", "240"), title = name, meta = meta) {
-                    HeroChip(if (following) "已关注" else "＋ 关注") {
-                        if (followBusy) return@HeroChip
-                        // 未登录：明确提示，不发请求、不改状态（避免静默回滚）
-                        if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
-                            notice = "关注需要先登录（设置 → 登录）"
-                            return@HeroChip
-                        }
-                        followBusy = true
-                        val target = !following
-                        following = target // 乐观翻转
-                        FollowStore.setFollowing(artistId, target) // 本地记住（R3）
-                        ApiExec.run(onResult = { res ->
-                            val ok = res.getOrDefault(false)
-                            if (!ok) {
-                                following = !target
-                                FollowStore.setFollowing(artistId, !target)
-                                notice = "关注操作失败，请稍后重试"
-                                Diag.warn("[artist] 关注操作失败，已回滚")
-                            }
-                            followBusy = false
-                        }) {
-                            if (target) ExploreApi.follow(artistId) else ExploreApi.unfollow(artistId)
-                        }
-                    }
-                    // 「播放热门」用**累计**列表：用户看到的全部就是能播的全部
-                    val hot = hotSongs.ifEmpty { (hotState.value as? Async.Success)?.value?.songs.orEmpty() }
-                    if (hot.isNotEmpty()) {
-                        HeroChip("▶ 播放热门") { playSongsFromQueue(hot, 0) }
-                    }
-                }
+        val isTwoCol = maxWidth >= 520.dp
+        val inlineSearchBar = maxWidth >= 540.dp
+        val albumCols = if (maxWidth >= 740.dp) 4 else 3
+        val c = KugouTheme.colors
+        val avatarUrl = detail?.avatarUrl?.replace("{size}", "480")
+        val heroImages = rememberRecognizeCardImages(avatarUrl)
+        val hot = hotSongs.ifEmpty { (hotState.value as? Async.Success)?.value?.songs.orEmpty() }
+        val albums = albumItems.ifEmpty { (albumState.value as? Async.Success)?.value?.items.orEmpty() }
 
-                notice?.let {
-                    Text3(
-                        text = it,
-                        color = KugouTheme.colors.muted,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        Column(Modifier.fillMaxWidth().padding(bottom = 88.dp)) {
+            // Apple Music 风格紧凑艺人 Hero 横幅（196dp，通透暗幕，贴合宿主毛玻璃）
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .height(196.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.White.copy(alpha = 0.05f))
+                    .border(1.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(18.dp)),
+            ) {
+                if (heroImages != null) {
+                    Image(
+                        bitmap = heroImages.blurred,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
-
-                SlidingTabBar(
-                    tabs = listOf("热门歌曲", "专辑", "信息"),
-                    selected = tab,
-                    onSelect = { tab = it },
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color.Black.copy(alpha = if (heroImages != null) 0.18f else 0.04f),
+                                0.55f to Color.Black.copy(alpha = if (heroImages != null) 0.42f else 0.08f),
+                                1f to Color.Black.copy(alpha = if (heroImages != null) 0.68f else 0.16f),
+                            ),
+                        ),
                 )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(96.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(2.dp, Color.White.copy(alpha = 0.30f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (heroImages != null) {
+                            Image(
+                                bitmap = heroImages.sharp,
+                                contentDescription = name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            KugouIcon(GameIcons.User, size = 38.dp, tint = c.muted)
+                        }
+                    }
 
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BasicText(
+                            text = name,
+                            style = TextStyle(
+                                color = if (heroImages != null) Color.White else c.text,
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.Bold,
+                                lineHeight = 32.sp,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        BasicText(
+                            text = meta,
+                            style = TextStyle(
+                                color = if (heroImages != null) Color.White.copy(alpha = 0.78f) else c.muted,
+                                fontSize = 13.sp,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            modifier = Modifier.padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AppleHeroActionButton(
+                                text = "播放热门",
+                                icon = GameIcons.Play,
+                                primary = true,
+                                enabled = hot.isNotEmpty(),
+                                onDark = heroImages != null,
+                                onClick = {
+                                    if (hot.isNotEmpty()) {
+                                        val jump = if (artistId.isNotBlank()) ({ PageNav.openArtist(artistId, name) }) else null
+                                        playSongsFromQueue(hot, 0, sourceLabel = name, sourceAction = jump)
+                                    }
+                                },
+                            )
+                            AppleHeroActionButton(
+                                text = "随机",
+                                icon = GameIcons.Sort,
+                                primary = false,
+                                enabled = hot.isNotEmpty(),
+                                onDark = heroImages != null,
+                                onClick = {
+                                    if (hot.isNotEmpty()) {
+                                        val jump = if (artistId.isNotBlank()) ({ PageNav.openArtist(artistId, name) }) else null
+                                        playSongsFromQueue(hot.shuffled(), 0, sourceLabel = name, sourceAction = jump)
+                                    }
+                                },
+                            )
+                            ArtistFollowPill(
+                                following = following,
+                                onDark = heroImages != null,
+                                onClick = {
+                                    if (followBusy) return@ArtistFollowPill
+                                    if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+                                        notice = "关注需要先登录（设置 → 登录）"
+                                        return@ArtistFollowPill
+                                    }
+                                    followBusy = true
+                                    val target = !following
+                                    following = target
+                                    FollowStore.setFollowing(artistId, target)
+                                    ApiExec.runInteractive(scope = "user:follow", onResult = { res ->
+                                        val ok = res.getOrDefault(false)
+                                        if (!ok) {
+                                            following = !target
+                                            FollowStore.setFollowing(artistId, !target)
+                                            notice = "关注操作失败，请稍后重试"
+                                            Diag.warn("[artist] 关注操作失败，已回滚")
+                                        }
+                                        followBusy = false
+                                    }) {
+                                        if (target) ExploreApi.follow(artistId) else ExploreApi.unfollow(artistId)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            notice?.let {
+                Text3(
+                    text = it,
+                    color = c.muted,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+            }
+
+            // 分段胶囊切换栏 + 歌手旗下歌曲/专辑实时搜索框
+            if (inlineSearchBar) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AppleSegmentedPills(
+                        tabs = listOf("精选", "歌曲", "专辑", "关于"),
+                        selected = tab,
+                        onSelect = { tab = it },
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    AppleInlineSearchBox(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        placeholder = "搜索歌曲或专辑",
+                        modifier = Modifier.widthIn(min = 160.dp, max = 230.dp).weight(1f, fill = false),
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AppleSegmentedPills(
+                        tabs = listOf("精选", "歌曲", "专辑", "关于"),
+                        selected = tab,
+                        onSelect = { tab = it },
+                    )
+                    AppleInlineSearchBox(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        placeholder = "搜索歌手旗下的歌曲或专辑",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            val artistSourceJump: (() -> Unit)? = if (artistId.isNotBlank()) {
+                { PageNav.openArtist(artistId, name) }
+            } else null
+            val q = searchQuery.trim()
+            if (q.isNotEmpty()) {
+                ArtistSearchResults(
+                    query = q,
+                    songs = hot,
+                    albums = albums,
+                    albumCols = albumCols,
+                    showAlbum = showAlbum,
+                    stillLoading = hotLoadingMore || albumLoadingMore,
+                    sourceLabel = name,
+                    sourceAction = artistSourceJump,
+                )
+            } else {
                 when (tab) {
-                    0 -> HotSongs(
-                        // failed=true 的空页还原成失败态：否则会显示「该歌手暂无歌曲」
+                    0 -> ArtistOverview(
+                        detail = detail,
+                        hotSongs = hot,
+                        hotState = artistSectionState(hotState.value) { it.failed },
+                        albums = albums,
+                        albumState = artistSectionState(albumState.value) { it.failed },
+                        isTwoCol = isTwoCol,
+                        albumCols = albumCols,
+                        onSeeAllSongs = { tab = 1 },
+                        onSeeAllAlbums = { tab = 2 },
+                        onSeeAbout = { tab = 3 },
+                        onRetryFirst = { firstScreenRetry++ },
+                        sourceLabel = name,
+                        sourceAction = artistSourceJump,
+                    )
+                    1 -> HotSongs(
                         state = artistSectionState(hotState.value) { it.failed },
                         songs = hotSongs,
                         hasMore = hotHasMore,
@@ -361,14 +570,15 @@ fun ArtistPage() {
                         capped = hotCapped,
                         loadError = hotLoadError,
                         showAlbum = showAlbum,
-                        // 续拉失败的页脚就是重试入口（失败不算翻过，请求的还是刚才那一页）
                         onRetry = { requestNextHotPage() },
                         onRetryFirst = { firstScreenRetry++ },
+                        sourceLabel = name,
+                        sourceAction = artistSourceJump,
                     )
-                    1 -> Albums(
-                        // 同热门歌曲：failed=true 的空页还原成失败态，否则会显示「该歌手暂无专辑」
+                    2 -> Albums(
                         state = artistSectionState(albumState.value) { it.failed },
                         items = albumItems,
+                        columns = albumCols,
                         hasMore = albumHasMore,
                         loadingMore = albumLoadingMore,
                         remaining = artistRemainingHint(albumItems.size, albumTotal.takeIf { it > 0 }),
@@ -379,12 +589,587 @@ fun ArtistPage() {
                     )
                     else -> Info(detail)
                 }
+            }
         }
     }
 }
 
-/** 歌手页专辑网格列数（内容区宽度稳定，固定三列）。 */
-private const val ARTIST_GRID_COLUMNS = 3
+/** 干净的文本胶囊关注按钮（替代容易误解的点赞大拇指图标）。 */
+@Composable
+private fun ArtistFollowPill(
+    following: Boolean,
+    onDark: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = KugouTheme.colors
+    val bg = when {
+        following -> c.accent.copy(alpha = 0.22f)
+        onDark -> Color.White.copy(alpha = 0.14f)
+        else -> Color.White.copy(alpha = 0.08f)
+    }
+    val border = when {
+        following -> c.accent.copy(alpha = 0.55f)
+        onDark -> Color.White.copy(alpha = 0.22f)
+        else -> Color.White.copy(alpha = 0.12f)
+    }
+    val fg = when {
+        following -> if (onDark) Color.White else c.accent
+        onDark -> Color.White
+        else -> c.text
+    }
+    Box(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(17.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            text = if (following) "✓ 已关注" else "+ 关注",
+            style = TextStyle(color = fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+        )
+    }
+}
+
+/** Apple Music / macOS 风格分段胶囊切换栏（供歌手页及其他重构页面复用）。 */
+@Composable
+internal fun AppleSegmentedPills(
+    tabs: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = KugouTheme.colors
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(11.dp))
+            .background(Color.White.copy(alpha = 0.06f))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(11.dp))
+            .horizontalScroll(rememberScrollState())
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        tabs.forEachIndexed { idx, label ->
+            val active = idx == selected
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (active) Color.White.copy(alpha = 0.15f) else Color.Transparent)
+                    .clickable { onSelect(idx) }
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(
+                    text = label,
+                    style = TextStyle(
+                        color = if (active) c.text else c.muted,
+                        fontSize = 13.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** 通用 Apple 风格内联胶囊搜索框（供歌手页、专辑页、歌单页复用）。 */
+@Composable
+internal fun AppleInlineSearchBox(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    val c = KugouTheme.colors
+    Row(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .background(Color.White.copy(alpha = 0.06f))
+            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(17.dp))
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        KugouIcon(GameIcons.Search, size = 14.dp, tint = c.muted)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (query.isEmpty()) {
+                BasicText(
+                    text = placeholder,
+                    style = TextStyle(color = c.faint, fontSize = 12.5.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = TextStyle(color = c.text, fontSize = 12.5.sp),
+                cursorBrush = SolidColor(c.accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (query.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .clickable { onQueryChange("") },
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(
+                    text = "×",
+                    style = TextStyle(color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                )
+            }
+        }
+    }
+}
+
+/** 歌手页内联搜索结果（实时匹配旗下已加载的歌曲与专辑）。 */
+@Composable
+private fun ArtistSearchResults(
+    query: String,
+    songs: List<Song>,
+    albums: List<AlbumBrief>,
+    albumCols: Int,
+    showAlbum: Boolean,
+    stillLoading: Boolean,
+    sourceLabel: String? = null,
+    sourceAction: (() -> Unit)? = null,
+) {
+    val c = KugouTheme.colors
+    val q = query.lowercase(Locale.ROOT)
+    val matchedSongs = remember(q, songs) {
+        songs.filter { s ->
+            s.title.lowercase(Locale.ROOT).contains(q) ||
+                s.singer.lowercase(Locale.ROOT).contains(q) ||
+                (s.albumName?.lowercase(Locale.ROOT)?.contains(q) == true)
+        }
+    }
+    val matchedAlbums = remember(q, albums) {
+        albums.filter { al ->
+            al.name.lowercase(Locale.ROOT).contains(q) ||
+                al.artist.lowercase(Locale.ROOT).contains(q)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BasicText(
+                text = "搜索「$query」：${matchedSongs.size} 首歌曲 · ${matchedAlbums.size} 张专辑",
+                style = TextStyle(color = c.muted, fontSize = 12.5.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (stillLoading) {
+                BasicText(
+                    text = "仍在加载更多…",
+                    style = TextStyle(color = c.faint, fontSize = 11.5.sp),
+                )
+            }
+        }
+
+        if (matchedSongs.isEmpty() && matchedAlbums.isEmpty()) {
+            SaltCard(Modifier.fillMaxWidth()) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 28.dp)) {
+                    Text3(
+                        text = if (stillLoading) "暂未匹配到「$query」，正在继续拉取该歌手更多作品…" else "未在已加载的作品中找到与「$query」匹配的歌曲或专辑",
+                        color = c.muted,
+                    )
+                }
+            }
+            return
+        }
+
+        if (matchedSongs.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BasicText(
+                    text = "匹配歌曲（${matchedSongs.size}）",
+                    style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    matchedSongs.forEachIndexed { index, song ->
+                        DataTableRow(
+                            index = String.format(Locale.ROOT, "%02d", index + 1),
+                            coverUrl = song.coverUrl(120),
+                            title = song.title,
+                            subtitle = song.singer,
+                            album = song.albumName,
+                            duration = song.durationText,
+                            showAlbum = showAlbum,
+                            onRowClick = { playSongsFromQueue(matchedSongs, index, sourceLabel = sourceLabel, sourceAction = sourceAction) },
+                            onMv = { requestMv(song) },
+                            cells = DataTableCells(
+                                onAlbum = if (song.albumId.isNotBlank()) {
+                                    { PageNav.openAlbum(song.albumId, song.albumName ?: "专辑") }
+                                } else null,
+                            ),
+                            favorite = song,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (matchedAlbums.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BasicText(
+                    text = "匹配专辑（${matchedAlbums.size}）",
+                    style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+                SaltCard(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        gridRows(matchedAlbums, albumCols).forEach { row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { al ->
+                                    CoverGridCard(
+                                        coverUrl = al.coverAt(300),
+                                        title = al.name,
+                                        subtitle = al.artist,
+                                        modifier = Modifier.weight(1f),
+                                    ) { PageNav.openAlbum(al.id, al.name) }
+                                }
+                                repeat(albumCols - row.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Apple Music 风格「精选」总览页：热门单曲 2×4 置顶 → 焦点双栏（代表专辑 + 艺人速览）→ 专辑画廊。 */
+@Composable
+private fun ArtistOverview(
+    detail: ExploreApi.ArtistDetail?,
+    hotSongs: List<Song>,
+    hotState: Async<KugouApi.ArtistSongPage>,
+    albums: List<AlbumBrief>,
+    albumState: Async<ExploreApi.AlbumPage>,
+    isTwoCol: Boolean,
+    albumCols: Int,
+    onSeeAllSongs: () -> Unit,
+    onSeeAllAlbums: () -> Unit,
+    onSeeAbout: () -> Unit,
+    onRetryFirst: () -> Unit,
+    sourceLabel: String? = null,
+    sourceAction: (() -> Unit)? = null,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        // 1) 热门歌曲置顶：Apple Music 经典 2 列 × 4 行，统一收在原生通透 SaltCard 内
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppleSectionHeader(
+                title = "热门歌曲",
+                actionLabel = if (hotSongs.size > 8) "全部 ${hotSongs.size} 首" else "查看全部",
+                onAction = onSeeAllSongs,
+            )
+            when (hotState) {
+                is Async.Idle, is Async.Loading -> ArtistStatusInline("正在加载热门歌曲…")
+                is Async.Failure -> ArtistStatusInline("加载失败：${hotState.message}（点击重试）", onClick = onRetryFirst)
+                is Async.Success -> {
+                    if (hotSongs.isEmpty()) {
+                        ArtistStatusInline("该歌手暂无歌曲")
+                    } else {
+                        val preview = hotSongs.take(8)
+                        val cols = if (isTwoCol) 2 else 1
+                        SaltCard(Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                gridRows(preview, cols).forEachIndexed { rowIdx, row ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        row.forEachIndexed { colIdx, song ->
+                                            val realIdx = rowIdx * cols + colIdx
+                                            AppleCompactSongTile(
+                                                song = song,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = { playSongsFromQueue(hotSongs, realIdx, sourceLabel = sourceLabel, sourceAction = sourceAction) },
+                                            )
+                                        }
+                                        repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 代表专辑 + 艺人速览（原生通透 SaltCard，默认窗宽即可双栏并排）
+        val latestAlbum = albums.firstOrNull()
+        if (latestAlbum != null || detail != null) {
+            if (isTwoCol && latestAlbum != null && detail != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    FeaturedAlbumCard(latestAlbum, Modifier.weight(1.05f))
+                    ArtistBioQuickCard(detail, onSeeAbout, Modifier.weight(1f))
+                }
+            } else {
+                if (latestAlbum != null) FeaturedAlbumCard(latestAlbum, Modifier.fillMaxWidth())
+                if (detail != null) ArtistBioQuickCard(detail, onSeeAbout, Modifier.fillMaxWidth())
+            }
+        }
+
+        // 3) 精选专辑画廊（最多 2 行）
+        if (albums.isNotEmpty() || albumState is Async.Failure) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppleSectionHeader(
+                    title = "专辑",
+                    actionLabel = if (albums.size > albumCols * 2) "全部 ${albums.size} 张" else "查看全部",
+                    onAction = onSeeAllAlbums,
+                )
+                if (albumState is Async.Failure) {
+                    ArtistStatusInline("专辑加载失败：${albumState.message}（点击重试）", onClick = onRetryFirst)
+                } else {
+                    val previewAlbums = albums.take(albumCols * 2)
+                    SaltCard(Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            gridRows(previewAlbums, albumCols).forEach { row ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    row.forEach { al ->
+                                        CoverGridCard(
+                                            coverUrl = al.coverAt(300),
+                                            title = al.name,
+                                            subtitle = al.artist,
+                                            modifier = Modifier.weight(1f),
+                                        ) { PageNav.openAlbum(al.id, al.name) }
+                                    }
+                                    repeat(albumCols - row.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppleSectionHeader(title: String, actionLabel: String, onAction: () -> Unit) {
+    val c = KugouTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        BasicText(
+            text = title,
+            style = TextStyle(color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold),
+        )
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onAction)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            BasicText(
+                text = actionLabel,
+                style = TextStyle(color = c.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+            )
+            KugouIcon(GameIcons.ChevronRight, size = 14.dp, tint = c.accent)
+        }
+    }
+}
+
+@Composable
+private fun FeaturedAlbumCard(album: AlbumBrief, modifier: Modifier = Modifier) {
+    val c = KugouTheme.colors
+    val bmp = rememberCover(album.coverAt(300), label = album.name)
+    SaltCard(modifier = modifier.height(124.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable { PageNav.openAlbum(album.id, album.name) }
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(96.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.06f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = album.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    KugouIcon(GameIcons.Music, size = 26.dp, tint = c.faint)
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                BasicText(
+                    text = "代表专辑",
+                    style = TextStyle(color = c.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                )
+                BasicText(
+                    text = album.name,
+                    style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                BasicText(
+                    text = album.artist,
+                    style = TextStyle(color = c.muted, fontSize = 12.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArtistBioQuickCard(
+    detail: ExploreApi.ArtistDetail,
+    onSeeAbout: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = KugouTheme.colors
+    SaltCard(modifier = modifier.height(124.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(onClick = onSeeAbout)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    text = "关于艺人",
+                    style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+                )
+                BasicText(
+                    text = "${detail.songCount} 首 · ${fansText(detail.fansNums)} 粉",
+                    style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                    maxLines = 1,
+                )
+            }
+            BasicText(
+                text = detail.intro?.takeIf { it.isNotBlank() } ?: "暂无艺人简介，点击查看详细统计数据。",
+                style = TextStyle(color = c.muted, fontSize = 12.sp, lineHeight = 17.sp),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** 轻量无边框单曲行（置于 SaltCard 内，避免沉重的嵌套黑框）。 */
+@Composable
+private fun AppleCompactSongTile(
+    song: Song,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = KugouTheme.colors
+    val bmp = rememberCover(song.coverUrl(120), label = song.title)
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color.White.copy(alpha = 0.06f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = song.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                KugouIcon(GameIcons.Music, size = 17.dp, tint = c.faint)
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = song.title,
+                style = TextStyle(color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val sub = song.albumName?.takeIf { it.isNotBlank() } ?: song.singer
+            BasicText(
+                text = sub,
+                style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (song.durationText.isNotBlank()) {
+            BasicText(
+                text = song.durationText,
+                style = TextStyle(color = c.faint, fontSize = 11.5.sp),
+                maxLines = 1,
+            )
+        }
+    }
+}
 
 /** 粉丝数文本。 */
 private fun fansText(n: Long): String = when {
@@ -392,24 +1177,11 @@ private fun fansText(n: Long): String = when {
     else -> n.toString()
 }
 
-/** 头部操作胶囊。 */
-@Composable
-private fun HeroChip(label: String, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        Text3(text = label, color = KugouTheme.colors.text, maxLines = 1)
-    }
-}
-
-/** Tab 1：热门歌曲。 */
+/** Tab 1：全部热门歌曲。 */
 @Composable
 private fun HotSongs(
     state: Async<KugouApi.ArtistSongPage>,
     songs: List<Song>,
-    /** 续拉失败之后是否还算有下一页（失败不算翻过时为真，页脚提示才是重试入口）。 */
     hasMore: Boolean,
     loadingMore: Boolean,
     remaining: Int?,
@@ -418,37 +1190,39 @@ private fun HotSongs(
     showAlbum: Boolean,
     onRetry: () -> Unit,
     onRetryFirst: () -> Unit,
+    sourceLabel: String? = null,
+    sourceAction: (() -> Unit)? = null,
 ) {
     when (state) {
         is Async.Idle, is Async.Loading -> ArtistStatus("正在加载…")
         is Async.Failure -> ArtistStatus("加载失败：${state.message}（点击重试）", onClick = onRetryFirst)
         is Async.Success -> {
-            // 渲染**累计**列表；songs 为空时才回落到首屏快照（防时序空窗）
             val list = songs.ifEmpty { state.value.songs }
             if (list.isEmpty()) {
                 ArtistStatus("该歌手暂无歌曲")
             } else {
-                SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        list.forEachIndexed { index, song ->
-                            DataTableRow(
-                                index = String.format(Locale.ROOT, "%02d", index + 1),
-                                coverUrl = song.coverUrl(120),
-                                title = song.title,
-                                subtitle = song.singer,
-                                album = song.albumName,
-                                duration = song.durationText,
-                                showAlbum = showAlbum,
-                                onRowClick = { playSongsFromQueue(list, index) },
-                                onMv = { requestMv(song) },
-                                cells = DataTableCells(
-                                    onAlbum = if (song.albumId.isNotBlank()) {
-                                        { PageNav.openAlbum(song.albumId, song.albumName ?: "专辑") }
-                                    } else null,
-                                ),
-                                favorite = song,
-                            )
-                        }
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    list.forEachIndexed { index, song ->
+                        DataTableRow(
+                            index = String.format(Locale.ROOT, "%02d", index + 1),
+                            coverUrl = song.coverUrl(120),
+                            title = song.title,
+                            subtitle = song.singer,
+                            album = song.albumName,
+                            duration = song.durationText,
+                            showAlbum = showAlbum,
+                            onRowClick = { playSongsFromQueue(list, index, sourceLabel = sourceLabel, sourceAction = sourceAction) },
+                            onMv = { requestMv(song) },
+                            cells = DataTableCells(
+                                onAlbum = if (song.albumId.isNotBlank()) {
+                                    { PageNav.openAlbum(song.albumId, song.albumName ?: "专辑") }
+                                } else null,
+                            ),
+                            favorite = song,
+                        )
                     }
                 }
                 PagingFooter(
@@ -466,12 +1240,12 @@ private fun HotSongs(
     }
 }
 
-/** Tab 2：专辑网格。 */
+/** Tab 2：专辑网格（自适应 3/4 列）。 */
 @Composable
 private fun Albums(
     state: Async<ExploreApi.AlbumPage>,
     items: List<AlbumBrief>,
-    /** 同 [HotSongs.hasMore]。 */
+    columns: Int,
     hasMore: Boolean,
     loadingMore: Boolean,
     remaining: Int?,
@@ -489,18 +1263,21 @@ private fun Albums(
                 ArtistStatus("该歌手暂无专辑")
             } else {
                 SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                        gridRows(list, ARTIST_GRID_COLUMNS).forEach { row ->
-                            Row(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        gridRows(list, columns).forEach { row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 row.forEach { al: AlbumBrief ->
                                     CoverGridCard(
                                         coverUrl = al.coverAt(300),
                                         title = al.name,
                                         subtitle = al.artist,
-                                        modifier = Modifier.weight(1f).padding(4.dp),
+                                        modifier = Modifier.weight(1f),
                                     ) { PageNav.openAlbum(al.id, al.name) }
                                 }
-                                repeat(ARTIST_GRID_COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+                                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }
@@ -520,17 +1297,6 @@ private fun Albums(
     }
 }
 
-/**
- * 续拉进度 / 失败提示。
- *
- * 只做**轻提示**，不占位、不遮内容：追加是后台行为，不该打断浏览。
- * 失败时保留「已加载 N」，让用户知道前面的是好的（R22）。
- *
- * 失败提示在「还有下一页」时同时是重试入口（2026-12-13，见 [artistMoreFailedHint]）。
- *
- * @param hasMore 失败之后是否还算有下一页；为假时失败提示不可点
- * @param onRetry 点击失败提示时的回调（重新请求刚才失败的那一页）
- */
 @Composable
 private fun PagingFooter(
     loadingMore: Boolean,
@@ -543,7 +1309,6 @@ private fun PagingFooter(
     onRetry: () -> Unit,
 ) {
     if (loadError != null) {
-        // 文案与「能不能点」由同一个 hasMore 决定：没承诺「点击重试」就不会响应点击。
         Text3(
             text = artistMoreFailedHint(loaded, unit, loadError, hasMore),
             color = if (hasMore) KugouTheme.colors.text else KugouTheme.colors.muted,
@@ -566,46 +1331,93 @@ private fun PagingFooter(
     )
 }
 
-/** Tab 3：歌手信息。 */
+/** Tab 3：关于歌手（原生通透统计卡片 + 舒适排版简介）。 */
 @Composable
 private fun Info(detail: ExploreApi.ArtistDetail?) {
+    val c = KugouTheme.colors
     if (detail == null) {
         ArtistStatus("暂无信息")
         return
     }
-    SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            val intro = detail.intro?.takeIf { it.isNotBlank() }
-            if (intro == null) {
-                Text3("暂无简介", color = KugouTheme.colors.muted)
-            } else {
-                Text3(text = intro, color = KugouTheme.colors.text)
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(top = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SmallStat("${detail.songCount}", "全部歌曲", Modifier.weight(1f))
+            SmallStat("${detail.albumCount}", "发行专辑", Modifier.weight(1f))
+            SmallStat(fansText(detail.fansNums), "酷狗粉丝", Modifier.weight(1f))
+        }
+        SaltCard(Modifier.fillMaxWidth()) {
+            Column(
+                Modifier.fillMaxWidth().padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SmallStat("${detail.songCount}", "歌曲")
-                SmallStat("${detail.albumCount}", "专辑")
-                SmallStat(fansText(detail.fansNums), "粉丝")
+                BasicText(
+                    text = "艺人简介",
+                    style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                )
+                val intro = detail.intro?.takeIf { it.isNotBlank() }
+                BasicText(
+                    text = intro ?: "暂无详细简介",
+                    style = TextStyle(
+                        color = if (intro != null) c.text.copy(alpha = 0.88f) else c.muted,
+                        fontSize = 13.5.sp,
+                        lineHeight = 22.sp,
+                    ),
+                )
             }
         }
     }
 }
 
-/** 信息页小指标。 */
+/** 信息页指标卡片（原生通透 SaltCard）。 */
 @Composable
-private fun SmallStat(value: String, label: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text3(text = value, color = KugouTheme.colors.text)
-        Text3(text = label, color = KugouTheme.colors.muted, modifier = Modifier.padding(top = 1.dp))
+private fun SmallStat(value: String, label: String, modifier: Modifier = Modifier) {
+    val c = KugouTheme.colors
+    SaltCard(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 14.dp, horizontal = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            BasicText(
+                text = value,
+                style = TextStyle(color = c.text, fontSize = 20.sp, fontWeight = FontWeight.Bold),
+            )
+            BasicText(
+                text = label,
+                style = TextStyle(color = c.muted, fontSize = 12.sp),
+            )
+        }
     }
 }
 
-/** 状态提示。 */
+/** 状态提示（带外边距，用于独立 Tab）。 */
 @Composable
 private fun ArtistStatus(text: String, onClick: (() -> Unit)? = null) {
     SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .let { if (onClick != null) it.clickable { onClick() } else it }
+                .padding(horizontal = 16.dp, vertical = 22.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text3(text, color = KugouTheme.colors.muted)
+        }
+    }
+}
+
+/** 状态提示（无外边距，用于已有 horizontal padding 的 Overview）。 */
+@Composable
+private fun ArtistStatusInline(text: String, onClick: (() -> Unit)? = null) {
+    SaltCard(Modifier.fillMaxWidth()) {
         Box(
             Modifier
                 .fillMaxWidth()

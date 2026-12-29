@@ -203,6 +203,7 @@ fn main() {
     };
 
     let exit_flag = Arc::new(AtomicBool::new(false));
+    let printed = Arc::new(AtomicBool::new(false));
     let ticket: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let el = EventLoop::new();
@@ -222,7 +223,7 @@ fn main() {
     let page = PAGE_TEMPLATE.replace("__TXAPPID__", &args.txappid);
     let ipc_ticket = Arc::clone(&ticket);
     let ipc_flag = Arc::clone(&exit_flag);
-    let webview = WebViewBuilder::new()
+    let webview = match WebViewBuilder::new()
         .with_html(page)
         .with_ipc_handler(move |req| {
             // 页面 JS `window.ipc.postMessage(verifycode)` → 这里收到票据原文
@@ -234,18 +235,22 @@ fn main() {
                 ipc_flag.store(true, Ordering::Relaxed);
             }
         })
-        .build(&window);
+        .build(&window)
+    {
+        Ok(wv) => wv,
+        Err(e) => {
+            // WebView2 运行时缺失等：显式输出 error，让插件切兜底路径
+            println!("{}", error_line(&format!("WebView2 初始化失败：{}", e)));
+            std::process::exit(1);
+        }
+    };
 
-    if let Err(e) = webview {
-        // WebView2 运行时缺失等：显式输出 error，让插件切兜底路径
-        println!("{}", error_line(&format!("WebView2 初始化失败：{}", e)));
-        std::process::exit(1);
-    }
-
-    // 注意：tao 的 `EventLoop::run()` 返回 `!`（never）——main 里 run 之后的
-    // 代码不可达，所以 stdout 协议输出必须在事件循环内的 Exit 决策点完成。
+    // 注意：tao 的 `EventLoop::run()` 返回 `!`（never）——必须把 `window` 与 `webview`
+    // 移入闭包保持存活（旧代码 `if let Err(e) = webview` 直接消费并提前 drop 了 WebView！），
+    // 且用 `printed` 守卫保证 stdout 严格只输出一行 JSON。
     let deadline = Instant::now() + args.timeout;
     el.run(move |event, _, control_flow| {
+        let _keep_alive = (&window, &webview);
         let exiting = exit_flag.load(Ordering::Relaxed) // IPC 票据已到
             || Instant::now() >= deadline // 超时
             || matches!(
@@ -254,22 +259,20 @@ fn main() {
                     | Event::WindowEvent { event: WindowEvent::Destroyed, .. }
             ); // 用户关窗 / 窗口销毁：视为取消
         if exiting {
-            // stdout 协议（一行 JSON）：拿到票据输出票据，否则空票据；exit 0。
-            // 必须在 Exit 前输出——run() 退出后 main 里的代码不可达。
-            let got = ticket
-                .lock()
-                .ok()
-                .and_then(|s| s.clone())
-                .unwrap_or_default();
-            println!("{}", ticket_line(&got));
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            if !printed.swap(true, Ordering::SeqCst) {
+                let got = ticket
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.clone())
+                    .unwrap_or_default();
+                println!("{}", ticket_line(&got));
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
             *control_flow = ControlFlow::Exit;
             return;
         }
-        // 空闲时挂在 WaitUntil 上：每秒醒一次检查 IPC 票据/超时，
-        // 到点用 StartCause::ResumeTimeReached 唤醒（不忙轮询、不空转 CPU）。
-        // IPC 票据最多延迟 1 秒被发现——对「自动提交签到」完全无感。
-        let next = Instant::now() + Duration::from_secs(1);
+        // 空闲时挂在 WaitUntil 上：每 200ms 醒一次检查 IPC 票据/超时
+        let next = Instant::now() + Duration::from_millis(200);
         *control_flow = ControlFlow::WaitUntil(next.min(deadline));
     });
 }

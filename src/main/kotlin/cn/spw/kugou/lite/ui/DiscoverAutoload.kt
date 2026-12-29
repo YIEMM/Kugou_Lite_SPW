@@ -232,7 +232,10 @@ internal fun DiscoverAutoloadTrigger(
         DiscoverSession.autoloadError = null
         val playNum = DiscoverSession.playNum
         val staleRounds = DiscoverSession.autoloadStaleRounds
-        ApiExec.run(onResult = { result ->
+        val handle = ApiExec.runScoped(
+            scope = "discover:autoload",
+            lane = cn.spw.kugou.lite.sidecar.ApiLane.BACKGROUND,
+            onResult = { result ->
             // 无论成败先释放槽位：漏放会让持续加载永久卡死
             controller.end()
             result.fold(
@@ -277,7 +280,21 @@ internal fun DiscoverAutoloadTrigger(
                 },
             )
         }) {
-            DiscoverApi.homeDiscoverStrict(playNum, DiscoverApi.AUTOLOAD_PAGE_SIZE)
+            try {
+                DiscoverApi.homeDiscoverStrict(playNum, DiscoverApi.AUTOLOAD_PAGE_SIZE)
+            } catch (e: Throwable) {
+                // 若因切页或点歌被主动打断，onResult 会因 stale 被跳过；在此立刻释放槽位避免永久卡死
+                if (Thread.currentThread().isInterrupted || e is InterruptedException) {
+                    controller.end()
+                    DiscoverSession.autoloadLoading = false
+                }
+                throw e
+            }
+        }
+        // 防止排队阶段尚未开始执行就被打断导致槽位未释放
+        if (handle.isCancelled) {
+            controller.end()
+            DiscoverSession.autoloadLoading = false
         }
     }
 }

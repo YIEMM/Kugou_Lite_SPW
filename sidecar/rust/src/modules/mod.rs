@@ -33,6 +33,7 @@ pub mod longaudio;
 pub mod lyric;
 pub mod misc;
 pub mod pcm;
+pub mod playback_report;
 pub mod playlist;
 pub mod rank;
 pub mod register_dev;
@@ -82,9 +83,11 @@ pub type ModuleFn = fn(&Value, &Ctx) -> Result<ModuleResponse, ModuleResponse>;
 pub fn register(routes: &mut Vec<(&'static str, ModuleFn)>) {
     routes.push(("/login/wx/create", login::handle_wx_create));
     routes.push(("/login/wx/check", login::handle_wx_check));
-    // QQ 扫码登录：同样必须在 /login 之前注册（前缀匹配，/login 会吞掉子路径）。
+    // QQ 扫码与本机快捷登录：同样必须在 /login 之前注册（前缀匹配，/login 会吞掉子路径）。
     routes.push(("/login/qq/qr/create", login::handle_qq_qr_create));
     routes.push(("/login/qq/qr/check", login::handle_qq_qr_check));
+    routes.push(("/login/qq/quick/uins", login::handle_qq_quick_uins));
+    routes.push(("/login/qq/quick/login", login::handle_qq_quick_login));
     routes.push(("/login/qr/create", login::handle_qr_create));
     routes.push(("/login/qr/check", login::handle_qr_check));
     routes.push(("/login/qr/key", login::handle_qr_key));
@@ -168,6 +171,7 @@ pub fn register(routes: &mut Vec<(&'static str, ModuleFn)>) {
     routes.push(("/youth/dynamic", youth::handle_dynamic));
     routes.push(("/youth/listen/song", youth::handle_listen_song));
     routes.push(("/youth/month/vip/record", youth::handle_month_vip_record));
+    routes.push(("/youth/playhistory/upload", youth::handle_playhistory_upload));
     routes.push(("/youth/union/vip", youth::handle_union_vip));
     routes.push(("/youth/user/song", youth::handle_user_song));
     routes.push(("/youth/vip", youth::handle_vip));
@@ -197,6 +201,8 @@ pub fn register(routes: &mut Vec<(&'static str, ModuleFn)>) {
     routes.push(("/longaudio/tag/list", longaudio::handle_tag_list));
     routes.push(("/pc/diantai", fm::handle_pc_diantai));
     routes.push(("/personal/fm", fm::handle_personal_fm));
+    routes.push(("/playback/report/event", playback_report::handle_event));
+    routes.push(("/playback/report/flush", playback_report::handle_flush));
     routes.push(("/playhistory/upload", extras::handle_playhistory_upload));
     routes.push(("/recommend/songs", everyday::handle_recommend_songs));
     routes.push(("/video/url", video::handle_url));

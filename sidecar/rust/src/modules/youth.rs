@@ -4,9 +4,10 @@
 //! 对应 JS module/youth*.js
 
 use crate::cache::now_epoch_secs;
-use crate::modules::{c_str, forward, q_num, q_str, Ctx};
-use crate::request::ModuleResponse;
+use crate::modules::{c_str, forward, param_or_cookie_num, q_cookie, q_num, q_str, Ctx};
+use crate::request::{BodyValue, ModuleResponse, RequestOptions};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// 从 query 的 body 子对象取值：JS `params?.body?.x || params?.x`。
 fn body_or_param(q: &Value, key: &str) -> Value {
@@ -248,4 +249,125 @@ pub fn handle_vip(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse
         q, ctx, "post", "/youth/v1/ad/play_report", None, None,
         Some(dm), "android", &[], false, false,
     )
+}
+
+/// 概念版播放历史上传 → /youth/playhistory/upload（对齐 MD3Music youth.rs）。
+///
+/// 上游 `POST https://gateway.kugou.com/playhistory/youth/v1/upload_songs`，
+/// 相比标准版 `/playhistory/v1/upload_songs` 多了 `type: 1` 且无 `plat=3`。
+/// 支持单首参数（mxid / time / pc / op）与批量 `songs`（JSON 数组或字符串），
+/// 每批上限 100 首串行分批上传。
+pub fn handle_playhistory_upload(q: &Value, ctx: &Ctx) -> Result<ModuleResponse, ModuleResponse> {
+    const MAX_PER_BATCH: usize = 100;
+
+    let userid = param_or_cookie_num(q, "userid", 0);
+    let token = {
+        let p = q_str(q, "token", "");
+        if !p.is_empty() {
+            p
+        } else {
+            c_str(q, "token")
+        }
+    };
+    let now_sec = now_epoch_secs().floor() as i64;
+
+    // 优先解析批量 songs（body.songs / songs，兼容 JSON 字符串与数组）
+    let mut items: Vec<Value> = Vec::new();
+    let raw_songs = body_or_param(q, "songs");
+    let parsed_array: Option<Vec<Value>> = match raw_songs {
+        Value::Array(arr) => Some(arr),
+        Value::String(ref s) if !s.trim().is_empty() => serde_json::from_str::<Vec<Value>>(s).ok(),
+        _ => None,
+    };
+
+    if let Some(arr) = parsed_array {
+        for item in arr {
+            let mxid = match item.get("mxid") {
+                Some(Value::Number(n)) => n.as_i64(),
+                Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            };
+            let Some(mxid_val) = mxid.filter(|&v| v > 0) else {
+                continue;
+            };
+            let ot = match item.get("ot").or_else(|| item.get("time")) {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(now_sec),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(now_sec),
+                _ => now_sec,
+            };
+            let pc = match item.get("pc") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(1),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(1),
+                _ => 1,
+            };
+            let op = match item.get("op") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(1),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(1),
+                _ => 1,
+            };
+            items.push(json!({ "mxid": mxid_val, "ot": ot, "pc": pc, "op": op }));
+        }
+    } else {
+        // 单首模式（与 /playhistory/upload 参数保持兼容）
+        let mxid = match q.get("mxid") {
+            Some(Value::Number(n)) => n.as_i64(),
+            Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        if let Some(mxid_val) = mxid.filter(|&v| v > 0) {
+            let ot = {
+                let p = q_str(q, "time", "");
+                let p2 = if p.is_empty() { q_str(q, "ot", "") } else { p };
+                if !p2.is_empty() {
+                    p2.trim().parse::<i64>().unwrap_or(now_sec)
+                } else {
+                    now_sec
+                }
+            };
+            let pc = q_num(q, "pc", 1);
+            let op = q_num(q, "op", 1);
+            items.push(json!({ "mxid": mxid_val, "ot": ot, "pc": pc, "op": op }));
+        }
+    }
+
+    if items.is_empty() {
+        return Ok(ModuleResponse {
+            status: 400,
+            body: BodyValue::Json(json!({ "status": 0, "error_code": 400, "msg": "missing valid mxid or songs" })),
+            cookie: Vec::new(),
+            headers: HashMap::new(),
+        });
+    }
+
+    let mut last_res: Option<ModuleResponse> = None;
+    for chunk in items.chunks(MAX_PER_BATCH) {
+        let body = json!({
+            "songs": chunk,
+            "userid": userid,
+            "token": token,
+            "type": 1,
+        });
+        let opts = RequestOptions::new("/playhistory/youth/v1/upload_songs")
+            .post("/playhistory/youth/v1/upload_songs")
+            .json_body(body)
+            .encrypt_type("android")
+            .cookie(q_cookie(q));
+        let res = ctx.send(&opts)?;
+        // 某批上游返回非 200 或业务错误时立刻返回，避免丢弃失败信息
+        let res_json = res.body.to_json();
+        let err_code = res_json.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let status = res_json.get("status").and_then(|v| v.as_i64());
+        let biz_ok = err_code == 0 && (status.is_none() || status == Some(1) || status == Some(200));
+        last_res = Some(res);
+        if !biz_ok {
+            break;
+        }
+    }
+
+    Ok(last_res.unwrap_or_else(|| ModuleResponse {
+        status: 200,
+        body: BodyValue::Json(json!({ "status": 1, "error_code": 0 })),
+        cookie: Vec::new(),
+        headers: HashMap::new(),
+    }))
 }

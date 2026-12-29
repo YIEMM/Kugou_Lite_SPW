@@ -1,17 +1,21 @@
 package cn.spw.kugou.lite.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -23,8 +27,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cn.spw.kugou.lite.diag.Diag
@@ -118,23 +127,36 @@ internal fun PlaylistPickerSheet(
 
     Dialog(
         onDismissRequest = {
-            // 关闭时 reset：下次打开不应带着这次的勾选（避免误删/误加）
             state.reset()
             onDismiss()
         },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val c = KugouTheme.colors
+        val shape = RoundedCornerShape(18.dp)
         Column(
             Modifier
-                .widthIn(min = 320.dp, max = 460.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .widthIn(min = 340.dp, max = 460.dp)
+                .clip(shape)
                 .background(c.cardBackground)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text3(text = "加入歌单", color = c.text, maxLines = 1)
-            Text3(text = song.title.ifBlank { "当前歌曲" }, color = c.faint, maxLines = 1)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                BasicText(
+                    text = "加入歌单",
+                    style = TextStyle(color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+                BasicText(
+                    text = song.title.ifBlank { "当前歌曲" },
+                    style = TextStyle(color = c.muted, fontSize = 12.5.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 
             when {
                 loading -> Text3(text = "正在读取歌单…", color = c.muted)
@@ -145,7 +167,7 @@ internal fun PlaylistPickerSheet(
                     Modifier
                         .heightIn(max = 320.dp)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     state.playlists.forEach { row ->
                         PlaylistCheckRow(
@@ -162,18 +184,26 @@ internal fun PlaylistPickerSheet(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(c.subtle)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.CenterStart,
             ) {
                 if (state.nameInput.isEmpty()) {
-                    Text3(text = "新建歌单名（可留空）", color = c.faint, maxLines = 1)
+                    BasicText(
+                        text = "新建歌单名（可留空）",
+                        style = TextStyle(color = c.faint, fontSize = 13.sp),
+                        maxLines = 1,
+                    )
                 }
                 BasicTextField(
                     value = state.nameInput,
                     onValueChange = { state.onNameChange(it) },
                     singleLine = true,
-                    textStyle = TextStyle(color = c.text),
+                    textStyle = TextStyle(color = c.text, fontSize = 13.sp),
+                    cursorBrush = SolidColor(c.accent),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -183,38 +213,57 @@ internal fun PlaylistPickerSheet(
             if (err != null) Text3(text = err, color = c.muted, maxLines = 2)
 
             Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FooterAction(
-                    label = "取消",
-                    enabled = !state.submitting,
-                    onClick = {
-                        state.reset()
-                        onDismiss()
-                    },
-                )
-                FooterAction(
-                    label = if (state.submitting) "提交中…" else "确认",
-                    enabled = state.canSubmit,
-                    accent = true,
-                    onClick = {
-                        // beginSubmit 返回 null = 不要发请求（提交中 / 无变化），
-                        // 这是「连点确认不会重复写上游」的唯一保证。
-                        val plan = state.beginSubmit() ?: return@FooterAction
-                        // 新建成功后要把新歌单补进 add 清单，所以先提交再回填
-                        submitPlaylistPlan(
-                            plan = plan,
-                            song = song,
-                            state = state,
-                            onDone = {
-                                state.reset()
-                                onDismiss()
-                            },
-                        )
-                    },
-                )
+                Box(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                        .clickable(enabled = !state.submitting) {
+                            state.reset()
+                            onDismiss()
+                        }
+                        .padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = "取消",
+                        style = TextStyle(color = if (state.submitting) c.faint else c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (state.canSubmit) c.accent else Color.White.copy(alpha = 0.06f))
+                        .clickable(enabled = state.canSubmit) {
+                            val plan = state.beginSubmit() ?: return@clickable
+                            submitPlaylistPlan(
+                                plan = plan,
+                                song = song,
+                                state = state,
+                                onDone = {
+                                    state.reset()
+                                    onDismiss()
+                                },
+                            )
+                        }
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = if (state.submitting) "提交中…" else "确认",
+                        style = TextStyle(
+                            color = if (state.canSubmit) Color.White else c.faint,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -232,7 +281,7 @@ private fun submitPlaylistPlan(
     state: PlaylistPickerState,
     onDone: () -> Unit,
 ) {
-    ApiExec.run({ result ->
+    ApiExec.runInteractive(scope = "user:playlist", onResult = { result ->
         result.fold(
             onSuccess = { ok ->
                 if (ok) {
@@ -267,7 +316,7 @@ private fun submitPlaylistPlan(
     }
 }
 
-/** 单行歌单勾选。用字符 ☑/☐ 而不是宿主图标：宿主图标类名会被混淆（同 FavoriteButton）。 */
+/** 单行歌单勾选（使用项目矢量图标 GameIcons.Check）。 */
 @Composable
 private fun PlaylistCheckRow(
     row: PlaylistRow,
@@ -276,22 +325,44 @@ private fun PlaylistCheckRow(
     onToggle: () -> Unit,
 ) {
     val c = KugouTheme.colors
+    val shape = RoundedCornerShape(10.dp)
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
-            .background(c.subtle)
+            .clip(shape)
+            .background(if (checked) c.accent.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.05f))
+            .border(
+                1.dp,
+                if (checked) c.accent.copy(alpha = 0.36f) else Color.White.copy(alpha = 0.08f),
+                shape,
+            )
             .let { if (enabled) it.clickable { onToggle() } else it }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text3(
-            text = if (checked) "☑" else "☐",
-            color = if (checked) c.accent else c.faint,
+        Box(
+            modifier = Modifier
+                .size(18.dp)
+                .clip(RoundedCornerShape(5.dp))
+                .background(if (checked) c.accent else Color.Transparent)
+                .border(
+                    1.2.dp,
+                    if (checked) c.accent else Color.White.copy(alpha = 0.28f),
+                    RoundedCornerShape(5.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                KugouIcon(GameIcons.Check, size = 12.dp, tint = Color.White)
+            }
+        }
+        BasicText(
+            text = row.name.ifBlank { row.listId },
+            style = TextStyle(color = c.text, fontSize = 13.5.sp, fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal),
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-        Text3(text = row.name.ifBlank { row.listId }, color = c.text, maxLines = 1)
     }
 }
 

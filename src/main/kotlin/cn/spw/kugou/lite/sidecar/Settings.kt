@@ -43,6 +43,7 @@ object Settings {
     private const val KEY_LISTEN_REPORT_ENABLED = "listenReportEnabled"
     private const val KEY_LISTEN_REPORT_THRESHOLD = "listenReportThresholdSec"
     private const val KEY_DANMAKU_ENABLED = "danmakuEnabled"
+    private const val KEY_ROW_GESTURE_PREFIX = "rowGesture."
 
     /** 标题栏按钮开关的键名。**已发布，不可更改**（用户配置文件里已有此键）。 */
     internal const val KEY_TITLE_BUTTON = "titleButton"
@@ -74,7 +75,7 @@ object Settings {
         "home", "search", "playlists", "ranks", "daily", "songlist",
         "login", "artist", "album", "settings", "cachemanage",
         "square", "history", "welfare", "discoverdetail", "discovereditor",
-        "audiobook", "audiobookalbum", "userstats",
+        "audiobook", "audiobookalbum", "userstats", "recognize", "queuelattice",
         "discover",
     )
 
@@ -236,6 +237,69 @@ object Settings {
         }
     }
 
+    /**
+     * 曲目列表行的交互触发方式（桌面端鼠标与组合键）。
+     */
+    enum class RowGesture(val key: String, val label: String, val hint: String) {
+        SINGLE_CLICK("singleClick", "左键单击", "轻点歌曲行"),
+        DOUBLE_CLICK("doubleClick", "左键双击", "快速连点两次"),
+        TRIPLE_CLICK("tripleClick", "左键三击", "快速连点三次"),
+        LONG_PRESS("longPress", "左键长按", "按住约 0.5 秒"),
+        CTRL_CLICK("ctrlClick", "Ctrl + 左键单击", "按住 Ctrl 轻点"),
+        CTRL_DOUBLE_CLICK("ctrlDoubleClick", "Ctrl + 左键双击", "按住 Ctrl 双击"),
+        SHIFT_CLICK("shiftClick", "Shift + 左键单击", "按住 Shift 轻点"),
+        MIDDLE_CLICK("middleClick", "中键点击", "按下鼠标滚轮"),
+    }
+
+    /**
+     * 曲目交互可绑定的执行动作。
+     */
+    enum class RowAction(val value: String, val label: String, val shortLabel: String) {
+        PLAY_LIST("play_list", "播放整个列表", "播放列表"),
+        INSERT_NEXT("insert_next", "仅插入到下一首", "下一首"),
+        INSERT_NEXT_AND_PLAY("insert_next_and_play", "插入下一首并切换播放", "插播切换"),
+        APPEND_QUEUE("append_queue", "添加到队列末尾", "加到队尾"),
+        TOGGLE_FAVORITE("toggle_favorite", "收藏 / 取消收藏", "收藏"),
+        OPEN_MENU("open_menu", "打开操作菜单", "操作菜单"),
+        PLAY_MV("play_mv", "播放 MV（有则播）", "播放 MV"),
+        NONE("none", "无操作", "无"),
+        ;
+
+        companion object {
+            fun from(value: String?, fallback: RowAction): RowAction =
+                entries.firstOrNull { it.value == value?.trim() } ?: fallback
+        }
+    }
+
+    private val DEFAULT_ROW_GESTURES: Map<RowGesture, RowAction> = mapOf(
+        RowGesture.SINGLE_CLICK to RowAction.PLAY_LIST,
+        RowGesture.DOUBLE_CLICK to RowAction.NONE,
+        RowGesture.TRIPLE_CLICK to RowAction.NONE,
+        RowGesture.LONG_PRESS to RowAction.OPEN_MENU,
+        RowGesture.CTRL_CLICK to RowAction.INSERT_NEXT,
+        RowGesture.CTRL_DOUBLE_CLICK to RowAction.INSERT_NEXT_AND_PLAY,
+        RowGesture.SHIFT_CLICK to RowAction.APPEND_QUEUE,
+        RowGesture.MIDDLE_CLICK to RowAction.INSERT_NEXT,
+    )
+
+    private val rowGestures = java.util.concurrent.ConcurrentHashMap<RowGesture, RowAction>(DEFAULT_ROW_GESTURES)
+
+    fun rowGestureAction(gesture: RowGesture): RowAction =
+        rowGestures[gesture] ?: DEFAULT_ROW_GESTURES[gesture] ?: RowAction.NONE
+
+    fun setRowGestureAction(gesture: RowGesture, action: RowAction) {
+        rowGestures[gesture] = action
+        save()
+        Diag.info(TAG, "曲目交互已更新：${gesture.label} -> ${action.label}")
+    }
+
+    fun resetRowGestures() {
+        rowGestures.clear()
+        rowGestures.putAll(DEFAULT_ROW_GESTURES)
+        save()
+        Diag.info(TAG, "曲目交互已恢复默认")
+    }
+
     @Volatile
     var quality: Quality = Quality.AUTO
         private set
@@ -276,6 +340,8 @@ object Settings {
         listenReportEnabled = true
         listenReportThresholdSec = 60
         danmakuEnabled = false
+        rowGestures.clear()
+        rowGestures.putAll(DEFAULT_ROW_GESTURES)
         // 同 load/setLogDebug 的推送行为，避免残留的调试开关漏到后续测试
         Diag.debugEnabled = false
     }
@@ -306,6 +372,10 @@ object Settings {
             listenReportEnabled = listenReportEnabledFrom(props.getProperty(KEY_LISTEN_REPORT_ENABLED))
             listenReportThresholdSec = listenReportThresholdFrom(props.getProperty(KEY_LISTEN_REPORT_THRESHOLD))
             danmakuEnabled = danmakuEnabledFrom(props.getProperty(KEY_DANMAKU_ENABLED))
+            for (g in RowGesture.entries) {
+                val def = DEFAULT_ROW_GESTURES[g] ?: RowAction.NONE
+                rowGestures[g] = RowAction.from(props.getProperty(KEY_ROW_GESTURE_PREFIX + g.key), def)
+            }
             // 推送调试日志开关（Diag 不反向读 Settings，依赖方向 sidecar → diag）
             Diag.debugEnabled = logDebug
             Diag.info(
@@ -458,6 +528,9 @@ object Settings {
                 setProperty(KEY_LISTEN_REPORT_ENABLED, listenReportEnabled.toString())
                 setProperty(KEY_LISTEN_REPORT_THRESHOLD, listenReportThresholdSec.toString())
                 setProperty(KEY_DANMAKU_ENABLED, danmakuEnabled.toString())
+                for (g in RowGesture.entries) {
+                    setProperty(KEY_ROW_GESTURE_PREFIX + g.key, rowGestureAction(g).value)
+                }
             }
             // 2026-12-13 起经 NAtomicProps 落盘（先写临时文件再整体替换）：直接写目标文件的话，
             // 写到一半被打断，磁盘上就是个空文件或半截文件，下次启动设置全丢或读到一半。

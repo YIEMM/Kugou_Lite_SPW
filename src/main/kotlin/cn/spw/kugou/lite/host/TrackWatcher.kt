@@ -353,19 +353,17 @@ object TrackWatcher {
      */
     private val listenLogGate = ListenLogGate()
 
-    /** 历史列表上传通道的日志门（与 CSCC 的 [listenLogGate] 同款，通道独立计数）。 */
+    /** 历史列表上传通道的日志门（仅单测注入本地判定器时使用）。 */
     private val uploadLogGate = ListenLogGate()
 
     /**
-     * G15 遗留①（2026-12-06）：上报专用单线程执行器。真机 12:35 实锤：CSCC 每首
-     * 首个请求必读超时（约 10s）+ 502 重试，在轮询线程上把切歌监听卡住 10~20s
-     * （[buffer] 判定日志出现 12.7s 空档）。网络调用全部挪到这里串行执行（保序），
-     * 轮询线程只算增量。守护线程、不随 stop 关闭（闲置无害，避免 start 复用已
-     * shutdown 执行器的拒绝异常——主轮询执行器有同类隐患，此处不复制它）。
+     * 本地边车事件转发与恢复队列补信息（enrich）专用单线程执行器。
+     * 真实的三链路通信、重试、队列持久化与独立三线程调度已全部下沉至 Rust 边车
+     * （`sidecar/rust/src/modules/playback_report.rs`），本线程只做微秒级本地事件推送。
      */
     private val reportExecutor = ResettableExecutor("kugou-lite-report")
 
-    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次上报会懒重建。 */
+    /** 插件停用时由 [cn.spw.kugou.lite.KugouLitePlugin.stop] 调用；下次使用会懒重建。 */
     internal fun shutdownReportExecutorForUnload() { reportExecutor.shutdown() }
 
     /** 可注入分发器：生产 = [reportExecutor] 串行执行；测试可置为调用线程直跑（确定性）。 */
@@ -670,9 +668,24 @@ object TrackWatcher {
             trustedPositionMs = null
             sampledPositionMs = null
             streamRetry.onResolved()
-            listenLogGate.clear() // G15：会话重启，日志门复位（下一段失败重新放行一条）
-            uploadLogGate.clear() // 历史列表上传通道的日志门同复位
-            playHistoryUploaderForTest?.reset() // 会话重启：上传判定器的段/积压/退避全部清零
+            listenLogGate.clear()
+            uploadLogGate.clear()
+            lastSeenTrackId = null
+            lastSeenPositionMs = -1L
+            val repToFlush = listenReporterForTest
+            val uploaderToFlush = playHistoryUploaderForTest
+            if (repToFlush != null || uploaderToFlush != null) {
+                // 测试注入模式：清理本地测试判定器
+                runCatching { repToFlush?.flush() }
+                runCatching { uploaderToFlush?.reset() }
+            } else if (cn.spw.kugou.lite.sidecar.SidecarManager.isRunning()) {
+                // 生产模式：通知 Rust 边车结账当前活跃播放段并落盘
+                runCatching {
+                    reportDispatch {
+                        runCatching { cn.spw.kugou.lite.sidecar.KugouApi.flushPlaybackReport() }
+                    }
+                }
+            }
             Diag.info(TAG, "切歌监听已停止")
         }
     }
@@ -1881,11 +1894,15 @@ object TrackWatcher {
         if (index < 0) null else index < list.size - 1
     }.getOrNull()
 
-    /** 上次采样到的播放位置（毫秒），用于推导「本周期真实播放增量」。 */
+    /** 上次采样到的播放位置（毫秒），用于推导「本周期真实播放增量」与单曲循环回零检测。 */
     @Volatile
     private var lastSeenPositionMs: Long = -1L
 
-    /** 恢复默认的上报分发（生产：专用单线程）。仅测试在换过分发器之后还原用。 */
+    /** 上次采样到的曲目 ID，用于区分切歌与同曲单曲循环回零。 */
+    @Volatile
+    private var lastSeenTrackId: String? = null
+
+    /** 恢复默认的上报分发（生产：专用单线程转发本地事件给 Rust 边车）。仅测试还原用。 */
     internal fun useDefaultReportDispatchForTest() {
         reportDispatch = { r -> reportExecutor.execute(r) }
     }
@@ -1977,143 +1994,119 @@ object TrackWatcher {
      * （G15 遗留①），轮询线程现在只做纯内存的增量计算。
      */
     internal fun feedListenReporter(positionMs: Long) {
-        val rep = listenReporter ?: return
-        val uploader = playHistoryUploader ?: return
+        val rep = listenReporter
+        val uploader = playHistoryUploader
+        val usingTestMocks = rep != null || uploader != null
+
         val id = readCurrentTrackId() ?: return
+        val prevId = lastSeenTrackId
         val last = lastSeenPositionMs
+        lastSeenTrackId = id
         lastSeenPositionMs = positionMs
-        // 首个采样没有基准，只记位置不计时长
-        if (last < 0) return
-        val delta = (positionMs - last).coerceIn(0L, POLL_MS * 2)
-        if (delta <= 0L) return // 暂停/原地，不喂（也省掉循环里的空转）
-        // 恢复队列里还缺上报 id 的那一首：先去补（见 scheduleEnrich）。补出来之前不喂 ——
-        // 喂了只会落进下面的「跳过」分支，把这首永久标成不上报，补齐之后也不再上报。
+
+        val trackSwitched = prevId != null && prevId != id
+        // 同曲单曲循环回零检测：上一次已播 >= 15s 且本次位置落回 0..3s，视为新开一段播放
+        val restartSegment = !trackSwitched && prevId == id && last >= 15_000L && positionMs in 0L..3_000L
+
+        if (last < 0 && !trackSwitched && !restartSegment) return
+        val delta = if (last >= 0L && !trackSwitched && !restartSegment) {
+            (positionMs - last).coerceIn(0L, POLL_MS * 2)
+        } else {
+            0L
+        }
+        val isPlayingTick = delta > 0L
+        if (!isPlayingTick && !trackSwitched && !restartSegment) return
+
         if (id in enrichPending) {
             if (enrichPending.remove(id)) scheduleEnrich(id)
             return
         }
-        // 补全任务已经排上去、还没跑完：这一拍什么都不排。此刻登记队列里它还是缺 id 的那一首，
-        // 排一个上报任务上去，等它轮到时补全已经做完、名单里却已经没有它 —— 结果是按空 id 把这首
-        // 永久标成「跳过」（真机 21:27:22，交接文档三轮 N2）。补完之后的下一拍照常上报。
         if (id in enrichInFlight) return
+
         val song = registered.byId[id]
-        // 必须②（二轮审查）：id 必须取 Song 层真字段——trackId 在 hash 缺失时回退
-        // album_audio_id（buildTrackId 语义），后者纯数字但不是 mixsongid。
-        // 两条通道的 id 偏好不同（2026-12-06 根因更正后明确）：
-        // - CSCC：mixSongId 优先、缺失退 albumAudioId（装机现状，现有阈值逻辑不动）；
-        // - 历史列表：albumAudioId 优先（MD3 实证——它传 albumAudioId 上传的歌就
-        //   出现在我们历史页里），缺失退 mixSongId。
         val mix = song?.mixSongId.orEmpty().ifBlank { song?.albumAudioId.orEmpty() }
         val mx = song?.albumAudioId.orEmpty().ifBlank { song?.mixSongId.orEmpty() }
-        reportDispatch {
-            // ---- CSCC（真实播放时长记账）----
-            runCatching {
-                if (mix.isNotBlank() && mix.all { it.isDigit() }) {
-                    if (rep.onSample(id, mix, playing = true, deltaMs = delta)) {
-                        listenLogGate.onConfirmed()
-                        Diag.info(TAG, "播放历史上报完成：$id（阈值 ${cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec}s）")
-                    } else if (rep.lastSampleFailed() && listenLogGate.onUnconfirmed()) {
-                        // 2026-12-06 误导日志修复：只有「真实尝试且失败」才打（旧条件 !reportedOnce(id) 在时长
-                        // 还没攒够时也为真 → 每曲必打一条）。
-                        // 2026-12-13 再修：inBackoff 是整条通道的状态，别的歌失败过之后一直为真 —— 退避期间
-                        // 刚起播的每一首（这一拍根本没发）仍会打一条。改成看这一拍自己有没有真的发过、败过。
-                        unconfirmedLogCount.incrementAndGet()
-                        Diag.info(TAG, "播放历史上报未确认成功（保留累计值，指数退避 2s/4s/8s/15s 后重试）：$id")
-                    }
-                } else if (rep.skip(id)) {
-                    // 查不到 Song / 两个 id 都无效 → 永久跳过（skip 锁一次性，只 INFO 一条），
-                    // 与瞬态网络失败（保留重试）严格区分。
-                    listenLogGate.onConfirmed() // 永久跳过 = 终态，退出重试日志态
-                    Diag.info(TAG, "播放历史上报跳过（无有效 mixsongid，本会话不再尝试）：$id")
-                }
-            }.onFailure {
-                Diag.warn(TAG, "播放历史上报失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
-            }
-            // ---- 历史列表（真正写播放历史页的通道）----
-            runCatching {
-                if (mx.isNotBlank() && mx.all { it.isDigit() }) {
-                    // 注：本工程 Song.albumAudioId 的解析候选含 mixsongid（KugouApi.parseSong），
-                    // 接口没有 album_audio_id 时它等于 mixsongid。真机 14:19 实测该值上传后
-                    // 服务端返回 songs[].code=1 且历史页出现该歌 —— 用哪个 id 都可以，不必区分。
-                    when (uploader.onSample(id, mx, playing = true, deltaMs = delta)) {
-                        PlayHistoryUploader.Result.UPLOADED -> {
-                            uploadLogGate.onConfirmed()
-                            Diag.info(TAG, "播放历史上传完成：$id（阈值 15s）")
-                        }
-                        PlayHistoryUploader.Result.DROPPED ->
-                            Diag.warn(TAG, "播放历史上传积压溢出，最旧一段已放弃：$id")
-                        PlayHistoryUploader.Result.IDLE ->
-                            // 2026-12-17（A4，(d)）：旧条件 inBackoff() 是通道状态，这一拍没发也会打；
-                            // 且 $id 是当前采样曲目，切歌结账上一段失败时说的是错的曲目。
-                            // 改用本拍真实失败标记与失败段自己的 trackId。
-                            if (uploader.lastSampleAttemptFailed() && uploadLogGate.onUnconfirmed()) {
-                                val failedId = uploader.lastFailedTrackId() ?: id
-                                Diag.info(TAG, "播放历史上传未确认成功（保留累计值，退避重试）：$failedId")
-                            }
 
+        if (!usingTestMocks) {
+            // 生产模式：默认始终开启，所有通信、三链路状态机（历史 3s / CSCC 切歌 15s / 等级 30s 心跳）、
+            // 本地历史合并、持久化队列与后台三线程全在 Rust 边车内完成
+            reportDispatch {
+                runCatching {
+                    cn.spw.kugou.lite.sidecar.KugouApi.sendPlaybackEvent(
+                        trackId = id,
+                        mixsongid = mix,
+                        mxid = mx,
+                        playing = isPlayingTick,
+                        deltaMs = delta,
+                        restartSegment = restartSegment,
+                        thresholdSec = 15,
+                        hash = song?.hash.orEmpty(),
+                        title = song?.title.orEmpty(),
+                        singer = song?.singer.orEmpty(),
+                        albumName = song?.albumName.orEmpty(),
+                        albumId = song?.albumId.orEmpty(),
+                        cover = song?.imageUrl.orEmpty(),
+                        durationSec = song?.durationSec ?: 0,
+                    )
+                }.onFailure {
+                    Diag.warn(TAG, "转发播放事件给 Rust 边车失败：${it.javaClass.simpleName}: ${it.message}")
+                }
+            }
+            return
+        }
+
+        // 单测注入模式：保留对既有 Kotlin 单测判定器的兼容驱动
+        reportDispatch {
+            if (rep != null) {
+                runCatching {
+                    if (mix.isNotBlank() && mix.all { it.isDigit() }) {
+                        if (rep.onSample(id, mix, playing = isPlayingTick, deltaMs = delta, restartSegment = restartSegment)) {
+                            listenLogGate.onConfirmed()
+                        } else if (rep.lastSampleFailed() && listenLogGate.onUnconfirmed()) {
+                            unconfirmedLogCount.incrementAndGet()
+                        }
+                    } else if (rep.skip(id)) {
+                        listenLogGate.onConfirmed()
                     }
                 }
-                // mx 无效：历史通道静默跳过——同一原因 CSCC 路径已打过一条 skip 日志
-            }.onFailure {
-                Diag.warn(TAG, "播放历史上传失败（下轮重试）：${it.javaClass.simpleName}: ${it.message}")
+            }
+            if (uploader != null) {
+                runCatching {
+                    if (mx.isNotBlank() && mx.all { it.isDigit() }) {
+                        when (uploader.onSample(id, mx, playing = isPlayingTick, deltaMs = delta, restartSegment = restartSegment)) {
+                            PlayHistoryUploader.Result.UPLOADED -> uploadLogGate.onConfirmed()
+                            PlayHistoryUploader.Result.DROPPED -> {}
+                            PlayHistoryUploader.Result.IDLE ->
+                                if (uploader.lastSampleAttemptFailed()) uploadLogGate.onUnconfirmed()
+                        }
+                    } else if (trackSwitched) {
+                        uploader.flush()
+                    }
+                }
             }
         }
     }
 
-
-    /** G15：上报判定器（进程级一次性；测试可整体替换或置 null 关闭）。 */
+    /** 仅单测注入用（生产为 null，生产全部下沉至 Rust 边车 playback_report.rs）。 */
     @Volatile
-    var listenReporterForTest: ListenReporter? =
-        ListenReporter(
-            thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
-            reportFn = { mixsongid, playedMs ->
-                cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(mixsongid, playedMs)
-            },
-            startFn = { mixsongid ->
-                cn.spw.kugou.lite.sidecar.KugouApi.reportListenStart(mixsongid).also { ok ->
-                    // 每曲一条：真机上据此区分「发了并成功」与「没发」
-                    Diag.info(TAG, "播放历史上报 start：$mixsongid → ${if (ok) "成功" else "未确认"}")
-                }
-            },
-        )
+    var listenReporterForTest: ListenReporter? = null
 
-    /**
-     * 历史列表上传判定器（2026-12-06 新增，/playhistory/upload——播放历史页的写入口）。
-     * 与 CSCC 判定器共用同一个开关（[cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled]，
-     * 设置页的「播放历史上报」），阈值固定 15s（MD3 同款，不跟 listenReportThresholdSec）。
-     */
+    /** 仅单测注入用（生产为 null，生产全部下沉至 Rust 边车 playback_report.rs）。 */
     @Volatile
-    var playHistoryUploaderForTest: PlayHistoryUploader? = buildPlayHistoryUploader()
+    var playHistoryUploaderForTest: PlayHistoryUploader? = null
 
     private val listenReporter: ListenReporter? get() = listenReporterForTest
     private val playHistoryUploader: PlayHistoryUploader? get() = playHistoryUploaderForTest
 
-    private fun buildPlayHistoryUploader(): PlayHistoryUploader =
-        PlayHistoryUploader(
-            uploadFn = { mxid, otSec, _ ->
-                // playedMs 不上传：rust extras.rs 的契约只有 mxid/time（pc 缺省 1，
-                // 上游保持 max(服务器, pc) 不会回退），时长记账是 CSCC end 的事
-                cn.spw.kugou.lite.sidecar.KugouApi.uploadPlayHistory(mxid, otSec)
-            },
-        )
-
-    /** G15 设置变更后重建判定器（读最新 Settings；开关关 → null = 完全不采样上报）。 */
+    /** 设置页开关/阈值变更后通知 Rust 边车结账当前活跃段。 */
     fun resetListenReporterForTest() {
-        val enabled = cn.spw.kugou.lite.sidecar.Settings.listenReportEnabled
-        listenReporterForTest =
-            if (!enabled) null
-            else ListenReporter(
-                thresholdSec = cn.spw.kugou.lite.sidecar.Settings.listenReportThresholdSec,
-                reportFn = { mixsongid, playedMs ->
-                    cn.spw.kugou.lite.sidecar.KugouApi.reportListenEnd(mixsongid, playedMs)
-                },
-                startFn = { mixsongid ->
-                    cn.spw.kugou.lite.sidecar.KugouApi.reportListenStart(mixsongid).also { ok ->
-                        Diag.info(TAG, "播放历史上报 start：$mixsongid → ${if (ok) "成功" else "未确认"}")
-                    }
-                },
-            )
-        playHistoryUploaderForTest = if (!enabled) null else buildPlayHistoryUploader()
+        if (cn.spw.kugou.lite.sidecar.SidecarManager.isRunning()) {
+            runCatching {
+                reportDispatch {
+                    runCatching { cn.spw.kugou.lite.sidecar.KugouApi.flushPlaybackReport() }
+                }
+            }
+        }
     }
 
     /** PiscesMediaMonitor 缓存（R21）；Progress 的 value 取法复用 stateFlowValueMethod。 */

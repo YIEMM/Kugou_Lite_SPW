@@ -1,229 +1,482 @@
 package cn.spw.kugou.lite.mv
 
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asComposeImageBitmap
 import cn.spw.kugou.lite.diag.Diag
-import dev.gaboron.spwmedia.protocol.PlayerOptions
-import dev.gaboron.spwmedia.sdk.MediaRuntime
-import dev.gaboron.spwmedia.sdk.MediaRuntimeException
-import dev.gaboron.spwmedia.sdk.Player
-import dev.gaboron.spwmedia.protocol.PlayerState
-import dev.gaboron.spwmedia.sdk.SharedBuffer
-import java.util.concurrent.CompletionStage
+import cn.spw.kugou.lite.sidecar.NativeBridge
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.ImageInfo
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
- * MV 播放引擎：把 SPW Media Runtime 的 libmpv 播放器包成插件能用的形态。
+ * MV 播放状态快照（替代原 SPW Media Runtime 的 `PlayerState`）。
+ */
+data class MvPlayerState(
+    val positionSeconds: Double = 0.0,
+    val durationSeconds: Double = 0.0,
+    val paused: Boolean = true,
+)
+
+/**
+ * 真·内嵌 MV 播放引擎 —— 不依赖外部「SPW Media Runtime」插件，也不弹外部浏览器窗口。
  *
- * ## 为什么要有这一层
+ * ## 实现原理
  *
- * 1. **依赖是外部的**：解码器在用户从创意工坊安装的「SPW Media Runtime」插件里。
- *    Runtime 没装/没启用时 [MediaRuntime.connect] 会抛 RUNTIME_UNAVAILABLE，
- *    必须变成一句「去看日志里的降级原因」而不是让整个页面崩掉（R22）。
- * 2. **线程归属**：SDK 的完成回调都在它自己的后台线程，Compose 状态必须在主线程改，
- *    这一层统一做切换，避免每个调用点各自 remember 一个 Handler。
- * 3. **资源所有权**：SharedBuffer 必须先于 Player 关闭，Player 必须先于 MediaRuntime 关闭。
- *    顺序写错会留下泄漏的 mmap，或让下次打开报 session 已失效。
- *
- * ## 为什么请求帧而不是用 libmpv 自己的窗口
- *
- * 需求是「插件内新开一页、大画面 + 控制条」，画面必须和插件的 Compose 界面同子树
- * 才能共享主题、跟随窗口缩放、被全屏按钮接管。用独立窗口（parentWindow/HWND）
- * 会变成一个漂浮的子系统，无法嵌进宿主页面。代价是帧要走 CPU 上传，
- * 所以按官方建议从 960x540 起步，而不是 1080P。
+ * 1. 本机回环随机端口起一个基于纯 `java.base` [ServerSocket] 的流式反向代理（`/stream?t=...`），
+ *    补齐 `User-Agent` / `Referer` 并透传 HTTP `Range`（206 Partial Content），不依赖 `jdk.httpserver`。
+ * 2. 通过 `kugou_bridge.dll` 内置的 Windows Media Foundation（`IMFMediaEngine` + D3D11 离屏帧服务）
+ *    直接硬件解码本地回环流：音频由系统原生管线直出并自动音画同步，视频帧通过 [pollFrame]
+ *    回读并转为 Compose [ImageBitmap]，直接内嵌渲染在 Salt Player 页面内。
  */
 class MvPlayerEngine {
 
     private companion object {
         const val TAG = "MvPlayer"
-
-        /**
-         * 请求帧的尺寸。
-         *
-         * 上游文档明确：软件帧 + CPU 上传会限制帧率，普通显示建议从 960x540 开始。
-         * 这里 16:9 取 960x540：MV 基本都是 16:9，够看清画面，帧率也不至于掉。
-         * 播放器内部仍是原始分辨率解码，缩放只发生在交付给我的这一帧。
-         */
-        const val FRAME_WIDTH = 960
-        const val FRAME_HEIGHT = 540
-
-        /**
-         * 连接与打开播放器的等待上限（秒）。
-         *
-         * SDK 自身的请求超时是 120s，但「点开 MV 转圈两分钟」对用户等于卡死。
-         * 这里给 20s：libmpv 初始化 + 建立解码链在正常机器上是秒级，
-         * 超过 20s 基本就是 Runtime 自身没起来，早报错早让用户看到原因。
-         */
-        const val CONNECT_TIMEOUT_SEC = 20L
-
-        /** 与 spmod 配置里的 PluginId 一致；Runtime 按插件维度分配 token。 */
-        const val PLUGIN_ID = "cn.spw.kugou.lite"
+        const val LOOPBACK = "127.0.0.1"
+        const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 
-    /** Runtime 连接状态，供界面显示不同的降级文案。 */
+    /** 引擎状态，供 [cn.spw.kugou.lite.ui.MvPlayerPage] 展示。 */
     enum class Status {
-        /** 还没连。 */
         Idle,
-        /** 正在连。 */
         Connecting,
-        /** 已连上，可用。 */
         Ready,
-        /** 本机没有装/没启用 SPW Media Runtime。 */
-        RuntimeMissing,
-        /** 连上了但 playback 能力不可用（平台不支持或初始化失败）。 */
-        PlaybackUnavailable,
-        /** 其他错误。 */
         Failed,
     }
+
+    private data class HttpReq(
+        val method: String,
+        val path: String,
+        val rawQuery: String?,
+        val headers: Map<String, String>,
+    )
 
     @Volatile
     var status: Status = Status.Idle
         private set
 
-    /** 最近一次失败的可诊断原因（进日志、也显示在页面上）。 */
     @Volatile
     var lastError: String? = null
         private set
 
-    private var runtime: MediaRuntime? = null
-    private var player: Player? = null
-    private var buffer: SharedBuffer? = null
+    @Volatile
+    private var snapshot: MvPlayerState = MvPlayerState()
 
-    /** 已请求的帧缓冲；页面用 [frames] 拿。 */
-    val frames: SharedBuffer? get() = buffer
+    @Volatile
+    private var currentUrl: String? = null
 
-    /**
-     * 连接 Runtime 并打开一个播放器。阻塞调用，必须在后台线程跑。
-     *
-     * 幂等：已就绪时直接返回 true。
-     */
-    fun connect(): Boolean {
-        if (status == Status.Ready && player != null) return true
+    @Volatile
+    private var volume01: Double = 1.0
+
+    @Volatile
+    private var pendingSeekSeconds: Double = 0.0
+
+    @Volatile
+    private var mvHandle: Long = 0L
+
+    @Volatile
+    private var currentSeq: Int = 0
+
+    @Volatile
+    private var serverRunning = false
+
+    private val nativeLock = ReentrantReadWriteLock()
+    private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerPool: ExecutorService? = null
+    private var token: String = UUID.randomUUID().toString().replace("-", "")
+    private val streamSeq = AtomicInteger(0)
+
+    // 帧复用缓冲（仅由 pollFrame 线程调用）：预分配 1280×720 BGRA，避免每帧 3.7MB GC 抖动
+    private val dimsBuf = IntArray(2)
+    private val stateBuf = DoubleArray(4)
+    private var bgraBuf = ByteArray(1280 * 720 * 4)
+
+    /** 打开（或切换）视频地址，启动内嵌 Media Foundation 播放会话。 */
+    @Synchronized
+    fun open(url: String, title: String = "MV 播放", resumeSeconds: Double = 0.0): Boolean {
         status = Status.Connecting
         lastError = null
+        closeNativePlayer()
+        val seq = streamSeq.incrementAndGet()
+        currentSeq = seq
+        currentUrl = url
+        pendingSeekSeconds = resumeSeconds.coerceAtLeast(0.0)
+        snapshot = MvPlayerState(positionSeconds = pendingSeekSeconds, paused = false)
 
-        // 先做一次轻量存在性判断，省掉一次异常路径。
-        // isInstalled() 只查 JMX 里有没有注册 MBean，不初始化任何原生库。
-        val installed = runCatching { MediaRuntime.isInstalled() }.getOrDefault(false)
-        if (!installed) {
-            status = Status.RuntimeMissing
-            lastError = "未检测到 SPW Media Runtime（DEPENDENCY_MISSING）"
-            Diag.warn(TAG, "MV 播放不可用：$lastError")
-            return false
-        }
-
-        val connected = try {
-            MediaRuntime.connect(PLUGIN_ID)
-        } catch (e: MediaRuntimeException) {
-            val detail = e.detail
-            status = if (detail?.code == "RUNTIME_UNAVAILABLE") Status.RuntimeMissing else Status.Failed
-            lastError = "${detail?.code ?: "CONNECT_FAILED"}：${e.message ?: "连接媒体运行时失败"}"
-            Diag.warn(TAG, "MV 播放不可用：$lastError")
-            return false
-        } catch (e: Throwable) {
-            status = Status.Failed
-            lastError = "连接媒体运行时失败：${e.javaClass.simpleName}: ${e.message}"
-            Diag.warn(TAG, lastError.orEmpty())
-            return false
-        }
-
-        // 能力协商：playback 不可用时不要在页面上画一个永远黑着的播放器。
-        val playbackOk = runCatching {
-            connected.capabilities().firstOrNull { it.id == "playback" }?.available == true
-        }.getOrDefault(false)
-        if (!playbackOk) {
-            runCatching { connected.close() }
-            status = Status.PlaybackUnavailable
-            lastError = "媒体运行时未提供 playback 能力（平台不支持或初始化失败）"
-            Diag.warn(TAG, lastError.orEmpty())
-            return false
-        }
-
-        runtime = connected
-        status = Status.Ready
-        Diag.info(TAG, "媒体运行时已连接，playback 可用")
-        return true
-    }
-
-    /**
-     * 打开播放器并加载 [url]。阻塞，后台线程。
-     *
-     * @return 成功返回 true；失败时 [lastError] 有原因
-     */
-    fun open(url: String): Boolean {
-        if (!connect()) return false
-        closePlayer()
-
-        val rt = runtime ?: return false
         return try {
-            val options = PlayerOptions(
-                // MV 基本都是 H.264/H.265 + 硬件可解；auto-safe 在驱动不支持时自动回落软解。
-                hardwareDecoding = "auto-safe",
-                frameWidth = FRAME_WIDTH,
-                frameHeight = FRAME_HEIGHT,
-            )
-            val p = await(rt.playback.open(options).result) { it }
-            player = p
-            // load 的完成只代表命令被接受，真正的加载结果看 state()/events。
-            runCatching { p.load(url) }
-            runCatching { p.setVolume(100.0) }
-            p.setOption("pause", "no")
-            buffer = runCatching { p.frames() }.getOrNull()
+            if (!NativeBridge.isPrepared()) {
+                throw IllegalStateException("原生桥接库尚未初始化")
+            }
+            ensureServer()
+            val port = serverSocket!!.localPort
+            val streamUrl = "http://$LOOPBACK:$port/stream?t=$token&v=$seq"
+            val handle = NativeBridge.mvOpen(streamUrl)
+            if (handle == 0L) {
+                val nativeErr = NativeBridge.mvLastError().ifBlank { "未知错误（请确认已重新编译 kugou_bridge.dll）" }
+                throw IllegalStateException(nativeErr)
+            }
+            nativeLock.write {
+                mvHandle = handle
+                if (volume01 < 0.999) {
+                    NativeBridge.mvSetVolume(handle, volume01)
+                }
+            }
             status = Status.Ready
-            Diag.info(TAG, "MV 播放器已打开：${url.take(64)}…（帧=${FRAME_WIDTH}x$FRAME_HEIGHT）")
+            Diag.info(TAG, "内嵌 MV 播放器已就绪：$title（端口=$port, v=$seq）")
             true
         } catch (e: Throwable) {
             status = Status.Failed
-            lastError = "打开 MV 播放器失败：${unwrapMessage(e)}"
+            lastError = "启动内嵌 MV 播放器失败：${e.message ?: e.javaClass.simpleName}"
             Diag.warn(TAG, lastError.orEmpty())
-            closePlayer()
             false
         }
     }
 
-    /** 播放。 */
-    fun play() = bracket { it.play() }
+    /** 当前原始视频直链（供排障/复制）。 */
+    fun sourceUrl(): String? = currentUrl
 
-    /** 暂停。 */
-    fun pause() = bracket { it.pause() }
+    fun play() {
+        nativeLock.read {
+            val h = mvHandle
+            if (h != 0L) NativeBridge.mvPlay(h)
+        }
+        snapshot = snapshot.copy(paused = false)
+    }
 
-    /** 跳转到指定秒。 */
-    fun seek(seconds: Double) = bracket { it.seek(seconds.coerceAtLeast(0.0)) }
+    fun pause() {
+        nativeLock.read {
+            val h = mvHandle
+            if (h != 0L) NativeBridge.mvPause(h)
+        }
+        snapshot = snapshot.copy(paused = true)
+    }
 
-    /** 音量 0..100。 */
-    fun setVolume(percent: Double) = bracket { it.setVolume(percent.coerceIn(0.0, 100.0)) }
+    fun seek(seconds: Double) {
+        val s = seconds.coerceAtLeast(0.0)
+        pendingSeekSeconds = 0.0
+        nativeLock.read {
+            val h = mvHandle
+            if (h != 0L) NativeBridge.mvSeek(h, s)
+        }
+        snapshot = snapshot.copy(positionSeconds = s)
+    }
 
-    /** 当前状态快照；播放器未就绪时返回 null。 */
-    fun state(): PlayerState? = runCatching { player?.state() }.getOrNull()
-
-    private inline fun bracket(block: (Player) -> CompletionStage<*>?) {
-        val p = player ?: return
-        runCatching { block(p) }.onFailure { e ->
-            Diag.warn(TAG, "MV 播放控制失败：${unwrapMessage(e)}")
+    fun setVolume(percent: Double) {
+        val v = (percent.coerceIn(0.0, 100.0) / 100.0)
+        volume01 = v
+        nativeLock.read {
+            val h = mvHandle
+            if (h != 0L) NativeBridge.mvSetVolume(h, v)
         }
     }
 
-    /** 关播放器但保留 Runtime 连接（切清晰度时用）。 */
-    fun closePlayer() {
-        // 顺序有讲究：帧视图必须先于产出它的会话关闭，否则 mmap 会悬空。
-        runCatching { buffer?.close() }
-        buffer = null
-        runCatching { player?.close() }
-        player = null
+    /** 拉取最新播放进度与状态；若存在切换清晰度后的续播点，元数据就绪后自动跳转。 */
+    fun state(): MvPlayerState {
+        nativeLock.read {
+            val h = mvHandle
+            if (h != 0L && NativeBridge.mvGetState(h, stateBuf)) {
+                val pos = stateBuf[0].coerceAtLeast(0.0)
+                val dur = stateBuf[1].coerceAtLeast(0.0)
+                val paused = stateBuf[2] >= 0.5
+                val errCode = stateBuf[3].toInt()
+                if (pendingSeekSeconds > 0.5 && dur > 0.0) {
+                    val target = pendingSeekSeconds.coerceAtMost((dur - 0.5).coerceAtLeast(0.0))
+                    pendingSeekSeconds = 0.0
+                    NativeBridge.mvSeek(h, target)
+                }
+                if (errCode != 0 && dur <= 0.0 && status == Status.Ready) {
+                    lastError = "视频流解码失败（MediaEngine error=$errCode）"
+                    status = Status.Failed
+                }
+                snapshot = MvPlayerState(positionSeconds = pos, durationSeconds = dur, paused = paused)
+            }
+        }
+        return snapshot
     }
 
-    /** 彻底释放：页面销毁时调用。 */
+    /**
+     * 拉取一帧新的解码视频画面并转为 Compose [ImageBitmap]。
+     * 直接将 D3D11 硬解出的 BGRA_8888 写入复用缓冲并喂给 Skia Bitmap，跳过 BufferedImage 逐像素转换。
+     * 若当前时间点无新帧返回 `null`（调用方保留上一帧即可）。
+     */
+    fun pollFrame(): ImageBitmap? {
+        val rc = nativeLock.read {
+            val h = mvHandle
+            if (h == 0L) return null
+            NativeBridge.mvPollFrameInto(h, bgraBuf, dimsBuf)
+        }
+        if (rc == -1) {
+            val need = dimsBuf[0] * dimsBuf[1] * 4
+            if (need > 0 && need > bgraBuf.size) {
+                bgraBuf = ByteArray(need)
+            }
+            return null
+        }
+        if (rc != 1) return null
+        val w = dimsBuf[0]
+        val hPx = dimsBuf[1]
+        if (w <= 0 || hPx <= 0 || bgraBuf.size < w * hPx * 4) return null
+
+        val skiaBmp = Bitmap()
+        skiaBmp.installPixels(
+            ImageInfo(w, hPx, ColorType.BGRA_8888, ColorAlphaType.OPAQUE),
+            bgraBuf,
+            w * 4,
+        )
+        skiaBmp.setImmutable()
+        return skiaBmp.asComposeImageBitmap()
+    }
+
+    @Synchronized
+    fun closePlayer() {
+        currentSeq = 0
+        currentUrl = null
+        closeNativePlayer()
+    }
+
+    @Synchronized
     fun shutdown() {
         closePlayer()
-        runCatching { runtime?.close() }
-        runtime = null
+        serverRunning = false
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptThread = null
+        runCatching { workerPool?.shutdownNow() }
+        workerPool = null
+        bgraBuf = ByteArray(0)
         status = Status.Idle
+        snapshot = MvPlayerState()
     }
 
-    /** 把 SDK 的异步结果同步等回来（本类所有方法都在后台线程被调用）。 */
-    private fun <T, R> await(stage: CompletionStage<T>, map: (T) -> R): R =
-        map(stage.toCompletableFuture().get(CONNECT_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS))
+    private fun closeNativePlayer() {
+        val h = nativeLock.write {
+            val old = mvHandle
+            mvHandle = 0L
+            old
+        }
+        if (h != 0L) {
+            runCatching { NativeBridge.mvClose(h) }
+        }
+    }
 
-    private fun unwrapMessage(e: Throwable): String {
-        val detail = MediaRuntimeException.unwrap(e)?.detail
-        if (detail != null) return "${detail.code}：${e.message ?: ""}"
-        return "${e.javaClass.simpleName}: ${e.message ?: ""}"
+    // ------------------------------------------------------------ 内嵌 HTTP 流式代理（纯 java.base ServerSocket）
+
+    private fun ensureServer() {
+        if (serverSocket != null && serverRunning) return
+        token = UUID.randomUUID().toString().replace("-", "")
+        val ss = ServerSocket(0, 50, InetAddress.getByName(LOOPBACK))
+        val pool = Executors.newCachedThreadPool { r ->
+            Thread(r, "mv-http-worker").apply { isDaemon = true }
+        }
+        serverSocket = ss
+        workerPool = pool
+        serverRunning = true
+
+        val acceptor = Thread({
+            while (serverRunning && !ss.isClosed) {
+                val client = try {
+                    ss.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                try {
+                    pool.execute { handleClient(client) }
+                } catch (_: Throwable) {
+                    runCatching { client.close() }
+                }
+            }
+        }, "mv-http-accept").apply {
+            isDaemon = true
+            start()
+        }
+        acceptThread = acceptor
+    }
+
+    private fun handleClient(socket: Socket) {
+        socket.use { s ->
+            runCatching {
+                s.soTimeout = 15_000
+                val input = BufferedInputStream(s.getInputStream())
+                val output = BufferedOutputStream(s.getOutputStream())
+                val req = readHttpRequest(input) ?: return
+                if (req.path == "/stream") {
+                    handleStreamProxy(req, output)
+                } else {
+                    sendText(output, 404, "text/plain; charset=utf-8", "not found")
+                }
+                output.flush()
+            }
+        }
+    }
+
+    private fun readHttpRequest(input: InputStream): HttpReq? {
+        val requestLine = readAsciiLine(input) ?: return null
+        if (requestLine.isEmpty()) return null
+        val parts = requestLine.split(' ')
+        if (parts.size < 2) return null
+        val method = parts[0].uppercase(Locale.ROOT)
+        val rawTarget = parts[1]
+        val qIdx = rawTarget.indexOf('?')
+        val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+        val rawQuery = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else null
+
+        val headers = LinkedHashMap<String, String>()
+        while (true) {
+            val line = readAsciiLine(input) ?: break
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+                val value = line.substring(colon + 1).trim()
+                headers[key] = value
+            }
+        }
+        return HttpReq(method, path, rawQuery, headers)
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val baos = ByteArrayOutputStream(128)
+        var gotAny = false
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (gotAny) baos.toString(StandardCharsets.ISO_8859_1) else null
+            gotAny = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+            if (baos.size() > 8192) break
+        }
+        return baos.toString(StandardCharsets.ISO_8859_1)
+    }
+
+    private fun validToken(req: HttpReq): Boolean {
+        val q = req.rawQuery ?: return false
+        val t = q.split("&")
+            .firstOrNull { it.startsWith("t=") }
+            ?.removePrefix("t=")
+            ?: return false
+        return t == token
+    }
+
+    private fun handleStreamProxy(req: HttpReq, out: OutputStream) {
+        if (!validToken(req)) {
+            sendText(out, 403, "text/plain; charset=utf-8", "forbidden")
+            return
+        }
+        val reqSeq = req.rawQuery?.split("&")?.firstOrNull { it.startsWith("v=") }?.removePrefix("v=")?.toIntOrNull()
+        if (reqSeq != null && reqSeq != currentSeq) {
+            sendText(out, 404, "text/plain; charset=utf-8", "stale stream")
+            return
+        }
+        val target = currentUrl
+        if (target.isNullOrBlank()) {
+            sendText(out, 404, "text/plain; charset=utf-8", "no video")
+            return
+        }
+
+        var conn: HttpURLConnection? = null
+        try {
+            val targetUri = URI(target)
+            conn = (targetUri.toURL().openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10_000
+                readTimeout = 30_000
+                requestMethod = if (req.method == "HEAD") "HEAD" else "GET"
+                setRequestProperty("User-Agent", USER_AGENT)
+                if (!targetUri.host.isNullOrBlank()) {
+                    setRequestProperty("Referer", URI(targetUri.scheme, targetUri.host, "/", null).toASCIIString())
+                }
+                val range = req.headers["range"]
+                if (!range.isNullOrBlank()) {
+                    setRequestProperty("Range", range)
+                }
+            }
+
+            val code = conn.responseCode
+            val contentType = conn.contentType ?: "video/mp4"
+            val contentLength = conn.contentLengthLong
+            val contentRange = conn.getHeaderField("Content-Range")
+            val acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+
+            val head = StringBuilder(256)
+                .append("HTTP/1.1 ").append(code).append(' ').append(reasonPhrase(code)).append("\r\n")
+                .append("Content-Type: ").append(contentType).append("\r\n")
+                .append("Accept-Ranges: ").append(acceptRanges).append("\r\n")
+                .append("Cache-Control: no-store\r\n")
+                .append("Connection: close\r\n")
+            if (!contentRange.isNullOrBlank()) {
+                head.append("Content-Range: ").append(contentRange).append("\r\n")
+            }
+            if (contentLength >= 0) {
+                head.append("Content-Length: ").append(contentLength).append("\r\n")
+            }
+            head.append("\r\n")
+            out.write(head.toString().toByteArray(StandardCharsets.ISO_8859_1))
+            out.flush()
+
+            if (req.method != "HEAD") {
+                val input = if (code >= 400) conn.errorStream else conn.inputStream
+                if (input != null) {
+                    input.use { src ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = src.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // 拖动进度或切换清晰度时 Media Foundation 主动断开旧连接，属于正常行为
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun sendText(out: OutputStream, code: Int, contentType: String, body: String) {
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        val head = StringBuilder(160)
+            .append("HTTP/1.1 ").append(code).append(' ').append(reasonPhrase(code)).append("\r\n")
+            .append("Content-Type: ").append(contentType).append("\r\n")
+            .append("Content-Length: ").append(bytes.size).append("\r\n")
+            .append("Cache-Control: no-store\r\n")
+            .append("Connection: close\r\n\r\n")
+            .toString()
+        out.write(head.toByteArray(StandardCharsets.ISO_8859_1))
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun reasonPhrase(code: Int): String = when (code) {
+        200 -> "OK"
+        206 -> "Partial Content"
+        400 -> "Bad Request"
+        403 -> "Forbidden"
+        404 -> "Not Found"
+        416 -> "Range Not Satisfiable"
+        else -> "Status"
     }
 }

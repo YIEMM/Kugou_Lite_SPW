@@ -2,17 +2,25 @@ package cn.spw.kugou.lite.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.ui.text.style.TextOverflow
+import cn.spw.kugou.lite.host.MiniNoticeTone
+import cn.spw.kugou.lite.host.MiniPlayerNotice
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -221,3 +229,113 @@ internal fun capsulePerimeter(width: Float, height: Float, cornerRadius: Float):
 
 /** 等待光带沿边缘跑过的比例（0..1），1.3 秒一圈，与 [capsuleSpinDegrees] 同周期。 */
 internal fun capsuleTravel(tMs: Long): Float = capsuleSpinDegrees(tMs) / 360f
+
+/**
+ * 播放栏上方的悬浮提示胶囊：与 [BufferCapsule] 共用宿主播放栏实时毛玻璃（[miniPlayerGlassSource]），
+ * 用于承载风控、登录失效、频控与无版权等播放提示，不再挤占歌单页面正文空间。
+ */
+@OptIn(UnstableSaltUiApi::class)
+@Composable
+internal fun MiniPlayerNoticeCapsule(
+    notice: MiniPlayerNotice,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(20.dp)
+    val textColor = SaltTheme.colors.text
+    val glass = miniPlayerGlassSource()
+    val dotColor = when (notice.tone) {
+        MiniNoticeTone.Warning -> Color(0xFFFF9F0A)
+        MiniNoticeTone.Accent -> ACCENT_A
+        MiniNoticeTone.Neutral -> textColor.copy(alpha = 0.55f)
+    }
+    val borderColor = when (notice.tone) {
+        MiniNoticeTone.Warning -> Color(0xFFFF9F0A).copy(alpha = 0.42f)
+        MiniNoticeTone.Accent -> ACCENT_A.copy(alpha = 0.42f)
+        MiniNoticeTone.Neutral -> textColor.copy(alpha = 0.14f)
+    }
+    val base = if (glass != null) {
+        modifier
+            .height(40.dp)
+            .glass(source = glass, shape = shape, effect = SaltTheme.glassEffect)
+            .clip(shape)
+            .border(0.8.dp, borderColor, shape)
+    } else {
+        modifier
+            .height(40.dp)
+            .clip(shape)
+            .background(SaltTheme.colors.background.copy(alpha = 0.82f), shape)
+            .border(0.8.dp, borderColor, shape)
+    }
+
+    Row(
+        modifier = base.padding(start = 13.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        BasicText(
+            text = notice.text,
+            style = TextStyle(
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = textColor.copy(alpha = 0.92f),
+            ),
+            modifier = Modifier.widthIn(max = 380.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val actionLabel = notice.actionLabel
+        val onAction = notice.onAction
+        if (actionLabel != null && onAction != null) {
+            val pillBg = when (notice.tone) {
+                MiniNoticeTone.Warning -> Color(0xFFFF9F0A).copy(alpha = 0.24f)
+                MiniNoticeTone.Accent -> ACCENT_A.copy(alpha = 0.24f)
+                MiniNoticeTone.Neutral -> textColor.copy(alpha = 0.12f)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(pillBg)
+                    .border(0.6.dp, borderColor, RoundedCornerShape(12.dp))
+                    .clickable {
+                        onDismiss()
+                        onAction()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(
+                    text = actionLabel,
+                    style = TextStyle(
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textColor,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .clickable { onDismiss() },
+            contentAlignment = Alignment.Center,
+        ) {
+            BasicText(
+                text = "×",
+                style = TextStyle(
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = textColor.copy(alpha = 0.55f),
+                ),
+            )
+        }
+    }
+}

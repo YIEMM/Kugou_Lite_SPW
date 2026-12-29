@@ -1,6 +1,11 @@
 package cn.spw.kugou.lite.ui
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,15 +18,30 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.sp
+import cn.spw.kugou.lite.sidecar.ArtistRef
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,9 +60,18 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.MvApi
+import cn.spw.kugou.lite.sidecar.Settings
 import androidx.compose.ui.input.pointer.onPointerEvent
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.hypot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
@@ -71,16 +100,157 @@ import androidx.compose.ui.layout.onSizeChanged
 internal const val TABLE_ALBUM_MIN_WIDTH_DP = 440f
 
 /** 表格行高（dp）。 */
-internal const val TABLE_ROW_HEIGHT_DP = 65
+internal const val TABLE_ROW_HEIGHT_DP = 64
 
 /** 表格行大封面尺寸（dp）。 */
 internal const val TABLE_COVER_DP = 48
 
-/** 表格行的可点单元（歌手名/专辑名单独可跳转时由页面传入）。 */
+/**
+ * 全局共享的当前播放曲目 ID（由顶层 KugouLitePage 单一协程每 700ms 同步一次），
+ * 供所有列表行零开销高亮当前播放曲目，无需每行各自开协程。
+ */
+internal object NowPlayingUiState {
+    var currentTrackId by mutableStateOf("")
+
+    fun matches(song: Song?): Boolean {
+        if (song == null || song.hash.isBlank()) return false
+        val tid = currentTrackId
+        if (tid.isBlank()) return false
+        return tid.equals("kugou-${song.hash}", ignoreCase = true) ||
+            tid.endsWith(song.hash, ignoreCase = true)
+    }
+}
+
+/** 当前播放行的三柱动态律动条（Apple Music / Salt Player 风格）。 */
+@Composable
+private fun MiniPlayingEq(color: Color, modifier: Modifier = Modifier) {
+    val tr = rememberInfiniteTransition(label = "mini-eq")
+    val b1 by tr.animateFloat(
+        initialValue = 0.28f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(420, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "eq1",
+    )
+    val b2 by tr.animateFloat(
+        initialValue = 0.95f,
+        targetValue = 0.32f,
+        animationSpec = infiniteRepeatable(tween(520, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "eq2",
+    )
+    val b3 by tr.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0.88f,
+        animationSpec = infiniteRepeatable(tween(370, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "eq3",
+    )
+    Row(
+        modifier = modifier.height(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        listOf(b1, b2, b3).forEach { frac ->
+            Box(
+                modifier = Modifier
+                    .width(2.5.dp)
+                    .height((14f * frac).dp)
+                    .clip(RoundedCornerShape(1.5.dp))
+                    .background(color),
+            )
+        }
+    }
+}
+
+/** 表格行的可点单元（歌手名/专辑名单独可跳转时由页面传入；支持多歌手逐个拆分点击）。 */
 internal data class DataTableCells(
     val onArtist: ((String) -> Unit)? = null,
     val onAlbum: ((String) -> Unit)? = null,
+    val artists: List<ArtistRef> = emptyList(),
+    val onArtistRef: ((ArtistRef) -> Unit)? = null,
 )
+
+/**
+ * 多歌手可点行：将「歌手A、歌手B」按结构化 [ArtistRef] 逐个拆分渲染，
+ * 每个歌手独立悬停高亮与下划线、点击直达对应歌手页；若无结构化列表则回退为整体文本。
+ */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+internal fun ArtistLinksText(
+    artists: List<ArtistRef>,
+    fallbackText: String,
+    color: Color,
+    hoverColor: Color,
+    fontSize: TextUnit = 12.sp,
+    modifier: Modifier = Modifier,
+    onArtistClick: ((ArtistRef) -> Unit)? = null,
+    fallbackClick: ((String) -> Unit)? = null,
+) {
+    val namedArtists = remember(artists) { artists.filter { it.name.isNotBlank() } }
+    if (namedArtists.isNotEmpty() && onArtistClick != null && namedArtists.any { it.id.isNotBlank() }) {
+        Row(
+            modifier = modifier,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            namedArtists.forEachIndexed { idx, ref ->
+                if (idx > 0) {
+                    BasicText(
+                        text = "、",
+                        style = TextStyle(color = color, fontSize = fontSize),
+                        maxLines = 1,
+                    )
+                }
+                var itemHovered by remember(ref.id, ref.name) { mutableStateOf(false) }
+                val clickable = ref.id.isNotBlank()
+                BasicText(
+                    text = ref.name,
+                    style = TextStyle(
+                        color = if (clickable && itemHovered) hoverColor else color,
+                        fontSize = fontSize,
+                        textDecoration = if (clickable && itemHovered) TextDecoration.Underline else TextDecoration.None,
+                    ),
+                    modifier = Modifier
+                        .then(
+                            if (idx == namedArtists.lastIndex) Modifier.weight(1f, fill = false)
+                            else Modifier,
+                        )
+                        .then(
+                            if (clickable) {
+                                Modifier
+                                    .onPointerEvent(PointerEventType.Enter) { itemHovered = true }
+                                    .onPointerEvent(PointerEventType.Exit) { itemHovered = false }
+                                    .clickable { onArtistClick(ref) }
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    } else {
+        var textHovered by remember(fallbackText) { mutableStateOf(false) }
+        BasicText(
+            text = fallbackText,
+            style = TextStyle(
+                color = if (fallbackClick != null && textHovered) hoverColor else color,
+                fontSize = fontSize,
+                textDecoration = if (fallbackClick != null && textHovered) TextDecoration.Underline else TextDecoration.None,
+            ),
+            modifier = modifier.then(
+                if (fallbackClick != null) {
+                    Modifier
+                        .onPointerEvent(PointerEventType.Enter) { textHovered = true }
+                        .onPointerEvent(PointerEventType.Exit) { textHovered = false }
+                        .clickable { fallbackClick(fallbackText) }
+                } else {
+                    Modifier
+                },
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
 
 /**
  * 懒加载判定：这个 Tab 现在**是否需要发请求**。
@@ -189,6 +359,7 @@ internal fun SlidingTabBar(
     selected: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp,
 ) {
     val c = KugouTheme.colors
     val gap = 16.dp
@@ -216,7 +387,7 @@ internal fun SlidingTabBar(
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
+            .padding(horizontal = horizontalPadding)
             .drawBehind {
                 if (width > 1f) {
                     drawRect(
@@ -309,6 +480,17 @@ internal fun DataTableRow(
     // probePlayability 回写 probed，effectiveBadge 自动升级/降级修正。
     // 右键菜单是否展开（只有传了 onMv / onComments 的行才会用到）
     var menuOpen by remember { mutableStateOf(false) }
+    // MV 可用性：只在右键展开菜单时按需异步查询（有缓存立即命中），确认有 MV 才显示菜单项
+    var mvAvailable by remember(favorite?.albumAudioId, favorite?.hash) {
+        mutableStateOf(favorite?.let { MvApi.hasCachedMv(it) } == true)
+    }
+    LaunchedEffect(menuOpen, favorite?.albumAudioId, favorite?.hash) {
+        if (menuOpen && onMv != null && favorite != null && MvApi.hasCachedMv(favorite) == null) {
+            MvApi.prefetchInfo(favorite) { info ->
+                mvAvailable = info != null
+            }
+        }
+    }
 
     val resolvedBadge = badge ?: favorite?.let { song ->
         BadgePolicy.badgeText(
@@ -318,63 +500,147 @@ internal fun DataTableRow(
             ),
         )
     }
-    Box {
+    val isPlayingRow = NowPlayingUiState.matches(favorite)
+    val rowShape = RoundedCornerShape(12.dp)
+    val rowBg = when {
+        isPlayingRow -> c.accent.copy(alpha = if (c.isDark) 0.14f else 0.10f)
+        hovered -> if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.045f)
+        else -> Color.Transparent
+    }
+    val rowBorder = if (isPlayingRow) c.accent.copy(alpha = 0.30f) else Color.Transparent
+    val coverBorder = if (c.isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.07f)
+
+    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 1.dp)) {
     Row(
         modifier
             .fillMaxWidth()
             .height(TABLE_ROW_HEIGHT_DP.dp)
-            .drawBehind { if (hovered) drawRect(c.hover) }
-            .clickable { onRowClick() }
-            .onPointerEvent(PointerEventType.Enter) { hovered = true }
-            .onPointerEvent(PointerEventType.Exit) { hovered = false }
-            // 右键：只有调用方声明了 onMv 或 onComments 才拦截。
-            //
-            // 宿主没有 ContextMenu 扩展点（SaltUi 未暴露右键菜单包装），
-            // 所以插件自绘 Popup。这里只负责「识别右键并打开菜单」，
-            // 菜单内容由本组件在下方 Popup 里渲染。
-            .onPointerEvent(PointerEventType.Press) { event ->
-                if ((onMv != null || onComments != null) && event.button == PointerButton.Secondary) {
-                    menuOpen = true
+            .clip(rowShape)
+            .background(rowBg)
+            .border(if (isPlayingRow) 0.8.dp else 0.dp, rowBorder, rowShape)
+            .songRowGestures(
+                song = favorite,
+                onPlayList = onRowClick,
+                onOpenMenu = { menuOpen = true },
+                onMv = onMv,
+                onHoverChanged = { hovered = it },
+            )
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 左侧序号槽：正在播放显示动态律动条，悬停切播放三角，静息居中显示序号
+        Box(
+            modifier = Modifier.width(26.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                isPlayingRow -> MiniPlayingEq(c.accent)
+                hovered -> KugouIcon(GameIcons.Play, size = 13.dp, tint = c.accent)
+                else -> BasicText(
+                    text = index,
+                    style = TextStyle(
+                        color = c.faint,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+
+        // 封面：8dp 圆角 + 极细描边 + 悬停半透明播放浮层
+        Box(
+            modifier = Modifier
+                .size(TABLE_COVER_DP.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .border(0.6.dp, coverBorder, RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            CoverBox(coverUrl, TABLE_COVER_DP, 8, label = "$title - $subtitle")
+            if (hovered) {
+                Box(
+                    modifier = Modifier
+                        .size(TABLE_COVER_DP.dp)
+                        .background(Color.Black.copy(alpha = 0.42f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KugouIcon(GameIcons.Play, size = 17.dp, tint = Color.White)
                 }
             }
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text3(text = index, color = c.faint, modifier = Modifier.width(24.dp), maxLines = 1)
-        CoverBox(coverUrl, TABLE_COVER_DP, 4, label = "$title - $subtitle")
-        Column(Modifier.weight(1f)) {
-            Text3(
-                text = title,
-                color = c.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text3(
-                text = subtitle,
-                color = c.muted,
-                modifier = Modifier
-                    .padding(top = 1.dp)
-                    // 行内可点单元（歌手名）：Compose 中子级 pointerInput 先于
-                    // 父级 clickable 取得事件，所以点歌手名会进歌手页、点别处才播放。
-                    // 注意点击区域只有这一行文字（约 14px 高），要点准。
-                    .then(
-                        if (cells.onArtist != null) {
-                            Modifier.clickable { cells.onArtist.invoke(subtitle) }
-                        } else {
-                            Modifier
-                        },
+        }
+
+        // 标题 + 歌手：宽屏按 1.55 : 1 与专辑列自适应分配，不再中间大片留白
+        Column(
+            modifier = Modifier.weight(1.55f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                BasicText(
+                    text = title,
+                    style = TextStyle(
+                        color = if (isPlayingRow) c.accent else c.text,
+                        fontSize = 14.sp,
+                        fontWeight = if (isPlayingRow) FontWeight.SemiBold else FontWeight.Medium,
                     ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                // 无版权 / 受限小标签紧贴标题右侧，不挤占专辑列与收藏按钮的垂直对齐
+                if (resolvedBadge != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (c.isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.06f))
+                            .border(0.6.dp, if (c.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.10f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = resolvedBadge,
+                            style = TextStyle(
+                                color = c.muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            val resolvedArtists = cells.artists.ifEmpty { favorite?.artists.orEmpty() }
+            val resolvedArtistClick: ((ArtistRef) -> Unit)? = cells.onArtistRef
+                ?: if (resolvedArtists.any { it.id.isNotBlank() }) {
+                    { ref -> PageNav.openArtist(ref.id, ref.name) }
+                } else null
+            ArtistLinksText(
+                artists = resolvedArtists,
+                fallbackText = subtitle,
+                color = c.muted,
+                hoverColor = c.text,
+                fontSize = 12.sp,
+                onArtistClick = resolvedArtistClick,
+                fallbackClick = cells.onArtist,
             )
         }
+
+        // 专辑列：自适应比例，宽屏完整展示专辑名不再被 110dp 截断
         if (showAlbum) {
-            Text3(
+            BasicText(
                 text = album.orEmpty(),
-                color = c.muted,
+                style = TextStyle(
+                    color = if (hovered && cells.onAlbum != null) c.text.copy(alpha = 0.82f) else c.muted,
+                    fontSize = 12.5.sp,
+                ),
                 modifier = Modifier
-                    .width(110.dp)
+                    .weight(1f)
+                    .padding(horizontal = 6.dp)
                     .then(
                         if (cells.onAlbum != null) {
                             Modifier.clickable { cells.onAlbum.invoke(album.orEmpty()) }
@@ -386,103 +652,140 @@ internal fun DataTableRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        // 无版权小标签（用户需求：无版权歌曲后面标注出来）
-        if (resolvedBadge != null) {
-            Box(
-                Modifier
-                    .padding(end = 6.dp)
-                    .background(c.subtle, androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                Text3(text = resolvedBadge, color = c.faint, maxLines = 1)
+
+        // 右侧操作区：收藏 + 成绩单 + 悬停更多「•••」按钮 + 右对齐时长
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (favorite != null) FavoriteButton(favorite)
+            if (onRanking != null) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable { onRanking.invoke() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KugouIcon(GameIcons.Chart, size = 14.dp, tint = if (hovered) c.text else c.faint)
+                }
             }
-        }
-        // 收藏按钮（N11）：只有传了 favorite 的行才显示
-        if (favorite != null) FavoriteButton(favorite)
-        // 成绩单入口（T6）：只有传了 onRanking 的行才显示
-        if (onRanking != null) {
-            Text3(
-                text = "榜",
-                color = c.faint,
+            // 悬停显示的「•••」快捷入口，左键直接打开与右键一致的功能菜单（MV / 评论 / 歌手 / 专辑）
+            Box(
                 modifier = Modifier
-                    .padding(end = 6.dp)
-                    .clickable { onRanking.invoke() },
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(if (hovered || menuOpen) (if (c.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)) else Color.Transparent)
+                    .clickable { menuOpen = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (hovered || menuOpen) {
+                    BasicText(
+                        text = "•••",
+                        style = TextStyle(
+                            color = c.muted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                        ),
+                    )
+                }
+            }
+            BasicText(
+                text = duration,
+                style = TextStyle(
+                    color = if (isPlayingRow) c.accent else c.muted,
+                    fontSize = 12.5.sp,
+                    textAlign = TextAlign.End,
+                ),
+                modifier = Modifier.width(42.dp),
                 maxLines = 1,
             )
         }
-        Text3(
-            text = duration,
-            color = c.muted,
-            modifier = Modifier.width(44.dp),
-            maxLines = 1,
-        )
     }
 
-    // 右键菜单（只有传了 onMv 的行才有）
-    //
-    // 为什么不用 Material3 的 DropdownMenu：本插件**没有** material3 依赖
-    // （只用 compose foundation + 宿主 SaltUI），引入它会在宿主类路径上
-    // 多一份 Material 主题，与宿主外观冲突。所以用基础 Popup 自绘，
-    // 配色全部走 [KugouColors]，与菜单外的界面同一套色。
-    if ((onMv != null || onComments != null) && menuOpen) {
-        Popup(
-            popupPositionProvider = remember {
-                object : PopupPositionProvider {
-                    override fun calculatePosition(
-                        anchorBounds: IntRect,
-                        windowSize: IntSize,
-                        layoutDirection: LayoutDirection,
-                        popupContentSize: IntSize,
-                    ): IntOffset {
-                        // 贴在行左下方；下方放不下时翻到上方
-                        val below = anchorBounds.bottom + 4
-                        val top = if (below + popupContentSize.height <= windowSize.height) {
-                            below
-                        } else {
-                            (anchorBounds.top - popupContentSize.height - 4).coerceAtLeast(0)
-                        }
-                        return IntOffset(anchorBounds.left + 48, top)
-                    }
-                }
+    // 原生 SaltUI 3.1.0 右键菜单（材质、圆角、阴影、动画与宿主一致）。
+    SaltPopupMenu(
+        expanded = menuOpen,
+        onDismissRequest = { menuOpen = false },
+    ) {
+        SaltPopupMenuItem(
+            text = "立即播放",
+            icon = GameIcons.Play,
+            onClick = {
+                menuOpen = false
+                onRowClick()
             },
-            onDismissRequest = { menuOpen = false },
-            properties = PopupProperties(focusable = true),
-        ) {
-            Column(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(c.cardBackground)
-                    .width(120.dp)
-                    .padding(vertical = 4.dp),
-            ) {
-                if (onMv != null) {
-                    Text3(
-                        text = "播放 MV",
-                        color = c.text,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                menuOpen = false
-                                onMv.invoke()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
-                }
-                // 「查看评论」：菜单项恒显示（任何歌都有评论区），弹层内自带加载失败/空态。
-                if (onComments != null) {
-                    Text3(
-                        text = "查看评论",
-                        color = c.text,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                menuOpen = false
-                                onComments.invoke()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
-                }
-            }
+        )
+        if (favorite != null) {
+            SaltPopupMenuItem(
+                text = "下一首播放",
+                icon = GameIcons.Next,
+                onClick = {
+                    menuOpen = false
+                    enqueueRowSong(favorite, RowEnqueueMode.NextOnly)
+                },
+            )
+            SaltPopupMenuItem(
+                text = "插入下一首并切换",
+                icon = GameIcons.Play,
+                onClick = {
+                    menuOpen = false
+                    enqueueRowSong(favorite, RowEnqueueMode.NextAndPlay)
+                },
+            )
+        }
+        if (onMv != null && mvAvailable) {
+            SaltPopupMenuItem(
+                text = "播放 MV",
+                icon = GameIcons.Mv,
+                onClick = {
+                    menuOpen = false
+                    onMv.invoke()
+                },
+            )
+        }
+        if (onComments != null) {
+            SaltPopupMenuItem(
+                text = "查看评论",
+                icon = GameIcons.Comment,
+                onClick = {
+                    menuOpen = false
+                    onComments.invoke()
+                },
+            )
+        }
+        if (onRanking != null) {
+            SaltPopupMenuItem(
+                text = "查看成绩单",
+                icon = GameIcons.Chart,
+                onClick = {
+                    menuOpen = false
+                    onRanking.invoke()
+                },
+            )
+        }
+        if (cells.onArtist != null && subtitle.isNotBlank()) {
+            SaltPopupMenuItem(
+                text = "前往歌手",
+                sub = subtitle,
+                icon = GameIcons.User,
+                onClick = {
+                    menuOpen = false
+                    cells.onArtist.invoke(subtitle)
+                },
+            )
+        }
+        if (cells.onAlbum != null && !album.isNullOrBlank()) {
+            SaltPopupMenuItem(
+                text = "前往专辑",
+                sub = album,
+                icon = GameIcons.Song,
+                onClick = {
+                    menuOpen = false
+                    cells.onAlbum.invoke(album)
+                },
+            )
         }
     }
     }
@@ -506,11 +809,7 @@ internal fun DataTableRow(
  * 查询结果由 [MvApi] 自己缓存 10 分钟，同一首歌重复右键不会再打接口。
  */
 internal fun requestMv(song: Song) {
-    if (!MvApi.hasMvFor(song)) {
-        Diag.info("[mv] 「${song.title}」没有可播放的 MV，静默忽略（确认卡：无 MV 不显示、不跳转）")
-        return
-    }
-    PageNav.openMv(song)
+    MvPromptState.request(song)
 }
 
 /**
@@ -618,4 +917,313 @@ internal fun CoverGridCard(
         )
     }
 }
+
+/** 跨组件同步红心收藏状态（手势快捷收藏后让同行 FavoriteButton 立即刷新）。 */
+internal object FavoriteUiSync {
+    var version by mutableStateOf(0)
+}
+
+/** 曲目行手势识别的轻量状态容器（单行独立持有，避免高频重组分配）。 */
+private class RowGestureTracker {
+    var longPressJob: Job? = null
+    var clickFlushJob: Job? = null
+    var primaryPressed: Boolean = false
+    var longPressFired: Boolean = false
+    var pendingCount: Int = 0
+    var pendingCtrl: Boolean = false
+    var pressPos: Offset? = null
+
+    fun cancelLongPress() {
+        longPressJob?.cancel()
+        longPressJob = null
+    }
+
+    fun resetClicks() {
+        clickFlushJob?.cancel()
+        clickFlushJob = null
+        pendingCount = 0
+    }
+
+    fun cancelAll() {
+        cancelLongPress()
+        resetClicks()
+        primaryPressed = false
+        longPressFired = false
+        pressPos = null
+    }
+}
+
+/**
+ * 统一曲目交互手势修饰符：供 [DataTableRow] 与主页小组件歌曲行（`SectionSongRow` / `RankedSongRow`）共用，
+ * 让全站所有歌曲行一致遵守「设置 → 播放 → 曲目交互」中的键鼠自定义配置。
+ */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+internal fun Modifier.songRowGestures(
+    song: Song?,
+    onPlayList: () -> Unit,
+    onOpenMenu: (() -> Unit)? = null,
+    onMv: (() -> Unit)? = null,
+    onHoverChanged: ((Boolean) -> Unit)? = null,
+): Modifier {
+    val gestureScope = rememberCoroutineScope()
+    val gestureState = remember { RowGestureTracker() }
+    DisposableEffect(Unit) {
+        onDispose { gestureState.cancelAll() }
+    }
+    fun dispatch(action: Settings.RowAction) {
+        when (action) {
+            Settings.RowAction.NONE -> Unit
+            Settings.RowAction.PLAY_LIST -> onPlayList()
+            Settings.RowAction.INSERT_NEXT -> {
+                if (song != null) enqueueRowSong(song, RowEnqueueMode.NextOnly) else onPlayList()
+            }
+            Settings.RowAction.INSERT_NEXT_AND_PLAY -> {
+                if (song != null) enqueueRowSong(song, RowEnqueueMode.NextAndPlay) else onPlayList()
+            }
+            Settings.RowAction.APPEND_QUEUE -> {
+                if (song != null) enqueueRowSong(song, RowEnqueueMode.QueueEnd) else onPlayList()
+            }
+            Settings.RowAction.TOGGLE_FAVORITE -> {
+                if (song != null) toggleRowFavorite(song)
+            }
+            Settings.RowAction.OPEN_MENU -> onOpenMenu?.invoke()
+            Settings.RowAction.PLAY_MV -> {
+                if (onMv != null) {
+                    onMv.invoke()
+                } else {
+                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                        text = "当前列表项不支持直接播放 MV",
+                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                        autoDismissMs = 2000L,
+                    )
+                }
+            }
+        }
+    }
+    return this
+        .pointerHoverIcon(PointerIcon.Hand)
+        .onPointerEvent(PointerEventType.Enter) { onHoverChanged?.invoke(true) }
+        .onPointerEvent(PointerEventType.Exit) {
+            onHoverChanged?.invoke(false)
+            gestureState.primaryPressed = false
+            gestureState.pressPos = null
+            gestureState.cancelLongPress()
+        }
+        .onPointerEvent(PointerEventType.Move) { event ->
+            if (!gestureState.primaryPressed) return@onPointerEvent
+            val pos = event.changes.firstOrNull()?.position ?: return@onPointerEvent
+            val start = gestureState.pressPos ?: return@onPointerEvent
+            if (hypot((pos.x - start.x).toDouble(), (pos.y - start.y).toDouble()) > 10.0) {
+                gestureState.primaryPressed = false
+                gestureState.pressPos = null
+                gestureState.cancelLongPress()
+            }
+        }
+        .onPointerEvent(PointerEventType.Press) { event ->
+            if (event.button == PointerButton.Secondary) {
+                gestureState.cancelAll()
+                onOpenMenu?.invoke()
+                return@onPointerEvent
+            }
+            if (event.changes.any { it.isConsumed }) return@onPointerEvent
+            if (event.button == PointerButton.Tertiary) {
+                gestureState.cancelAll()
+                dispatch(Settings.rowGestureAction(Settings.RowGesture.MIDDLE_CLICK))
+                return@onPointerEvent
+            }
+            if (event.button == PointerButton.Primary) {
+                val ctrl = event.keyboardModifiers.isCtrlPressed
+                val shift = event.keyboardModifiers.isShiftPressed
+                gestureState.primaryPressed = true
+                gestureState.longPressFired = false
+                gestureState.pressPos = event.changes.firstOrNull()?.position
+                gestureState.cancelLongPress()
+                if (!ctrl && !shift && Settings.rowGestureAction(Settings.RowGesture.LONG_PRESS) != Settings.RowAction.NONE) {
+                    gestureState.longPressJob = gestureScope.launch {
+                        delay(480L)
+                        gestureState.primaryPressed = false
+                        gestureState.longPressFired = true
+                        gestureState.resetClicks()
+                        dispatch(Settings.rowGestureAction(Settings.RowGesture.LONG_PRESS))
+                    }
+                }
+            }
+        }
+        .onPointerEvent(PointerEventType.Release) { event ->
+            gestureState.cancelLongPress()
+            if (event.button != PointerButton.Primary) return@onPointerEvent
+            val wasPressedHere = gestureState.primaryPressed
+            gestureState.primaryPressed = false
+            gestureState.pressPos = null
+            if (gestureState.longPressFired) {
+                gestureState.longPressFired = false
+                return@onPointerEvent
+            }
+            if (!wasPressedHere) return@onPointerEvent
+            if (event.changes.any { it.isConsumed }) return@onPointerEvent
+            val ctrl = event.keyboardModifiers.isCtrlPressed
+            val shift = event.keyboardModifiers.isShiftPressed
+            if (shift && !ctrl) {
+                gestureState.resetClicks()
+                dispatch(Settings.rowGestureAction(Settings.RowGesture.SHIFT_CLICK))
+                return@onPointerEvent
+            }
+            if (ctrl != gestureState.pendingCtrl) {
+                gestureState.resetClicks()
+            }
+            gestureState.pendingCtrl = ctrl
+            gestureState.pendingCount += 1
+            gestureState.clickFlushJob?.cancel()
+            if (ctrl) {
+                val hasDouble = Settings.rowGestureAction(Settings.RowGesture.CTRL_DOUBLE_CLICK) != Settings.RowAction.NONE
+                if (!hasDouble) {
+                    gestureState.resetClicks()
+                    dispatch(Settings.rowGestureAction(Settings.RowGesture.CTRL_CLICK))
+                } else if (gestureState.pendingCount >= 2) {
+                    gestureState.resetClicks()
+                    dispatch(Settings.rowGestureAction(Settings.RowGesture.CTRL_DOUBLE_CLICK))
+                } else {
+                    gestureState.clickFlushJob = gestureScope.launch {
+                        delay(240L)
+                        gestureState.resetClicks()
+                        dispatch(Settings.rowGestureAction(Settings.RowGesture.CTRL_CLICK))
+                    }
+                }
+            } else {
+                val hasDouble = Settings.rowGestureAction(Settings.RowGesture.DOUBLE_CLICK) != Settings.RowAction.NONE
+                val hasTriple = Settings.rowGestureAction(Settings.RowGesture.TRIPLE_CLICK) != Settings.RowAction.NONE
+                when {
+                    gestureState.pendingCount == 1 && !hasDouble && !hasTriple -> {
+                        gestureState.resetClicks()
+                        dispatch(Settings.rowGestureAction(Settings.RowGesture.SINGLE_CLICK))
+                    }
+                    gestureState.pendingCount == 2 && !hasTriple -> {
+                        gestureState.resetClicks()
+                        dispatch(Settings.rowGestureAction(Settings.RowGesture.DOUBLE_CLICK))
+                    }
+                    gestureState.pendingCount >= 3 -> {
+                        gestureState.resetClicks()
+                        dispatch(Settings.rowGestureAction(Settings.RowGesture.TRIPLE_CLICK))
+                    }
+                    else -> {
+                        val snap = gestureState.pendingCount
+                        gestureState.clickFlushJob = gestureScope.launch {
+                            delay(240L)
+                            gestureState.resetClicks()
+                            val g = if (snap == 1) Settings.RowGesture.SINGLE_CLICK else Settings.RowGesture.DOUBLE_CLICK
+                            dispatch(Settings.rowGestureAction(g))
+                        }
+                    }
+                }
+            }
+        }
+}
+
+internal enum class RowEnqueueMode { NextOnly, NextAndPlay, QueueEnd }
+
+/**
+ * 统一处理「仅插入下一首 / 插入下一首并切换 / 添加到队尾」及 20028 风控浮层反馈。
+ *
+ * 成功时不重复弹出插件浮层（宿主自身已弹出绿色「当前播放后 / 播放列表末尾」提示），
+ * 避免双弹窗叠压；仅在失败/风控/登录失效时弹出插件浮层。
+ */
+internal fun enqueueRowSong(target: Song, mode: RowEnqueueMode) {
+    val failPrefix = when (mode) {
+        RowEnqueueMode.NextOnly -> "无法加入下一首"
+        RowEnqueueMode.NextAndPlay -> "无法插播切换"
+        RowEnqueueMode.QueueEnd -> "无法添加到队尾"
+    }
+    cn.spw.kugou.lite.sidecar.ApiExec.runInteractive(
+        scope = "play:enqueue",
+        interruptBackground = (mode == RowEnqueueMode.NextAndPlay),
+        onResult = { res ->
+        val ok = res.getOrDefault(false)
+        if (ok) {
+            cn.spw.kugou.lite.host.PlaybackNoticeBar.clear()
+        } else {
+            val reason = cn.spw.kugou.lite.sidecar.KugouApi.lastError ?: "队列不可用或无播放地址"
+            when (classifyPlayFailure(reason)) {
+                PlayFailureKind.RiskControl -> {
+                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                        text = "触发酷狗安全验证（20028），验证后可操作「${target.title}」",
+                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                        actionLabel = "立即验证",
+                        onAction = {
+                            SecurityVerifyState.open(
+                                eventId = cn.spw.kugou.lite.sidecar.KugouApi.lastRiskEventId,
+                                songTitle = target.title,
+                            )
+                        },
+                    )
+                }
+                PlayFailureKind.LoginExpired -> {
+                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                        text = "登录态已失效或未登录，请重新登录",
+                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Accent,
+                        actionLabel = "去登录",
+                        onAction = { PageNav.go(KugouLiteTab.Login) },
+                    )
+                }
+                else -> {
+                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                        text = "$failPrefix「${target.title}」：$reason",
+                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                    )
+                }
+            }
+        }
+    }) {
+        when (mode) {
+            RowEnqueueMode.NextOnly -> cn.spw.kugou.lite.host.PlaybackBridge.enqueuePlayNext(target) { s ->
+                cn.spw.kugou.lite.sidecar.KugouApi.streamUrl(s)
+            }
+            RowEnqueueMode.NextAndPlay -> cn.spw.kugou.lite.host.PlaybackBridge.enqueuePlayNextAndPlay(target) { s ->
+                cn.spw.kugou.lite.sidecar.KugouApi.streamUrl(s)
+            }
+            RowEnqueueMode.QueueEnd -> cn.spw.kugou.lite.host.PlaybackBridge.enqueueToQueueEnd(target) { s ->
+                cn.spw.kugou.lite.sidecar.KugouApi.streamUrl(s)
+            }
+        }
+    }
+}
+
+/** 曲目交互触发的「收藏 / 取消收藏」快捷动作。 */
+private fun toggleRowFavorite(target: Song) {
+    if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+            text = "收藏歌曲需要先登录酷狗账号",
+            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Accent,
+            actionLabel = "去登录",
+            onAction = { PageNav.go(KugouLiteTab.Login) },
+        )
+        return
+    }
+    cn.spw.kugou.lite.sidecar.ApiExec.runInteractive(scope = "user:favorite", onResult = { res ->
+        val nextFav = res.getOrNull()
+        if (nextFav != null) {
+            FavoriteUiSync.version += 1
+            cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                text = if (nextFav) "已收藏到「我喜欢」：${target.title}" else "已取消收藏：${target.title}",
+                tone = cn.spw.kugou.lite.host.MiniNoticeTone.Accent,
+                autoDismissMs = 2400L,
+            )
+        } else {
+            val reason = cn.spw.kugou.lite.sidecar.KugouApi.lastError ?: "操作失败"
+            cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                text = "收藏操作失败：$reason",
+                tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+            )
+        }
+    }) {
+        val currentlyFav = runCatching { cn.spw.kugou.lite.sidecar.KugouApi.isFavorite(target) }.getOrDefault(false)
+        val ok = if (currentlyFav) {
+            cn.spw.kugou.lite.sidecar.KugouApi.removeFromFavorites(target)
+        } else {
+            cn.spw.kugou.lite.sidecar.KugouApi.addToFavorites(target)
+        }
+        if (ok) !currentlyFav else null
+    }
+}
+
 

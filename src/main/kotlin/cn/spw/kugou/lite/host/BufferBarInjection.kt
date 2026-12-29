@@ -11,13 +11,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.graphicsLayer
@@ -25,10 +25,10 @@ import androidx.compose.ui.platform.LocalDensity
 import cn.spw.kugou.lite.ui.BufferCapsule
 import cn.spw.kugou.lite.ui.CAPSULE_ENTER_MS
 import cn.spw.kugou.lite.ui.CAPSULE_EXIT_MS
+import cn.spw.kugou.lite.ui.MiniPlayerNoticeCapsule
 import cn.spw.kugou.lite.ui.capsulePresenceAlpha
 import cn.spw.kugou.lite.ui.capsulePresenceOffsetRatio
 import cn.spw.kugou.lite.ui.capsulePresenceScale
-
 import cn.spw.kugou.lite.ui.CAPSULE_HEIGHT
 import cn.spw.kugou.lite.ui.CAPSULE_WIDTH
 import cn.spw.kugou.lite.diag.Diag
@@ -36,8 +36,59 @@ import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.hook.ComposableHook
 import com.xuncorp.spw.workshop.api.hook.HookHandle
 import com.xuncorp.spw.workshop.api.hook.UiHookCall
+import kotlinx.coroutines.delay
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/** 播放栏上方提示胶囊的语义色调。 */
+internal enum class MiniNoticeTone {
+    Neutral,
+    Warning,
+    Accent,
+}
+
+/** 挂在底部播放栏上方的悬浮提示条数据。 */
+internal data class MiniPlayerNotice(
+    val id: Long,
+    val text: String,
+    val tone: MiniNoticeTone = MiniNoticeTone.Neutral,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null,
+    val autoDismissMs: Long = 4500L,
+)
+
+/**
+ * 底部播放栏上方提示条的全局状态（挂在 [BufferBarInjection] 同一宿主钩子上）：
+ * 任意页面触发风控、登录失效、频控或无版权时直接浮现在播放栏上方，不挤占页面正文，
+ * 且与缓冲胶囊共用宿主毛玻璃。
+ */
+internal object PlaybackNoticeBar {
+    internal val current = mutableStateOf<MiniPlayerNotice?>(null)
+    private val seq = AtomicLong(0L)
+
+    fun show(
+        text: String,
+        tone: MiniNoticeTone = MiniNoticeTone.Neutral,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null,
+        autoDismissMs: Long = if (actionLabel != null) 8500L else 4500L,
+    ) {
+        if (text.isBlank()) return
+        current.value = MiniPlayerNotice(
+            id = seq.incrementAndGet(),
+            text = text,
+            tone = tone,
+            actionLabel = actionLabel,
+            onAction = onAction,
+            autoDismissMs = autoDismissMs,
+        )
+    }
+
+    fun clear() {
+        if (current.value != null) current.value = null
+    }
+}
 
 /**
  * 缓冲条的状态：切歌监听线程 / 下载线程写，宿主界面线程读。
@@ -415,10 +466,49 @@ internal object BufferBarInjection {
                     presence.animateTo(0f, tween(CAPSULE_EXIT_MS.toInt(), easing = LinearOutSlowInEasing))
                 }
             }
+            val incomingNotice = PlaybackNoticeBar.current.value
+            var retainedNotice by remember { mutableStateOf<MiniPlayerNotice?>(null) }
+            val noticeVisible = incomingNotice != null
+            SideEffect { if (incomingNotice != null) retainedNotice = incomingNotice }
+            val noticePresence = remember { Animatable(0f) }
+            LaunchedEffect(noticeVisible) {
+                if (noticeVisible) {
+                    noticePresence.animateTo(1f, tween(CAPSULE_ENTER_MS.toInt(), easing = FastOutSlowInEasing))
+                } else {
+                    noticePresence.animateTo(0f, tween(CAPSULE_EXIT_MS.toInt(), easing = LinearOutSlowInEasing))
+                }
+            }
+            LaunchedEffect(incomingNotice?.id) {
+                val item = incomingNotice ?: return@LaunchedEffect
+                if (item.autoDismissMs > 0L) {
+                    delay(item.autoDismissMs)
+                    if (PlaybackNoticeBar.current.value?.id == item.id) {
+                        PlaybackNoticeBar.clear()
+                    }
+                }
+            }
             val risePx = with(LocalDensity.current) { CAPSULE_RISE_DP.dp.toPx() }
             Box(modifier.fillMaxWidth()) {
                 // 掩码传 0：实参已经给全了，宿主不需要再读任何默认值
                 original.invoke(null, Modifier, composer, 0, 0)
+                val np = noticePresence.value
+                val displayNotice = if (noticeVisible) incomingNotice else retainedNotice
+                if (displayNotice != null && (noticeVisible || np > 0f)) {
+                    MiniPlayerNoticeCapsule(
+                        notice = displayNotice,
+                        onDismiss = { PlaybackNoticeBar.clear() },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .wrapContentSize(align = Alignment.BottomCenter, unbounded = true)
+                            .offset(y = (-46).dp)
+                            .graphicsLayer {
+                                alpha = capsulePresenceAlpha(np)
+                                scaleX = capsulePresenceScale(np)
+                                scaleY = capsulePresenceScale(np)
+                                translationY = capsulePresenceOffsetRatio(np) * risePx
+                            },
+                    )
+                }
                 val p = presence.value
                 val display = if (visible) incoming else retained
                 if (display != BufferShow.None && (visible || p > 0f)) {

@@ -150,9 +150,9 @@ object Diag {
     private val SENSITIVE_KEY =
         patternOrNull("(?i)token|cookie|secret|userid|user_id|session|sign|dfid|sigkey|passw|pwd|access_?key|verify_?code|qrcode")
 
-    /** JSON 字段：捕获「键与冒号」，值留在后面，由调用方决定抹不抹。 */
+    /** JSON 字段：捕获「键与冒号」，值留在后面，由调用方决定抹不抹（展开循环写法防 Java 正则栈溢出）。 */
     private val JSON_FIELD =
-        patternOrNull("""("[^"]*"\s*:\s*)("(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|[^,}\]\s"{\[]+)""")
+        patternOrNull("""("[^"]*"\s*:\s*)("[^"\\]*+(?:\\.[^"\\]*+)*+"|-?[0-9][0-9.eE+-]*|[^,}\]\s"{\[]+)""")
 
     /**
      * `键=值`：地址查询串、Kotlin 的 `{a=1, b=2}`、异常信息里的地址。值到分隔符为止。

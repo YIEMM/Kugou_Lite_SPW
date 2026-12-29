@@ -136,3 +136,12 @@ Kugou_Lite_SPW/
 本仓库中由我（AI 助手）生成的 Kotlin / 文档 / 构建脚本，
 版权归属按 MIT 条款交给项目贡献者。`sidecar/rust/` 的 Rust 代码**不是我写的**，
 是 md3Music 上游项目作者的成果，版权归其原作者，按 AGPL-3.0 使用。
+
+---
+
+## 7. 图标素材与设计灵感致谢
+
+| 项目 | 用途 / 关系 | 上游许可证 | 说明 |
+|---|---|---|---|
+| [Nieobie/Game-Icon-Pack](https://github.com/Nieobie/Game-Icon-Pack) | 圆角 UI 图标素材（`GameIcons`） | **CC0-1.0** | 公有领域奉献，非强制署名，特此致谢原作者 |
+| [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major) | 无限队列拼接墙（Lattice）等视觉与交互灵感 | **AGPL-3.0** | 仅借鉴界面与交互创意，由 Kotlin / Compose 独立实现，未复制其源码或资源 |

@@ -142,6 +142,12 @@ object AmllBridge : AutoCloseable {
      */
     private var selectSupported: Boolean? = null
 
+    /**
+     * FooterReceiver 是否暴露 submitExternalFooter / clearExternalFooter（协议 1 可选扩展）。
+     * 按上游 `docs/底部信息栏接口.md` 建议通过 getMBeanInfo 探测并缓存，接收器不可用时失效。
+     */
+    private var externalFooterSupported: Boolean? = null
+
     /** 后台 worker；null 表示未启动（或已 close）。 */
     private var worker: ScheduledExecutorService? = null
 
@@ -531,6 +537,7 @@ object AmllBridge : AutoCloseable {
             receiverUp = false
             // 接收器可能换成新版本重新注册，探测缓存必须失效。
             selectSupported = null
+            externalFooterSupported = null
             pending to up
         }
         val previous = snapshot.first
@@ -590,6 +597,26 @@ object AmllBridge : AutoCloseable {
      * AmllExternalPlayback.externalIdentitySnapshot()，与 Snapshot 同源保证全等。
      * 包级可见：供 FooterExternalSubmitTest 直接驱动（不经过 worker 线程）。
      */
+    /**
+     * 探测 FooterReceiver 是否暴露 submitExternalFooter / clearExternalFooter（按官方规范校验操作签名）。
+     * 缓存随接收器不可用翻转清空（见 [onUnavailable]），避免升级 AMLL 后仍停留在旧结论。
+     */
+    private fun supportsExternalFooter(server: MBeanServer, target: ObjectName): Boolean {
+        synchronized(lock) { externalFooterSupported }?.let { return it }
+        val found = runCatching {
+            val ops = server.getMBeanInfo(target).operations
+            ops.any { op ->
+                op.name == "submitExternalFooter" &&
+                    op.signature.map { it.type } == SIG_FOOTER_EXTERNAL.toList()
+            } && ops.any { op ->
+                op.name == "clearExternalFooter" &&
+                    op.signature.map { it.type } == SIG_FOOTER_CLEAR_EXTERNAL.toList()
+            }
+        }.getOrDefault(false)
+        synchronized(lock) { externalFooterSupported = found }
+        return found
+    }
+
     internal fun submitFooterForTrack(
         server: MBeanServer,
         receiver: ObjectName?,
@@ -602,6 +629,10 @@ object AmllBridge : AutoCloseable {
         if (!usable(server, target)) return
         val identity = AmllExternalPlayback.externalIdentitySnapshot()
         if (identity != null) {
+            if (!supportsExternalFooter(server, target)) {
+                Diag.debug(TAG, "FooterReceiver 未暴露 external 底栏扩展，跳过提交：$trackId")
+                return
+            }
             val accepted = invoke(
                 server, target, "submitExternalFooter",
                 arrayOf<Any>(
@@ -639,6 +670,7 @@ object AmllBridge : AutoCloseable {
         val target = receiver ?: return
         if (!usable(server, target)) return
         if (external) {
+            if (!supportsExternalFooter(server, target)) return
             val identity = AmllExternalPlayback.externalIdentitySnapshot() ?: return
             invoke(
                 server, target, "clearExternalFooter",

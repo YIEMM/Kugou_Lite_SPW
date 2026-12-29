@@ -1,5 +1,6 @@
 package cn.spw.kugou.lite.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,7 +10,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,9 +27,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.sidecar.ApiExec
 import cn.spw.kugou.lite.sidecar.AuthStore
@@ -39,29 +52,9 @@ import cn.spw.kugou.lite.sidecar.receiveDayFrom
 import java.time.LocalDate
 
 /**
- * 签到日历（福利页）—— 复刻 md3Music 的 `SignInCalendarPage`。
- *
- * ## 结构（与 md3 一致）
- *
- * ```
- * 卡片
- *  ├ 月份标题「2026 年 11 月」
- *  ├ 三个 tonal 按钮：签到 / 听歌领取 / 广告领取
- *  ├ 周一~周日表头
- *  ├ 月历网格（已签=实心圆+勾、今天=描边、未来=淡灰）
- *  ├ 统计条：进度 + 「本月已打卡 N / 30 天」+ 坚持中
- *  └ 会员到期信息（服务端拿得到才显示）
- * ```
- *
- * ## 数据来源
- *
- * 服务端 `/youth/month/vip/record` 在部分账号返回 20002（风控），
- * 所以打卡记录以**本地按账号隔离**的记录为准（md3 也是本地兜底）。
- *
- * ## 为什么独立成页
- *
- * 用户明确要求「做成 MD3Music 的那种形式」：md3 的签到是独立二级页，
- * 从「我的」会员卡片进入，日历不挤压其它内容。设置页只留一个入口卡片。
+ * 签到日历（福利页 · Apple Music + SaltUI 通透重构）：
+ * - 宽屏双栏自适应布局：左栏月历打卡 + 实时圆弧进度环，右栏一键领取 + 会员权益 + 自动签到开关；
+ * - 完整保留 20028 二次安全验证（WebView2 helper 主路径 + 浏览器粘贴兜底）与 VipStatus 最晚到期逻辑。
  */
 @Composable
 fun WelfarePage() {
@@ -74,43 +67,31 @@ fun WelfarePage() {
     var message by remember { mutableStateOf(WelfareApi.lastResult) }
     var auto by remember { mutableStateOf(WelfareApi.autoSignIn) }
 
-    // ------------------------------------------------ 20028 二次验证状态
-    // R15：signIn 只回 (Boolean, String)，ssaCode 拼在文案里 —— eventid 从文案解析。
-    // 验证走「浏览器滑块 + 粘贴票据」降级方案（详见 WelfareVerify.kt 的 R15 注释）。
+    // 20028 二次验证状态
     var verifyState by remember { mutableStateOf<WelfareVerifyState>(WelfareVerifyState.Idle) }
     var verifyInput by remember { mutableStateOf("") }
     var verifyNote by remember { mutableStateOf("") }
-    /** helper 主路径进行中（防重复开验证窗口）。 */
     var helperBusy by remember { mutableStateOf(false) }
-    /** 收起卡片时记住对应文案；文案不变就不重复弹（新 20028 文案不同会重新亮卡）。 */
     var dismissedFor by remember { mutableStateOf<String?>(null) }
 
-    // ------------------------------------------------------ 会员到期信息
-    // /user/vip/detail（rust 边车 user.rs 已有该路由）的 data.busi_vip。
-    // 拉取失败（未登录/风控/边车未就绪）保持 null → 整块隐藏，与页头注释
-    // 「会员到期信息（服务端拿得到才显示）」口径一致。
+    // 会员到期信息（/user/vip/detail）
     var busiVipList by remember { mutableStateOf<Any?>(null) }
     LaunchedEffect(Unit) {
         if (!AuthStore.isLoggedIn) return@LaunchedEffect
-        // getRaw 是阻塞 HTTP：不能在界面线程的效果协程里直接调（2026-12-13）—— 请求期间整个
-        // 宿主界面卡住不动，网络慢时要等到超时。交给 ApiExec 的后台线程，结果回来再写状态。
         ApiExec.run(onResult = { res ->
             val json = res.getOrNull() ?: return@run
-            // MD3 KugouUserVipDetail.fromJson 同款容错：data 缺失时从根节点取
             busiVipList = JsonLite.dig(json, "data", "busi_vip")
                 ?: JsonLite.asObject(json)?.get("busi_vip")
             Diag.info("[welfare] vip/detail busi_vip=${busiVipList != null}")
         }) { KugouApi.getRaw("/user/vip/detail") }
     }
 
-    /** 签到块（签到按钮与验证成功后的自动重试共用）。 */
     fun signBlock(): Pair<Boolean, String> {
         val day = receiveDayFrom(WelfareApi.serverTimestampSec())
         WelfareApi.markTriedToday(userId, day)
         return WelfareApi.signIn(day)
     }
 
-    /** 统一的后台执行 + 结果回写，避免每个按钮重复写一遍。 */
     fun runWelfare(key: String, userIdValue: String, block: () -> Pair<Boolean, String>) {
         if (busy != null) return
         busy = key
@@ -118,7 +99,6 @@ fun WelfarePage() {
             val (ok, msg) = res.getOrElse { false to "请求异常：${it.message}" }
             message = (if (ok) "✓ " else "✗ ") + msg
             WelfareApi.lastResult = message
-            // 任何福利结果落地都收起验证卡片（新一轮结果取代旧流程）
             verifyState = WelfareVerifyState.Idle
             verifyNote = ""
             if (ok && key == "sign") {
@@ -131,23 +111,14 @@ fun WelfarePage() {
         }, block)
     }
 
-    // ------------------------------------------------ 20028 二次验证编排
-    // 对齐 MD3 _handleVerifyCaptcha：查格式 → 弹滑块 → 提交 → 重试一次签到
-    // （重试会命中 131001 已领取，不阻断升级，见 kugou_provider.dart 的
-    // verifyAttempted 语义）。
-
-    /** 验证第一步：查验证格式（v_type / txappid）。 */
     fun startVerify(eventid: String) {
         if (busy != null) return
         verifyState = beginVerify(verifyState, eventid)
         ApiExec.run(onResult = { res ->
             verifyState = res.fold(
                 onSuccess = { info ->
-                    if (info == null) {
-                        onVerifyInfoFailed(verifyState)
-                    } else {
-                        onVerifyInfo(verifyState, info.vType, info.txappid)
-                    }
+                    if (info == null) onVerifyInfoFailed(verifyState)
+                    else onVerifyInfo(verifyState, info.vType, info.txappid)
                 },
                 onFailure = {
                     Diag.info("[welfare] verify info 异常：${it.message}")
@@ -158,7 +129,6 @@ fun WelfarePage() {
         }, block = { WelfareApi.verifyInfo(eventid) })
     }
 
-    /** 验证第二步：写临时验证页并用系统默认浏览器打开（兜底路径）。 */
     fun openVerifyPage(txappid: String) {
         ApiExec.run(onResult = { res ->
             verifyNote = res.fold(
@@ -170,10 +140,6 @@ fun WelfarePage() {
         }, block = { openCaptchaPage(txappid) })
     }
 
-    /**
-     * 验证第三步：提交票据并自动重试一次签到（MD3 verifyAttempted 语义）。
-     * helper 自动回流与手动粘贴两条路径共用（票据契约相同）。
-     */
     fun submitTicketAndRetry(ticket: String) {
         val s = startSubmit(verifyState, ticket)
         if (s !is WelfareVerifyState.Submitting) return
@@ -189,17 +155,6 @@ fun WelfarePage() {
         }, block = { WelfareApi.submitVerifyCode(s.eventid, s.vType, s.code) })
     }
 
-    /** 兜底路径的提交入口：用户粘贴的票据。 */
-    fun submitVerifyTicket() {
-        submitTicketAndRetry(verifyInput)
-    }
-
-    /**
-     * 验证主路径（R15）：启动 WebView2 helper，等滑块票据自动回流并提交。
-     *
-     * helper 缺失/启动失败/超时/输出不可解析 → [runHelperForTicket] 返回
-     * null → 自动回退浏览器+粘贴路径（[openVerifyPage]）。
-     */
     fun startAutoVerify(txappid: String) {
         if (busy != null || helperBusy) return
         if (verifyState !is WelfareVerifyState.AwaitTicket) return
@@ -217,178 +172,318 @@ fun WelfarePage() {
         }, block = { runHelperForTicket(txappid) })
     }
 
-    SaltCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            // ------------------------------------------------------ 月份标题
-            Text3(
-                text = "${today.year} 年 ${today.monthValue} 月",
-                color = c.text,
-                modifier = Modifier.padding(bottom = 14.dp),
-            )
+    val todayKey = "${today.year}-${today.monthValue.toString().padStart(2, '0')}-${today.dayOfMonth.toString().padStart(2, '0')}"
+    val signedToday = todayKey in signedDays
+    val monthly = signedDays.count { d ->
+        d.startsWith("${today.year}-${today.monthValue.toString().padStart(2, '0')}")
+    }
+    val pendingEventId = parseVerifyEventId(message)
+    val verifyVisible = verifyState != WelfareVerifyState.Idle ||
+        (pendingEventId != null && dismissedFor != message)
 
-            // ------------------------------------------------------ 三个按钮
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                WelfareButton("签到", busy == "sign", c, Modifier.weight(1f)) {
-                    runWelfare("sign", userId) { signBlock() }
-                }
-                WelfareButton("听歌领取", busy == "listen", c, Modifier.weight(1f)) {
-                    runWelfare("listen", userId) { WelfareApi.claimListenSong() }
-                }
-                WelfareButton("广告领取", busy == "ad", c, Modifier.weight(1f)) {
-                    runWelfare("ad", userId) { WelfareApi.claimAdVip() }
-                }
-            }
-
-            Text3(
-                text = when {
-                    message.isNotBlank() -> message
-                    !AuthStore.isLoggedIn -> "未登录：签到需要先登录酷狗账号"
-                    else -> "点击上方按钮领取；签到每天只自动尝试一次"
-                },
-                color = c.muted,
-                modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
-                maxLines = 2,
-            )
-
-            // ------------------------------------------------------ 20028 二次验证卡片
-            // 验证流程进行中（或当前文案带 eventid 且未收起）时展示
-            val pendingEventId = parseVerifyEventId(message)
-            val verifyVisible = verifyState != WelfareVerifyState.Idle ||
-                (pendingEventId != null && dismissedFor != message)
-            if (verifyVisible) {
-                WelfareVerifyCard(
-                    state = verifyState,
-                    pendingEventId = pendingEventId,
-                    note = verifyNote,
-                    input = verifyInput,
-                    busy = busy != null,
-                    helperBusy = helperBusy,
-                    onInput = { verifyInput = it },
-                    onStart = { startVerify(it) },
-                    onAuto = { startAutoVerify(it) },
-                    onOpenPage = { openVerifyPage(it) },
-                    onSubmit = { submitVerifyTicket() },
-                    onDismiss = {
-                        dismissedFor = message
-                        verifyState = WelfareVerifyState.Idle
-                        verifyNote = ""
-                    },
-                    c = c,
-                )
-            }
-
-            // ------------------------------------------------------ 自动签到开关
-            Row(
-                Modifier
+    val actionsCard: @Composable () -> Unit = {
+        SaltCard(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        val next = !auto
-                        auto = next
-                        WelfareApi.autoSignIn = next
-                    }
-                    .padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                c.accent.copy(alpha = if (c.isDark) 0.14f else 0.08f),
+                                Color.Transparent,
+                            ),
+                        ),
+                    )
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text3("自动签到", color = c.text)
-                    Text3(
-                        text = "打开插件页时自动尝试，每天一次",
-                        color = c.muted,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column {
+                        BasicText(
+                            text = "每日福利领取",
+                            style = TextStyle(color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                        )
+                        BasicText(
+                            text = if (AuthStore.isLoggedIn) "概念版畅听 VIP 打卡与任务领取" else "请先登录酷狗账号再领取福利",
+                            style = TextStyle(color = c.muted, fontSize = 12.sp),
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (signedToday) c.accent.copy(alpha = 0.18f) else c.subtle,
+                            )
+                            .border(
+                                width = 0.8.dp,
+                                color = if (signedToday) c.accent.copy(alpha = 0.45f) else c.line.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(999.dp),
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        BasicText(
+                            text = if (signedToday) "✓ 今日已签" else "今日待签",
+                            style = TextStyle(
+                                color = if (signedToday) c.accent else c.muted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
                 }
-                Text3(
-                    text = if (auto) "● 开" else "○ 关",
-                    color = if (auto) c.text else c.faint,
-                )
-            }
 
-            // ------------------------------------------------------ 星期表头
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp)) {
-                listOf("一", "二", "三", "四", "五", "六", "日").forEach { w ->
-                    Text3(
-                        text = w,
-                        color = c.faint,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    WelfareButton(
+                        label = "每日签到",
+                        icon = GameIcons.Check,
+                        primary = true,
+                        loading = busy == "sign",
+                        c = c,
                         modifier = Modifier.weight(1f),
-                        maxLines = 1,
+                    ) { runWelfare("sign", userId) { signBlock() } }
+
+                    WelfareButton(
+                        label = "听歌领取",
+                        icon = GameIcons.Music,
+                        primary = false,
+                        loading = busy == "listen",
+                        c = c,
+                        modifier = Modifier.weight(1f),
+                    ) { runWelfare("listen", userId) { WelfareApi.claimListenSong() } }
+
+                    WelfareButton(
+                        label = "广告领取",
+                        icon = GameIcons.Play,
+                        primary = false,
+                        loading = busy == "ad",
+                        c = c,
+                        modifier = Modifier.weight(1f),
+                    ) { runWelfare("ad", userId) { WelfareApi.claimAdVip() } }
+                }
+
+                // 状态提示条（兼容「自动签到 ✓/✗ ...」与手动「✓/✗ ...」两种前缀）
+                val isErr = message.contains("✗")
+                val isOk = !isErr && message.contains("✓")
+                val bannerBg = when {
+                    isOk -> c.accent.copy(alpha = if (c.isDark) 0.14f else 0.09f)
+                    isErr -> c.danger.copy(alpha = if (c.isDark) 0.14f else 0.08f)
+                    else -> c.subtle
+                }
+                val bannerTextColor = when {
+                    isOk -> c.text
+                    isErr -> c.danger
+                    else -> c.muted
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(bannerBg)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                ) {
+                    BasicText(
+                        text = when {
+                            message.isNotBlank() -> message
+                            !AuthStore.isLoggedIn -> "未登录：签到需要先登录酷狗账号"
+                            else -> "点击上方按钮领取；自动签到开启后每天仅自动尝试一次"
+                        },
+                        style = TextStyle(color = bannerTextColor, fontSize = 12.sp, lineHeight = 18.sp),
+                        maxLines = 3,
                     )
                 }
-            }
 
-            // ------------------------------------------------------ 月历网格
-            CalendarGrid(today, signedDays, c)
-
-            // ------------------------------------------------------ 统计条
-            val monthly = signedDays.count { d ->
-                d.startsWith("${today.year}-${today.monthValue.toString().padStart(2, '0')}")
-            }
-            StatFooter(monthly, today.lengthOfMonth(), c)
-
-            // ------------------------------------------------------ 会员到期信息
-            // 每行经 VipStatus.findActiveBusiVip 取该业务线**最晚到期**的已开通
-            // 记录：签到领的短期会员不得盖住购买的长期会员（根因见 VipStatus 注释）。
-            val busiList = busiVipList
-            if (busiList != null) {
-                VipExpirySection(busiList, c)
+                if (verifyVisible) {
+                    WelfareVerifyCard(
+                        state = verifyState,
+                        pendingEventId = pendingEventId,
+                        note = verifyNote,
+                        input = verifyInput,
+                        busy = busy != null,
+                        helperBusy = helperBusy,
+                        onInput = { verifyInput = it },
+                        onStart = { startVerify(it) },
+                        onAuto = { startAutoVerify(it) },
+                        onOpenPage = { openVerifyPage(it) },
+                        onSubmit = { submitTicketAndRetry(verifyInput) },
+                        onDismiss = {
+                            dismissedFor = message
+                            verifyState = WelfareVerifyState.Idle
+                            verifyNote = ""
+                        },
+                        c = c,
+                    )
+                }
             }
         }
     }
 
-    // 风控说明放卡片外，避免把日历挤长
-    Text3(
-        text = "注：概念版福利接口可能被风控或停用（错误码 20002/20028），失败会如实提示，不影响听歌。打卡记录以本地为准。",
-        color = c.faint,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-    )
+    val calendarCard: @Composable () -> Unit = {
+        SaltCard(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    BasicText(
+                        text = "${today.year} 年 ${today.monthValue} 月",
+                        style = TextStyle(color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                    )
+                    BasicText(
+                        text = "本月打卡 $monthly / ${today.lengthOfMonth()} 天",
+                        style = TextStyle(color = c.muted, fontSize = 12.sp),
+                    )
+                }
+
+                Row(Modifier.fillMaxWidth()) {
+                    listOf("一", "二", "三", "四", "五", "六", "日").forEach { w ->
+                        BasicText(
+                            text = w,
+                            style = TextStyle(
+                                color = c.faint,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                CalendarGrid(today, signedDays, c)
+                StatFooter(monthly, today.lengthOfMonth(), c)
+            }
+        }
+    }
+
+    val settingsAndVipColumn: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            busiVipList?.let { VipExpirySection(it, c) }
+            SaltCard(Modifier.fillMaxWidth()) {
+                SaltSwitchRow(
+                    title = "启动时自动签到",
+                    subtitle = "打开插件页时自动尝试领取，每天仅尝试一次",
+                    checked = auto,
+                    onCheckedChange = { next ->
+                        auto = next
+                        WelfareApi.autoSignIn = next
+                    },
+                )
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 88.dp),
+    ) {
+        val wide = maxWidth >= 780.dp
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (wide) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1.08f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        calendarCard()
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        actionsCard()
+                        settingsAndVipColumn()
+                    }
+                }
+            } else {
+                actionsCard()
+                calendarCard()
+                settingsAndVipColumn()
+            }
+
+            BasicText(
+                text = "注：概念版福利接口可能受风控或停用影响（错误码 20002 / 20028），失败会如实提示且不影响听歌；月历打卡记录按账号保存在本地。",
+                style = TextStyle(color = c.faint, fontSize = 11.sp, lineHeight = 16.sp),
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+        }
+    }
 }
 
-/** 一个 tonal 小按钮（md3 的 FilledButton.tonalIcon 同款语义：中性底色）。 */
 @Composable
 private fun WelfareButton(
     label: String,
+    icon: ImageVector? = null,
+    primary: Boolean = false,
     loading: Boolean,
-    c: cn.spw.kugou.lite.ui.KugouColors,
+    c: KugouColors,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    Box(
-        modifier
-            .background(c.subtle, RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled && !loading && AuthStore.isLoggedIn) { onClick() }
-            .padding(vertical = 9.dp),
-        contentAlignment = Alignment.Center,
+    val active = enabled && !loading && AuthStore.isLoggedIn
+    val shape = RoundedCornerShape(10.dp)
+    val bg = when {
+        !active -> c.subtle.copy(alpha = 0.55f)
+        primary -> c.accent
+        else -> c.subtle
+    }
+    val fg = when {
+        !active -> c.faint
+        primary -> Color.White
+        else -> c.text
+    }
+    Row(
+        modifier = modifier
+            .height(38.dp)
+            .clip(shape)
+            .background(bg)
+            .then(
+                if (!primary && active) Modifier.border(0.8.dp, c.line.copy(alpha = 0.65f), shape)
+                else Modifier,
+            )
+            .clickable(enabled = active, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
-        Text3(
-            text = if (loading) "…" else label,
-            color = if (loading || !enabled || !AuthStore.isLoggedIn) c.faint else c.text,
+        if (icon != null && !loading) {
+            KugouIcon(vector = icon, size = 14.dp, tint = fg)
+            Spacer(Modifier.width(5.dp))
+        }
+        BasicText(
+            text = if (loading) "处理中…" else label,
+            style = TextStyle(
+                color = fg,
+                fontSize = 13.sp,
+                fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
+            ),
             maxLines = 1,
         )
     }
 }
 
-/**
- * 20028 二次安全验证的行内卡片。
- *
- * ## R15：主路径 = WebView2 验证窗口，兜底 = 浏览器 + 粘贴
- *
- * 验证本质是腾讯 TCaptcha 滑块网页（v_type=23，见 WelfareVerify.kt 的 R15
- * 注释）。主路径由 `sidecar/webview_helper`（wry+tao 独立 exe）弹出 WebView2
- * 窗口，滑块完成后票据经 IPC 自动回流并提交，用户无需粘贴；helper 不可用时
- * 退回「系统浏览器打开验证页 + 复制 KGCodeTX 粘贴」。
- *
- * ## 用户视角步骤（v_type=23）
- *
- * 1. 「开始验证」→ 查验证参数（eventid 来自签到失败文案）；
- * 2. 「打开验证窗口」→ WebView2 弹窗拖滑块 → 完成后自动提交并重试签到；
- * 3. 自动路径失败时点「浏览器验证」→ 复制页面验证码粘贴提交。
- */
 @Composable
 private fun WelfareVerifyCard(
     state: WelfareVerifyState,
@@ -403,167 +498,169 @@ private fun WelfareVerifyCard(
     onOpenPage: (String) -> Unit,
     onSubmit: () -> Unit,
     onDismiss: () -> Unit,
-    c: cn.spw.kugou.lite.ui.KugouColors,
+    c: KugouColors,
 ) {
     Column(
-        Modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, c.line, RoundedCornerShape(10.dp))
-            .padding(top = 10.dp, bottom = 10.dp),
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.subtle.copy(alpha = 0.7f))
+            .border(1.dp, c.accent.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
-            Modifier.padding(horizontal = 14.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text3("需要安全验证", color = c.text)
-                Text3(
+                BasicText(
+                    text = "需要安全验证",
+                    style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                )
+                BasicText(
                     text = "酷狗要求完成二次安全验证后才能继续签到",
-                    color = c.muted,
+                    style = TextStyle(color = c.muted, fontSize = 12.sp),
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            Text3(
+            BasicText(
                 text = "收起",
-                color = c.muted,
+                style = TextStyle(color = c.muted, fontSize = 12.sp),
                 modifier = Modifier
-                    .clickable { onDismiss() }
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onDismiss)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
 
-        Column(Modifier.padding(horizontal = 14.dp)) {
-            when (state) {
-                WelfareVerifyState.Idle -> {
-                    val eid = pendingEventId
-                    if (eid != null) {
-                        Text3(
-                            text = "验证事件：$eid",
-                            color = c.faint,
-                            modifier = Modifier.padding(top = 6.dp),
-                            maxLines = 1,
-                        )
-                        WelfareButton(
-                            "开始验证",
-                            loading = busy,
-                            c = c,
-                            modifier = Modifier.padding(top = 8.dp),
-                        ) { onStart(eid) }
-                    }
-                }
-                is WelfareVerifyState.LoadingInfo -> Text3(
-                    text = "正在获取验证参数…（eventid=${state.eventid}）",
-                    color = c.muted,
-                    modifier = Modifier.padding(top = 6.dp),
-                    maxLines = 2,
-                )
-                is WelfareVerifyState.AwaitTicket -> {
-                    Text3(
-                        text = "① 点「打开验证窗口」，在弹出的窗口里拖动滑块，完成后自动提交",
-                        color = c.muted,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                    Text3(
-                        text = "② 自动验证不可用时点「浏览器验证」：完成滑块后复制验证码粘贴到下面提交",
-                        color = c.muted,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                    if (note.isNotBlank()) {
-                        Text3(
-                            text = note,
-                            color = c.faint,
-                            modifier = Modifier.padding(top = 6.dp),
-                            maxLines = 3,
-                        )
-                    }
-                    Row(
-                        Modifier.padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        // 主路径（R15）：WebView2 helper 自动回流票据
-                        WelfareButton("打开验证窗口", loading = helperBusy, c = c) {
-                            onAuto(state.txappid)
-                        }
-                        // 兜底路径：系统浏览器 + 粘贴（helper 失败时也会自动切到这条）
-                        WelfareButton("浏览器验证", loading = false, c = c) {
-                            onOpenPage(state.txappid)
-                        }
-                    }
-                    androidx.compose.foundation.text.BasicTextField(
-                        value = input,
-                        onValueChange = onInput,
-                        textStyle = androidx.compose.ui.text.TextStyle(color = c.text),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                            .background(c.subtle, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        decorationBox = { inner ->
-                            Box {
-                                if (input.isEmpty()) Text3("浏览器验证时粘贴 KGCodeTX|{…} 验证码", color = c.faint)
-                                inner()
-                            }
-                        },
+        when (state) {
+            WelfareVerifyState.Idle -> {
+                val eid = pendingEventId
+                if (eid != null) {
+                    BasicText(
+                        text = "验证事件：$eid",
+                        style = TextStyle(color = c.faint, fontSize = 11.sp),
+                        maxLines = 1,
                     )
                     WelfareButton(
-                        "提交验证",
+                        label = "开始验证",
+                        primary = true,
+                        loading = busy,
+                        c = c,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { onStart(eid) }
+                }
+            }
+
+            is WelfareVerifyState.LoadingInfo -> BasicText(
+                text = "正在获取验证参数…（eventid=${state.eventid}）",
+                style = TextStyle(color = c.muted, fontSize = 12.sp),
+                maxLines = 2,
+            )
+
+            is WelfareVerifyState.AwaitTicket -> {
+                BasicText(
+                    text = "① 点「打开验证窗口」拖动滑块，完成后自动提交\n② 若自动验证不可用，点「浏览器验证」后复制验证码粘贴提交",
+                    style = TextStyle(color = c.muted, fontSize = 12.sp, lineHeight = 18.sp),
+                )
+                if (note.isNotBlank()) {
+                    BasicText(
+                        text = note,
+                        style = TextStyle(color = c.accent, fontSize = 11.sp, lineHeight = 16.sp),
+                        maxLines = 3,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    WelfareButton(
+                        label = "打开验证窗口",
+                        primary = true,
+                        loading = helperBusy,
+                        c = c,
+                        modifier = Modifier.weight(1f),
+                    ) { onAuto(state.txappid) }
+                    WelfareButton(
+                        label = "浏览器验证",
+                        primary = false,
                         loading = false,
                         c = c,
-                        modifier = Modifier.padding(top = 8.dp),
-                        enabled = input.isNotBlank(),
-                    ) { onSubmit() }
+                        modifier = Modifier.weight(1f),
+                    ) { onOpenPage(state.txappid) }
                 }
-                is WelfareVerifyState.Submitting -> Text3(
-                    text = "正在提交验证码…",
-                    color = c.muted,
-                    modifier = Modifier.padding(top = 6.dp),
+                BasicTextField(
+                    value = input,
+                    onValueChange = onInput,
+                    textStyle = TextStyle(color = c.text, fontSize = 13.sp),
+                    cursorBrush = SolidColor(c.accent),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(c.pageBackground.copy(alpha = 0.5f))
+                        .border(1.dp, c.line, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (input.isEmpty()) {
+                                BasicText(
+                                    text = "浏览器验证时粘贴 KGCodeTX|{…} 验证码",
+                                    style = TextStyle(color = c.faint, fontSize = 12.sp),
+                                )
+                            }
+                            inner()
+                        }
+                    },
                 )
-                is WelfareVerifyState.Unsupported -> {
-                    Text3(
-                        text = "该账号要求短信验证（v_type=${state.vType}），桌面插件暂不支持；" +
-                            "请在手机酷狗完成验证后回来重试签到。",
-                        color = c.muted,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                    WelfareButton(
-                        "重新查询",
-                        loading = busy,
-                        c = c,
-                        modifier = Modifier.padding(top = 8.dp),
-                    ) { onStart(state.eventid) }
-                }
-                is WelfareVerifyState.VerifyFailed -> {
-                    Text3(
-                        text = state.reason,
-                        color = c.muted,
-                        modifier = Modifier.padding(top = 6.dp),
-                        maxLines = 2,
-                    )
-                    WelfareButton(
-                        "重试查询",
-                        loading = busy,
-                        c = c,
-                        modifier = Modifier.padding(top = 8.dp),
-                    ) { onStart(state.eventid) }
-                }
-                WelfareVerifyState.Done -> Text3(
-                    text = "验证成功，正在重试签到…",
-                    color = c.muted,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
+                WelfareButton(
+                    label = "提交验证",
+                    primary = true,
+                    loading = false,
+                    c = c,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = input.isNotBlank(),
+                ) { onSubmit() }
             }
+
+            is WelfareVerifyState.Submitting -> BasicText(
+                text = "正在提交验证码…",
+                style = TextStyle(color = c.muted, fontSize = 12.sp),
+            )
+
+            is WelfareVerifyState.Unsupported -> {
+                BasicText(
+                    text = "该账号要求短信验证（v_type=${state.vType}），桌面插件暂不支持；请在手机酷狗完成验证后回来重试签到。",
+                    style = TextStyle(color = c.muted, fontSize = 12.sp, lineHeight = 18.sp),
+                )
+                WelfareButton("重新查询", loading = busy, c = c, modifier = Modifier.fillMaxWidth()) {
+                    onStart(state.eventid)
+                }
+            }
+
+            is WelfareVerifyState.VerifyFailed -> {
+                BasicText(
+                    text = state.reason,
+                    style = TextStyle(color = c.danger, fontSize = 12.sp),
+                    maxLines = 2,
+                )
+                WelfareButton("重试查询", loading = busy, c = c, modifier = Modifier.fillMaxWidth()) {
+                    onStart(state.eventid)
+                }
+            }
+
+            WelfareVerifyState.Done -> BasicText(
+                text = "验证成功，正在重试签到…",
+                style = TextStyle(color = c.accent, fontSize = 12.sp),
+            )
         }
     }
 }
 
-/**
- * 月历网格：周一开头，7 列；已签=实心圆+勾、今天=描边、未来=淡灰。
- * 与 md3 的 `_buildCalendarGrid` 一一对应。
- */
+/** 月历网格：固定 40dp 行高，避免 aspectRatio(1f) 把月历撑出屏幕。 */
 @Composable
-private fun CalendarGrid(today: LocalDate, signed: Set<String>, c: cn.spw.kugou.lite.ui.KugouColors) {
+private fun CalendarGrid(today: LocalDate, signed: Set<String>, c: KugouColors) {
     val first = today.withDayOfMonth(1)
-    // LocalDate.weekday: Mon=1..Sun=7 → 周一开头的前导空格数
     val leading = first.dayOfWeek.value - 1
     val days = today.lengthOfMonth()
     val cells = buildList<Int?> {
@@ -572,68 +669,72 @@ private fun CalendarGrid(today: LocalDate, signed: Set<String>, c: cn.spw.kugou.
         while (size % 7 != 0) add(null)
     }
 
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        Column(Modifier.fillMaxWidth()) {
-            cells.chunked(7).forEach { week ->
-                Row(Modifier.fillMaxWidth()) {
-                    week.forEach { day ->
-                        // ⚠️ 用固定 36dp 行高，不要用 aspectRatio(1f)：
-                        // 那会让每行高度 ≈ 屏幕宽/7（约 90dp），5 行就把日历撑出屏幕，
-                        // 统计条和进度环被挤到看不见（真机验证踩到）。
-                        // md3 里也是固定 32dp 的圆。
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(36.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (day != null) {
-                                val dateKey = "${today.year}-${today.monthValue.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}"
-                                val isSigned = dateKey in signed
-                                val isToday = day == today.dayOfMonth
-                                val isFuture = day > today.dayOfMonth
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        cells.chunked(7).forEach { week ->
+            Row(Modifier.fillMaxWidth()) {
+                week.forEach { day ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (day != null) {
+                            val dateKey = "${today.year}-${today.monthValue.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}"
+                            val isSigned = dateKey in signed
+                            val isToday = day == today.dayOfMonth
+                            val isFuture = day > today.dayOfMonth
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            isSigned -> c.accent
+                                            isToday -> c.accent.copy(alpha = 0.14f)
+                                            else -> Color.Transparent
+                                        },
+                                    )
+                                    .then(
+                                        if (isToday && !isSigned) {
+                                            Modifier.border(1.5.dp, c.accent, CircleShape)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                BasicText(
+                                    text = day.toString(),
+                                    style = TextStyle(
+                                        color = when {
+                                            isSigned -> Color.White
+                                            isToday -> c.accent
+                                            isFuture -> c.faint
+                                            else -> c.text.copy(alpha = 0.85f)
+                                        },
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSigned || isToday) FontWeight.SemiBold else FontWeight.Normal,
+                                    ),
+                                )
+                            }
+                            if (isSigned) {
                                 Box(
-                                    Modifier
-                                        .size(30.dp)
-                                        .background(
-                                            color = when {
-                                                isSigned -> c.accent
-                                                isToday -> c.subtle
-                                                else -> Color.Transparent
-                                            },
-                                            shape = CircleShape,
-                                        )
-                                        .then(
-                                            if (isToday && !isSigned) {
-                                                Modifier.border(1.5.dp, c.accent, CircleShape)
-                                            } else {
-                                                Modifier
-                                            },
-                                        ),
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .align(Alignment.BottomEnd)
+                                        .clip(CircleShape)
+                                        .background(if (c.isDark) Color(0xFF1F242D) else Color.White)
+                                        .border(1.dp, c.accent, CircleShape),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text3(
-                                        text = day.toString(),
-                                        color = when {
-                                            isSigned -> c.pageBackground
-                                            isToday -> c.text
-                                            isFuture -> c.faint
-                                            else -> c.muted
-                                        },
-                                        maxLines = 1,
+                                    BasicText(
+                                        text = "✓",
+                                        style = TextStyle(color = c.accent, fontSize = 8.sp, fontWeight = FontWeight.Bold),
                                     )
-                                }
-                                // 已签：右下角小圆勾（md3 同款），不压日期数字
-                                if (isSigned) {
-                                    Box(
-                                        Modifier
-                                            .size(13.dp)
-                                            .background(c.selectedBackground, CircleShape)
-                                            .align(Alignment.BottomEnd),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text3("✓", color = c.text, maxLines = 1)
-                                    }
                                 }
                             }
                         }
@@ -644,92 +745,157 @@ private fun CalendarGrid(today: LocalDate, signed: Set<String>, c: cn.spw.kugou.
     }
 }
 
-/** 统计条：进度环 + 「本月已打卡 N / 30 天」+ 坚持中标签。 */
+/** 真实圆弧进度环统计条。 */
 @Composable
-private fun StatFooter(received: Int, total: Int, c: cn.spw.kugou.lite.ui.KugouColors) {
-    val pct = if (total > 0) (received * 100f / total) else 0f
+private fun StatFooter(received: Int, total: Int, c: KugouColors) {
+    val ratio = if (total > 0) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    val pct = (ratio * 100f).toInt()
     Row(
-        Modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .background(c.subtle, RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.subtle)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 简化进度环：用圆环边框 + 百分比文字（避免引入 Canvas 依赖）
-        Box(
-            Modifier
-                .size(52.dp)
-                .border(3.dp, c.accent.copy(alpha = 0.25f), CircleShape)
-                .border(
-                    if (pct > 0) 3.dp else 0.dp,
-                    c.accent,
-                    CircleShape,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text3(text = "${pct.toInt()}%", color = c.accent, maxLines = 1)
+        Box(Modifier.size(50.dp), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.size(50.dp)) {
+                val stroke = 4.dp.toPx()
+                val inset = stroke / 2f
+                val arcSize = Size(size.width - stroke, size.height - stroke)
+                drawArc(
+                    color = c.accent.copy(alpha = 0.20f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+                if (ratio > 0f) {
+                    drawArc(
+                        color = c.accent,
+                        startAngle = -90f,
+                        sweepAngle = 360f * ratio,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
+            }
+            BasicText(
+                text = "$pct%",
+                style = TextStyle(color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+            )
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Text3("本月已打卡", color = c.muted, maxLines = 1)
-            Row {
-                Text3("$received", color = c.text, maxLines = 1)
-                Text3(" / $total 天", color = c.muted, maxLines = 1)
+            BasicText(
+                text = "本月已打卡",
+                style = TextStyle(color = c.muted, fontSize = 12.sp),
+            )
+            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(top = 2.dp)) {
+                BasicText(
+                    text = "$received",
+                    style = TextStyle(color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                )
+                BasicText(
+                    text = " / $total 天",
+                    style = TextStyle(color = c.muted, fontSize = 12.sp),
+                    modifier = Modifier.padding(bottom = 2.dp),
+                )
             }
         }
         if (received > 0) {
             Box(
-                Modifier
-                    .background(c.selectedBackground, RoundedCornerShape(999.dp))
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(c.accent.copy(alpha = 0.16f))
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             ) {
-                Text3("坚持中", color = c.text, maxLines = 1)
+                BasicText(
+                    text = "坚持中",
+                    style = TextStyle(color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                )
             }
         }
     }
 }
 
-/**
- * 会员到期区块（MD3 sign_in_calendar_page 的 _buildVipExpirySection 同款）：
- * 畅听/概念两行。每行经 [VipStatus.findActiveBusiVip] 取该业务线**最晚到期**
- * 的已开通记录——取第一条会把签到领的短期会员当成最终状态（根因见 VipStatus）。
- */
+/** 会员到期卡片（畅听/概念各取 VipStatus.findActiveBusiVip 最晚到期记录）。 */
 @Composable
-private fun VipExpirySection(busiList: Any, c: cn.spw.kugou.lite.ui.KugouColors) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.subtle, RoundedCornerShape(12.dp))
-            .padding(horizontal = 16.dp, vertical = 14.dp)
-    ) {
-        Text3("会员到期时间", color = c.muted, maxLines = 1)
-        VipExpiryRow("畅听会员", VipStatus.findActiveBusiVip(busiList, "tvip"), c)
-        VipExpiryRow("概念会员", VipStatus.findActiveBusiVip(busiList, "svip"), c)
+private fun VipExpirySection(busiList: Any, c: KugouColors) {
+    SaltCard(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            BasicText(
+                text = "会员权益到期",
+                style = TextStyle(color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+            )
+            VipExpiryRow("畅听会员", VipStatus.findActiveBusiVip(busiList, "tvip"), c)
+            VipExpiryRow("概念会员", VipStatus.findActiveBusiVip(busiList, "svip"), c)
+        }
     }
 }
 
-/**
- * 单行会员到期信息（MD3 _buildExpiryRow 同款）：相对时间优先，右侧精确日期；
- * 未开通灰显。到期时间缺失/无法解析时只显示精确日期（"--"）。
- */
 @Composable
 private fun VipExpiryRow(
     title: String,
     active: Map<String, Any?>?,
-    c: cn.spw.kugou.lite.ui.KugouColors,
+    c: KugouColors,
 ) {
     val endTime = JsonLite.asString(active?.get("vip_end_time"))
     val dimmed = active == null
     val relText = if (dimmed) null else VipStatus.formatVipExpireText(endTime)
     val absText = if (dimmed) null else VipStatus.formatVipDateTime(endTime)
-    val status = when {
-        dimmed -> "未开通"
-        relText != null -> "$relText · $absText"
-        else -> absText.orEmpty()
-    }
-    Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Text3(title, color = if (dimmed) c.faint else c.text, maxLines = 1)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .background(c.subtle)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (dimmed) c.faint else c.accent),
+        )
+        Spacer(Modifier.width(8.dp))
+        BasicText(
+            text = title,
+            style = TextStyle(
+                color = if (dimmed) c.faint else c.text,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+        )
         Spacer(Modifier.weight(1f))
-        Text3(status, color = if (dimmed) c.faint else c.muted, maxLines = 1)
+        Column(horizontalAlignment = Alignment.End) {
+            BasicText(
+                text = when {
+                    dimmed -> "未开通"
+                    relText != null -> relText
+                    else -> absText.orEmpty()
+                },
+                style = TextStyle(
+                    color = if (dimmed) c.faint else c.text,
+                    fontSize = 12.sp,
+                    fontWeight = if (dimmed) FontWeight.Normal else FontWeight.SemiBold,
+                ),
+            )
+            if (!dimmed && relText != null && !absText.isNullOrBlank()) {
+                BasicText(
+                    text = absText,
+                    style = TextStyle(color = c.muted, fontSize = 10.sp),
+                )
+            }
+        }
     }
 }

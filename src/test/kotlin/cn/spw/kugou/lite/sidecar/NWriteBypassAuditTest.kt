@@ -45,6 +45,8 @@ class NWriteBypassAuditTest {
         "/verify/user/info",
         "/user/listen/report",
         "/playhistory/upload",
+        "/playback/report/event",
+        "/playback/report/flush",
         "/personal/fm",
     )
 
@@ -85,10 +87,12 @@ class NWriteBypassAuditTest {
         WelfareApi.claimAdVip()
         WelfareApi.claimListenSong()
         WelfareApi.submitVerifyCode("gz_tx_event_1", 23, "ticket")
-        // 听歌上报与播放历史上传
+        // 听歌上报、播放历史上传与 Rust 统一播放事件上报
         KugouApi.reportListenStart("123")
         KugouApi.reportListenEnd("123", 60_000L)
         KugouApi.uploadPlayHistory("123", 1_700_000_000L)
+        KugouApi.sendPlaybackEvent("kugou-1", "123", "123", playing = true, deltaMs = 700L, restartSegment = false, thresholdSec = 15)
+        KugouApi.flushPlaybackReport()
         // 私人 FM 反馈
         PersonalFm.feedback("garbage", song, 0)
     }

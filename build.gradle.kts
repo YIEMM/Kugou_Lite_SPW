@@ -13,7 +13,7 @@ plugins {
 }
 
 group = "cn.spw.kugou"
-version = "0.3.0"
+version = "0.4.0"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -34,8 +34,10 @@ dependencies {
     compileOnly(libs.spw.workshop.api)
     kapt(libs.spw.workshop.api)
 
-    // Compose 与 kotlin-stdlib 由宿主提供，必须 compileOnly（见上方说明）
+    // Compose、Skiko 与 kotlin-stdlib 由宿主提供，必须 compileOnly（见上方说明）
     compileOnly(libs.compose.ui)
+    compileOnly(libs.compose.ui.skiko)
+    compileOnly(libs.skiko.runtime.all)
     compileOnly(libs.compose.foundation)
     compileOnly(kotlin("stdlib"))
 
@@ -50,20 +52,8 @@ dependencies {
     // NoSuchMethodError，而不是运行到组合期才静默失败。
     compileOnly(libs.salt.ui)
 
-    // SPW Media Runtime 的编译期 SDK（MV 播放用）。
-    //
-    // ## 为什么是 implementation 而不是 compileOnly
-    //
-    // SDK 是**每个插件各带一份**的轻量控制层（官方文档明确要求不要 compileOnly）：
-    // 它只含协议与 JMX 客户端，不含 FFmpeg/libmpv。真正的解码器在用户从创意工坊
-    // 安装并启用的「SPW Media Runtime」插件里，通过 JVM 内 JMX MBean 通信
-    // （dev.gaboron.spwmedia:type=Runtime,protocol=1）。
-    //
-    // 所以：SDK 打在插件 lib/ 里；Runtime 缺失时 SDK.connect() 抛
-    // RUNTIME_UNAVAILABLE，MV 页面据此降级提示，插件本体照常工作（R22）。
-    implementation("io.github.gaboron.spwmedia:spw-media-sdk:0.2.1")
-    // Compose 视频帧显示（MediaSurface）。与 SDK 同版本，由宿主 Skia 渲染。
-    implementation("io.github.gaboron.spwmedia:spw-media-sdk-compose:0.2.1")
+    // MV 播放已改为插件自实现（本地回环 HTTP 流式代理 + 独立无边框 Web 应用窗口/浏览器），
+    // 不再依赖外部「SPW Media Runtime」工坊插件或 spw-media-sdk。
 
     // ASM 是插件自己的依赖，要打包进 lib/
     implementation("org.ow2.asm:asm:9.10.1")
@@ -81,9 +71,11 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // 精简输出：只打印失败项与异常堆栈，避免 2000+ 条 PASSED 与 stdout 刷屏。
     testLogging {
-        events("passed", "failed", "skipped")
-        showStandardStreams = true
+        events("failed")
+        showStandardStreams = false
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.SHORT
     }
     // 单元测试要读真实宿主归档；找不到时测试内部会 skip
     systemProperty(
@@ -101,13 +93,51 @@ tasks.test {
     )
 }
 
+/**
+ * 日常开发快速回归（只跑核心契约与近期新增功能，避免每次更新都跑全量 264 个测试文件）。
+ * 发布/大改前仍建议跑完整 `./gradlew.bat test`。
+ */
+tasks.register<Test>("smokeTest") {
+    description = "快速核心回归测试（秒级）"
+    group = "verification"
+    useJUnitPlatform()
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    systemProperty(
+        "spw.host.archive",
+        System.getenv("SPW_HOST_ARCHIVE")
+            ?: "E:/steam/steamapps/common/Salt Player for Windows/app/ffmpeg-x64.dll"
+    )
+    systemProperty(
+        "cn.spw.kugou.lite.logDir",
+        layout.buildDirectory.dir("test-logs").get().asFile.absolutePath
+    )
+    filter {
+        includeTestsMatching("cn.spw.kugou.lite.sidecar.PhoneLoginApiTest")
+        includeTestsMatching("cn.spw.kugou.lite.sidecar.RecognizeApiTest")
+        includeTestsMatching("cn.spw.kugou.lite.sidecar.SystemLoopbackCaptureTest")
+        includeTestsMatching("cn.spw.kugou.lite.ui.RecognizeDeckMathTest")
+        includeTestsMatching("cn.spw.kugou.lite.ui.SaltControlsTest")
+        includeTestsMatching("cn.spw.kugou.lite.host.HostTargetsTest")
+        includeTestsMatching("cn.spw.kugou.lite.host.HostSaltAbiTest")
+        includeTestsMatching("cn.spw.kugou.lite.sidecar.KrcLyricsTest")
+        includeTestsMatching("cn.spw.kugou.lite.sidecar.FlacTagWriterTest")
+        includeTestsMatching("cn.spw.kugou.lite.sidecar.TokenCryptorTest")
+    }
+    testLogging {
+        events("failed")
+        showStandardStreams = false
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.SHORT
+    }
+}
+
 spmod {
     PluginClass = "cn.spw.kugou.lite.KugouLitePlugin"
     PluginId = "cn.spw.kugou.lite"
     PluginName = "Kugou Lite"
-    PluginDescription = "把酷狗曲库接入 Salt Player：搜索、歌单、榜单、每日推荐，点歌即播。"
+    PluginDescription = "把酷狗曲库接入 Salt Player：二维 Bento 网格发现页、私人 FM、搜索、歌单、榜单、MV 播放与热插拔自定义小组件。"
     PluginVersion = version.toString()
-    PluginProvider = "spw-kugou-lite"
+    PluginProvider = "YIEMM"
     PluginHasConfig = true
     // CLASS_TRANSFORM：页面注入必需
     // LIBRARY_READ：切歌监听要读「当前播放曲目」（WorkshopApi.playback()
@@ -116,7 +146,7 @@ spmod {
         PluginPermission.CLASS_TRANSFORM,
         PluginPermission.LIBRARY_READ,
     )
-    PluginOpenSourceUrl = "https://github.com/"
+    PluginOpenSourceUrl = "https://github.com/YIEMM/Kugou_Lite_SPW"
 }
 
 /**

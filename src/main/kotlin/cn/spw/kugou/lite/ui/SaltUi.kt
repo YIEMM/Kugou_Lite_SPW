@@ -2,23 +2,60 @@
 
 package cn.spw.kugou.lite.ui
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.spw.kugou.lite.host.HostSalt
 import cn.spw.kugou.lite.host.SidebarHost
+import com.moriafly.salt.ui.Button as SaltButtonImpl
+import com.moriafly.salt.ui.ButtonAppearance
+import com.moriafly.salt.ui.ButtonIntent
 import com.moriafly.salt.ui.Card as SaltCardImpl
+import com.moriafly.salt.ui.ControlSize
 import com.moriafly.salt.ui.Item as SaltItemImpl
 import com.moriafly.salt.ui.ItemArrowType
+import com.moriafly.salt.ui.ItemDivider as SaltItemDividerImpl
 import com.moriafly.salt.ui.ItemOuterTitle as SaltItemOuterTitleImpl
+import com.moriafly.salt.ui.Switcher as SaltSwitcherImpl
 import com.moriafly.salt.ui.Text as SaltTextImpl
+import com.moriafly.salt.ui.popup.PopupMenu as SaltPopupMenuImpl
+import com.moriafly.salt.ui.popup.PopupMenuItem as SaltPopupMenuItemImpl
 
 /**
  * 宿主原生 Salt 控件的 `@Composable` 包装层。
@@ -71,12 +108,20 @@ fun SaltText(
  * 内容接收者必须是 `ColumnScope` —— 宿主 `Card` 的 `content` 是
  * `Function3<ColumnScope, Composer, Integer, Unit>`。
  */
+/** 控制 [SaltCard] 是否自动撑满父容器高度（仅在发现页二维 Bento 网格槽位内启用，保持其他页面原有包裹高度）。 */
+val LocalSaltCardFillHeight = compositionLocalOf { false }
+
 @Composable
 fun SaltCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    SaltCardImpl(modifier = modifier, content = content)
+    val finalModifier = if (LocalSaltCardFillHeight.current) {
+        modifier.fillMaxHeight()
+    } else {
+        modifier
+    }
+    SaltCardImpl(modifier = finalModifier, content = content)
 }
 
 /**
@@ -125,6 +170,242 @@ fun SaltItem(
         modifier = modifier,
         sub = subtitle,
         arrowType = ItemArrowType.Arrow,
+    )
+}
+
+/**
+ * Salt 原生按钮（`com.moriafly.salt.ui.Button`）。
+ *
+ * 直接调用宿主 SaltUI 3.1.0 的原生按钮，自动获得悬停/按压态、圆角与深浅主题配色。
+ */
+@Composable
+fun SaltButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    primary: Boolean = false,
+    danger: Boolean = false,
+    icon: ImageVector? = null,
+) {
+    val iconColor = when {
+        !enabled -> KugouTheme.colors.faint
+        primary -> Color(0xFF111318)
+        danger -> KugouTheme.colors.danger
+        else -> KugouTheme.colors.text
+    }
+    SaltButtonImpl(
+        onClick = onClick,
+        text = text,
+        modifier = modifier,
+        enabled = enabled,
+        appearance = if (primary) ButtonAppearance.Filled else ButtonAppearance.Subtle,
+        intent = if (danger) ButtonIntent.Destructive else ButtonIntent.Normal,
+        size = ControlSize.Regular,
+        leadingIcon = if (icon != null) {
+            { KugouIcon(icon, size = 15.dp, tint = iconColor) }
+        } else null,
+    )
+}
+
+/**
+ * Salt 风格中性胶囊选项芯片（用于设置页档位/筛选等场景，解决深色下像纯文本的问题）。
+ */
+@Composable
+fun SaltChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = KugouTheme.colors
+    val shape = RoundedCornerShape(7.dp)
+    androidx.compose.foundation.layout.Box(
+        modifier = modifier
+            .clip(shape)
+            .background(if (selected) c.selectedBackground else c.subtle)
+            .border(
+                width = 1.dp,
+                color = if (selected) c.accent.copy(alpha = 0.78f) else c.line,
+                shape = shape,
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+    ) {
+        Text3(
+            text = label,
+            color = if (selected) c.text else c.muted,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 分段滑块 Tab 数据项。 */
+data class SegmentedTabItem(
+    val label: String,
+    val count: Int? = null,
+)
+
+/**
+ * 紧凑分段滑块 Tab（Segmented Control）。
+ *
+ * - 外层是深色半透明凹槽轨道（贴合 Salt Player 暗色玻璃风格）
+ * - 内部条目按文字自身宽度紧凑排布，不再平分拉伸
+ * - 选中滑块使用带轻微亮边的高亮胶囊，切换时带阻尼弹簧平移动画
+ */
+@Composable
+fun SaltSegmentedTabBar(
+    items: List<SegmentedTabItem>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (items.isEmpty()) return
+    val c = KugouTheme.colors
+    val safeSelected = selected.coerceIn(0, items.lastIndex)
+    // 记录每个 Tab 相对于内层 Row 的 x 起点与宽度，用于滑块精准插值
+    val bounds = remember(items.size) { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    val target = bounds[safeSelected] ?: (0f to 0f)
+    val animSpec = spring<Float>(dampingRatio = 0.86f, stiffness = Spring.StiffnessMedium)
+    val pillLeft by animateFloatAsState(targetValue = target.first, animationSpec = animSpec, label = "segLeft")
+    val pillWidth by animateFloatAsState(targetValue = target.second, animationSpec = animSpec, label = "segWidth")
+
+    val trackShape = RoundedCornerShape(10.dp)
+    val trackBg = c.subtle
+    val trackBorder = c.line
+    val pillFill = if (c.isDark) Color.White.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.92f)
+    val pillStroke = if (c.isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f)
+
+    Box(
+        modifier = modifier
+            .clip(trackShape)
+            .background(trackBg)
+            .border(1.dp, trackBorder, trackShape)
+            .padding(3.dp),
+    ) {
+        Row(
+            modifier = Modifier.drawBehind {
+                if (pillWidth > 1f) {
+                    val radius = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+                    val topLeft = Offset(pillLeft, 0f)
+                    val sz = Size(pillWidth, size.height)
+                    drawRoundRect(color = pillFill, topLeft = topLeft, size = sz, cornerRadius = radius)
+                    drawRoundRect(
+                        color = pillStroke,
+                        topLeft = topLeft,
+                        size = sz,
+                        cornerRadius = radius,
+                        style = Stroke(width = 1.dp.toPx()),
+                    )
+                }
+            },
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEachIndexed { idx, item ->
+                val isSelected = idx == safeSelected
+                val interaction = remember { MutableInteractionSource() }
+                Row(
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            val x = coords.positionInParent().x
+                            val w = coords.size.width.toFloat()
+                            val prev = bounds[idx]
+                            if (prev == null || prev.first != x || prev.second != w) {
+                                bounds[idx] = x to w
+                            }
+                        }
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                        ) { onSelect(idx) }
+                        .padding(horizontal = 13.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    androidx.compose.foundation.text.BasicText(
+                        text = item.label,
+                        style = androidx.compose.ui.text.TextStyle(
+                            color = if (isSelected) c.text else c.muted,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                        ),
+                        maxLines = 1,
+                    )
+                    if (item.count != null) {
+                        androidx.compose.foundation.text.BasicText(
+                            text = item.count.toString(),
+                            style = androidx.compose.ui.text.TextStyle(
+                                color = if (isSelected) c.text.copy(alpha = 0.62f) else c.faint,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Normal,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Salt 原生开关（`com.moriafly.salt.ui.Switcher`）。 */
+@Composable
+fun SaltNativeSwitcher(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SaltSwitcherImpl(
+        state = checked,
+        onChange = onCheckedChange,
+        modifier = modifier,
+    )
+}
+
+/** Salt 原生分隔线（`com.moriafly.salt.ui.ItemDivider`）。 */
+@Composable
+fun SaltDivider(modifier: Modifier = Modifier) {
+    SaltItemDividerImpl(modifier = modifier)
+}
+
+/**
+ * Salt 原生弹出菜单（`com.moriafly.salt.ui.popup.PopupMenu`）。
+ *
+ * 替代此前因未引入 `salt-ui` 依赖而在 `CommonUi.kt` 手绘的基础 `Popup`，
+ * 自动复用宿主原生材质、圆角、阴影、动画与深浅主题配色。
+ */
+@Composable
+fun SaltPopupMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    SaltPopupMenuImpl(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        content = content,
+    )
+}
+
+/** Salt 原生弹出菜单项（`com.moriafly.salt.ui.popup.PopupMenuItem`，支持矢量图标）。 */
+@Composable
+fun SaltPopupMenuItem(
+    text: String,
+    onClick: () -> Unit,
+    sub: String? = null,
+    selected: Boolean? = null,
+    icon: ImageVector? = null,
+) {
+    SaltPopupMenuItemImpl(
+        onClick = onClick,
+        selected = selected,
+        text = text,
+        sub = sub,
+        iconPainter = icon?.let { rememberVectorPainter(it) },
     )
 }
 

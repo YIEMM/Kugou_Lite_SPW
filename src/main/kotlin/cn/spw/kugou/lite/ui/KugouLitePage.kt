@@ -1,3 +1,5 @@
+@file:OptIn(com.moriafly.salt.ui.UnstableSaltUiApi::class)
+
 package cn.spw.kugou.lite.ui
 
 import androidx.compose.foundation.layout.Arrangement
@@ -11,15 +13,23 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.moriafly.salt.ui.material.glassSource
+import com.moriafly.salt.ui.material.rememberGlassSource
 import cn.spw.kugou.lite.diag.Diag
 import cn.spw.kugou.lite.host.PlaybackBridge
 import cn.spw.kugou.lite.host.TrackWatcher
@@ -57,6 +67,14 @@ fun KugouLitePage() {
     // remember 只在组合创建时执行一次 —— 页内返回 Home 不会再次跳转；
     // 路由切走组合销毁，再进插件页面时重新应用。
     remember { applyStartupTab() }
+    // 单一全局协程同步当前播放曲目 ID，供全站 DataTableRow 零开销高亮当前播放曲目
+    LaunchedEffect(Unit) {
+        while (true) {
+            NowPlayingUiState.currentTrackId =
+                runCatching { cn.spw.kugou.lite.host.TrackWatcher.currentTrackId() }.getOrDefault("")
+            kotlinx.coroutines.delay(700L)
+        }
+    }
     // 主题：跟随宿主的深色设置（含「跟随系统」的情形），每秒刷新一次。
     // 所有子页面从 LocalKugouColors 取色，不再硬编码。
     val dark = rememberHostDark()
@@ -95,6 +113,8 @@ internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().low
     "audiobook" -> KugouLiteTab.Audiobook
     "audiobookalbum" -> KugouLiteTab.AudiobookAlbum
     "userstats" -> KugouLiteTab.UserStats
+    "recognize" -> KugouLiteTab.Recognize
+    "queuelattice" -> KugouLiteTab.QueueLattice
     else -> KugouLiteTab.Home // home / discover 别名 / 未知值
 }
 
@@ -118,62 +138,127 @@ private fun KugouLiteTheme(dark: Boolean, content: @Composable () -> Unit) {
 
 @Composable
 private fun KugouLiteBody() {
-    // 主页永远是根；子页用宿主原生返回按钮回上一级。
-    when (PageNav.tab) {
-        KugouLiteTab.Home -> DiscoverPage()
+    val tab = PageNav.tab
+    // 切换页面时自动清理上一页登记的右侧悬浮栏条目与发现页编辑态，防止残留。
+    DisposableEffect(tab) {
+        onDispose {
+            HubRailState.clear()
+            if (tab == KugouLiteTab.Home) DiscoverEditState.exit()
+        }
+    }
 
+    if (isHubTab(tab)) {
+        val title = when (tab) {
+            KugouLiteTab.Home -> "发现"
+            KugouLiteTab.Playlists -> "我的音乐"
+            KugouLiteTab.Ranks -> "排行榜"
+            KugouLiteTab.Daily -> "每日推荐"
+            KugouLiteTab.Square -> "歌单广场"
+            KugouLiteTab.History -> "播放历史"
+            KugouLiteTab.Audiobook -> "有声书"
+            KugouLiteTab.Recognize -> "听歌识曲"
+            KugouLiteTab.Settings -> "设置"
+            KugouLiteTab.Search -> "搜索"
+            else -> "酷狗音乐"
+        }
+        val onBack: (() -> Unit)? = if (tab == KugouLiteTab.Home) null else ({ PageNav.backHome() })
+        // 本地 GlassSource 包裹滚动页面内容，供右侧悬浮栏做实时 GPU 毛玻璃模糊（与底部播放栏同机制）
+        val railGlass = rememberGlassSource()
+
+        val maxContentWidth = pageMaxWidthFor(tab)
+
+        // 外层 Box 位于 SaltScreen 之外：悬浮栏真正浮在内容右侧边缘之上，不挤压/影响主布局宽度，也不随页面滚动。
+        Box(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxSize().glassSource(railGlass)) {
+                SaltScreen(title = title, onBackClick = onBack) {
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // 顶栏始终固定在统一的 1320dp 居中轨道上，切换任意页面（设置/搜索/听歌识曲等）都不再僵硬跳宽
+                        ResponsivePageContainer(maxContentWidth = 1320.dp) {
+                            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                val compactNav = maxWidth.value < 740f
+                                KugouHubTopBar(activeTab = tab, compact = compactNav)
+                            }
+                        }
+                        ResponsivePageContainer(maxContentWidth = maxContentWidth) {
+                            when (tab) {
+                                KugouLiteTab.Home -> DiscoverContent()
+                                KugouLiteTab.Playlists -> PlaylistPage()
+                                KugouLiteTab.Ranks -> RankPage()
+                                KugouLiteTab.Daily -> DailyPage()
+                                KugouLiteTab.Square -> SquarePage()
+                                KugouLiteTab.History -> HistoryPage()
+                                KugouLiteTab.Recognize -> RecognizePage()
+                                KugouLiteTab.Settings -> SettingsPage()
+                                KugouLiteTab.Search -> SearchPage(
+                                    onPick = { _, queue, index ->
+                                        playSongsFromQueue(
+                                            queue,
+                                            index,
+                                            sourceLabel = "搜索结果",
+                                            sourceAction = { PageNav.go(KugouLiteTab.Search) },
+                                        )
+                                    },
+                                )
+                                KugouLiteTab.Audiobook -> AudiobookPage(
+                                    onOpenAlbum = { PageNav.openAudiobookAlbum(it) },
+                                    onSearch = { PageNav.go(KugouLiteTab.Search) },
+                                )
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (tab == KugouLiteTab.Home) {
+                DiscoverHiddenComponentsDrawer(
+                    glassSource = railGlass,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 62.dp, top = 76.dp, bottom = 92.dp),
+                )
+            }
+
+            FloatingRightRail(
+                items = HubRailState.items,
+                ownerKey = HubRailState.key,
+                glassSource = railGlass,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 12.dp),
+            )
+        }
+    } else {
+        // 独立详情/弹层子页：使用宿主原生页框与返回按钮。
+        when (tab) {
         // 发现页编辑面板
         KugouLiteTab.DiscoverEditor -> DiscoverEditorPage()
 
-        KugouLiteTab.Search -> SubPage(title = "搜索", onBack = { PageNav.backHome() }) {
-            // 搜索页点歌走统一的播放流程（与歌单/榜单/歌手页一致）
-            SearchPage(onPick = { _, queue, index -> playSongsFromQueue(queue, index) })
-        }
-
-        KugouLiteTab.Playlists -> SubPage(title = "我的音乐", onBack = { PageNav.backHome() }) {
-            PlaylistPage()
-        }
-
-        KugouLiteTab.Ranks -> SubPage(title = "排行榜", onBack = { PageNav.backHome() }) {
-            RankPage()
-        }
-
-        KugouLiteTab.Daily -> SubPage(title = "每日推荐", onBack = { PageNav.backHome() }) {
-            DailyPage()
-        }
+        // 满屏无限队列拼接墙（独立视口，不包裹 SaltScreen 滚动容器以免冲突二维拖拽漫游）
+        KugouLiteTab.QueueLattice -> QueueLatticePage(onBack = { PageNav.backHome() })
 
         // 统一详情页：歌单/榜单/广场/每日推荐/发现区块/专辑 共用
         KugouLiteTab.SongList -> DetailPage()
 
         KugouLiteTab.DiscoverDetail -> DetailPage()
 
-        KugouLiteTab.Login -> SubPage(title = "登录", onBack = { PageNav.backHome() }) {
-            LoginPage()
+        KugouLiteTab.Login -> SubPage(title = "登录", maxContentWidth = 980.dp, onBack = { PageNav.backHome() }) {
+            LoginPage(onLoginSuccess = { PageNav.backHome() })
         }
 
-        KugouLiteTab.Settings -> SubPage(title = "设置", onBack = { PageNav.backHome() }) {
-            SettingsPage()
-        }
+        // 缓存管理：独立 LazyColumn 虚拟化视口，全量秒开不卡顿（B1）
+        KugouLiteTab.CacheManage -> CacheManagePage(onBack = { PageNav.backHome() })
 
-        // 缓存管理：从设置页 push 进入，back 回设置（B1）
-        KugouLiteTab.CacheManage -> SubPage(title = "缓存管理", onBack = { PageNav.backHome() }) {
-            CacheManagePage()
-        }
-
-        KugouLiteTab.Square -> SubPage(title = "歌单广场", onBack = { PageNav.backHome() }) {
-            SquarePage()
-        }
-
-        KugouLiteTab.History -> SubPage(title = "播放历史", onBack = { PageNav.backHome() }) {
-            HistoryPage()
-        }
-
-        KugouLiteTab.Welfare -> SubPage(title = "签到日历", onBack = { PageNav.backHome() }) {
+        KugouLiteTab.Welfare -> SubPage(title = "签到日历", maxContentWidth = 980.dp, onBack = { PageNav.backHome() }) {
             WelfarePage()
         }
 
         KugouLiteTab.Artist -> SubPage(
             title = PageNav.detailTitle.ifBlank { "歌手" },
+            maxContentWidth = 1180.dp,
             onBack = { PageNav.backHome() },
         ) {
             ArtistPage()
@@ -181,27 +266,25 @@ private fun KugouLiteBody() {
 
         KugouLiteTab.Album -> SubPage(
             title = PageNav.detailTitle.ifBlank { "专辑" },
+            maxContentWidth = 1180.dp,
             onBack = { PageNav.backHome() },
         ) {
             AlbumPage()
         }
 
         // 听歌数据（T-G）：等级/排行/偏好/月度 VIP 记录/已购/动态；未登录时整页提示登录。
-        KugouLiteTab.UserStats -> SubPage(title = "听歌数据", onBack = { PageNav.backHome() }) {
+        KugouLiteTab.UserStats -> SubPage(title = "听歌数据", maxContentWidth = 1180.dp, onBack = { PageNav.backHome() }) {
             UserStatsPage()
         }
 
-        // 有声书首页（T-H）：标签筛选 + 四个推荐区块 + 免费库；点专辑进详情页。
-        KugouLiteTab.Audiobook -> SubPage(title = "有声书", onBack = { PageNav.backHome() }) {
-            AudiobookPage(
-                onOpenAlbum = { PageNav.openAudiobookAlbum(it) },
-                onSearch = { PageNav.go(KugouLiteTab.Search) },
-            )
+        KugouLiteTab.RecentPlaylists -> SubPage(title = "历史播放歌单", maxContentWidth = 1180.dp, onBack = { PageNav.backHome() }) {
+            RecentPlaylistsPage()
         }
 
         // 听书专辑详情：albumId / albumCover 随帧带来；详情接口返回后由页面自己覆盖封面占位。
         KugouLiteTab.AudiobookAlbum -> SubPage(
             title = PageNav.detailTitle.ifBlank { "有声书" },
+            maxContentWidth = 1180.dp,
             onBack = { PageNav.backHome() },
         ) {
             AudiobookAlbumPage(albumId = PageNav.albumId, albumHint = PageNav.audiobookAlbum)
@@ -210,6 +293,7 @@ private fun KugouLiteBody() {
         // MV 页：帧里带着歌；万一帧丢了（理论上不会）也不崩，给一句提示。
         KugouLiteTab.Mv -> SubPage(
             title = PageNav.detailTitle.ifBlank { "MV" },
+            maxContentWidth = 1320.dp,
             onBack = { PageNav.backHome() },
         ) {
             val song = PageNav.mvSong
@@ -219,17 +303,103 @@ private fun KugouLiteBody() {
                 MvPlayerPage(song)
             }
         }
+
+            else -> Unit
+        }
+    }
+    // 全局 UGC MV 确认弹窗 + 全局 20028 安全验证弹窗：无论在 Hub 顶层页还是详情子页都必须挂载
+    MvConfirmDialogHost()
+    SecurityVerifyDialogHost()
+}
+
+/** 按页面类型分配最大化时的内容最大宽度：阅读/表单页更聚拢，画廊页更舒展，沉浸页保持满屏。 */
+private fun pageMaxWidthFor(tab: KugouLiteTab): androidx.compose.ui.unit.Dp? = when (tab) {
+    KugouLiteTab.Settings,
+    KugouLiteTab.Welfare,
+    KugouLiteTab.CacheManage,
+    KugouLiteTab.Login,
+    -> 980.dp
+
+    KugouLiteTab.Search,
+    KugouLiteTab.Daily,
+    KugouLiteTab.History,
+    KugouLiteTab.RecentPlaylists,
+    KugouLiteTab.UserStats,
+    KugouLiteTab.Artist,
+    KugouLiteTab.Album,
+    KugouLiteTab.AudiobookAlbum,
+    KugouLiteTab.SongList,
+    KugouLiteTab.DiscoverDetail,
+    -> 1180.dp
+
+    KugouLiteTab.Home,
+    KugouLiteTab.Playlists,
+    KugouLiteTab.Ranks,
+    KugouLiteTab.Square,
+    KugouLiteTab.Audiobook,
+    -> 1320.dp
+
+    KugouLiteTab.Recognize,
+    KugouLiteTab.QueueLattice,
+    KugouLiteTab.Mv,
+    -> null
+
+    else -> 1180.dp
+}
+
+/**
+ * 响应式居中留白容器：
+ * - 普通窗口（< 1000dp）零额外边距，保持原汁原味的紧凑利用；
+ * - 宽屏 / 最大化时自动追加左右呼吸留白并按 [maxContentWidth] 居中限宽，避免卡片在超宽屏上被拉成细长条，
+ *   同时也给右侧悬浮栏留出自然空间。
+ */
+@Composable
+internal fun ResponsivePageContainer(
+    maxContentWidth: androidx.compose.ui.unit.Dp?,
+    content: @Composable () -> Unit,
+) {
+    if (maxContentWidth == null) {
+        content()
+        return
+    }
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        val sidePadding = when {
+            maxWidth >= 1440.dp -> 48.dp
+            maxWidth >= 1160.dp -> 28.dp
+            maxWidth >= 960.dp -> 12.dp
+            else -> 0.dp
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = sidePadding),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = maxContentWidth)
+                    .fillMaxWidth(),
+            ) {
+                content()
+            }
+        }
     }
 }
 
-/** 子页外壳：宿主原生页框 + 返回按钮。 */
+/** 子页外壳：宿主原生页框 + 返回按钮 + 响应式居中留白。 */
 @Composable
 private fun SubPage(
     title: String,
+    maxContentWidth: androidx.compose.ui.unit.Dp? = 1180.dp,
     onBack: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     SaltScreen(title = title, onBackClick = onBack) {
-        content()
+        ResponsivePageContainer(maxContentWidth = maxContentWidth) {
+            content()
+        }
     }
 }

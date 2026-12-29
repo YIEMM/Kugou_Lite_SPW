@@ -53,6 +53,7 @@ class MvCatalogTest {
         assertNotNull(mv, "官方曲库 MV 应当被选中")
         assertEquals("vid-001", mv.videoId)
         assertEquals(245, mv.durationSec)
+        assertTrue(mv.isOfficial, "官方曲库 MV 应标记 isOfficial=true")
         assertEquals(listOf("1080P", "720P", "432P"), mv.sources.map { it.label })
         assertEquals(listOf("h264-fhd", "h264-hd", "h264-sd"), mv.sources.map { it.hash })
     }
@@ -65,9 +66,12 @@ class MvCatalogTest {
      */
     @Test
     fun ugcOnlyStillCountsAsMv() {
-        val ugc = """{"video_id":"a","hash":"h","duration":100,"is_publish":1,"is_ugc":1,"is_short":4,"is_other":0,"h264":{"hd_hash":"x","hd_filesize":1}}"""
+        val ugc = """{"video_id":"a","title":"饭拍现场版","authors":[{"author_name":"小明同学"}],"hash":"h","duration":100,"is_publish":1,"is_ugc":1,"is_short":4,"is_other":0,"h264":{"hd_hash":"x","hd_filesize":1}}"""
         val mv = MvCatalog.pick(wrap(ugc))
         assertNotNull(mv, "只有 UGC 时仍应有 MV（真机数据如此）")
+        assertFalse(mv.isOfficial, "UGC 记录必须标记 isOfficial=false，供 UI 弹确认框")
+        assertEquals("饭拍现场版", mv.title)
+        assertEquals("小明同学", mv.author)
         assertEquals("a", mv.videoId)
         assertEquals(listOf("720P"), mv.sources.map { it.label })
     }
@@ -115,7 +119,7 @@ class MvCatalogTest {
     }
 
     @Test
-    fun h265WinsOverH264OnSameQuality() {
+    fun h264WinsOverH265OnSameQuality() {
         val both = """
             {
               "video_id": "x", "duration": 100,
@@ -126,8 +130,8 @@ class MvCatalogTest {
         """.trimIndent()
         val mv = MvCatalog.pick(wrap(both))
         assertNotNull(mv)
-        assertEquals("265-hd", mv.sources.single().hash, "同档位 H.265 优先")
-        assertEquals("H.265", mv.sources.single().codec)
+        assertEquals("264-hd", mv.sources.single().hash, "同档位 H.264 优先（兼容内置 HTML5 播放器）")
+        assertEquals("H.264", mv.sources.single().codec)
     }
 
     @Test

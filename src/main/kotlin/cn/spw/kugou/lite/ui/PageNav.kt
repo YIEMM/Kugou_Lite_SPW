@@ -46,6 +46,8 @@ object PageNav {
         val declaredCount: Int = 0,
         /** 数字 listid：有它才能走 /playlist/track/all/new 拿到完整曲目（含版权屏蔽的） */
         val numericListId: String = "",
+        /** 歌单/榜单/专辑自身封面 URL（空时详情页再回退第一首歌封面） */
+        val coverUrl: String = "",
         /**
          * 刷歌推荐区块的当前批次（换一批游标下的列表）。详情页**复用**它而非
          * 重新拉取——上游同游标才倾向同批，重拉 todayPlayNum=0 会拿到新一批，
@@ -121,6 +123,11 @@ object PageNav {
         get() = current.declaredCount
         internal set(value) { current = current.copy(declaredCount = value) }
 
+    /** 二级页自带的封面 URL（如歌单自身封面，空时回退首曲封面）。 */
+    var detailCoverUrl: String
+        get() = current.coverUrl
+        internal set(value) { current = current.copy(coverUrl = value) }
+
     /** MV 页要播放的歌（栈顶帧投影）。 */
     var mvSong: Song?
         get() = current.mvSong
@@ -151,14 +158,24 @@ object PageNav {
     /** 栈深度（不含当前帧）。 */
     fun stackDepth(): Int = backStack.size
 
+    /** 切页时打断旧页面遗留的翻页与后台预拉任务，避免离开页面后继续占死线程。 */
+    private fun interruptLeavingPageTasks() {
+        cn.spw.kugou.lite.sidecar.ApiExec.cancelScopePrefix("page:", interrupt = true)
+        cn.spw.kugou.lite.sidecar.ApiExec.cancelScope("discover:autoload", interrupt = true)
+    }
+
     /** 直达顶层页：清栈、清 detail、换帧。 */
     fun go(target: KugouLiteTab) {
+        if (current.tab != target || backStack.isNotEmpty()) {
+            interruptLeavingPageTasks()
+        }
         backStack.clear()
         current = Frame(target)
     }
 
     /** 当前帧入栈，切换到新帧。 */
     fun push(target: KugouLiteTab) {
+        interruptLeavingPageTasks()
         backStack.add(current)
         current = Frame(target)
     }
@@ -166,6 +183,7 @@ object PageNav {
     /** 弹栈恢复上一帧；栈空时停在 Home 不崩。@return true 表示消费了这次返回。 */
     fun pop(): Boolean {
         val from = current.tab
+        interruptLeavingPageTasks()
         val prev = backStack.removeLastOrNull()
         current = prev ?: Frame(KugouLiteTab.Home)
         // 从编辑面板回来时，让发现页重新读取（可能改了布局/排序/开关）
@@ -185,6 +203,7 @@ object PageNav {
         cn.spw.kugou.lite.diag.Diag.info("[nav] backHome: 当前=${current.tab} 栈深=${backStack.size}")
         if (backStack.isEmpty()) {
             val wasEditor = current.tab == KugouLiteTab.DiscoverEditor
+            interruptLeavingPageTasks()
             current = Frame(KugouLiteTab.Home)
             if (wasEditor) discoverRefresh++
             return true
@@ -210,6 +229,7 @@ object PageNav {
         title: String,
         declaredCount: Int = 0,
         numericListId: String = "",
+        coverUrl: String = "",
     ) {
         pushDetail(
             Frame(
@@ -219,6 +239,7 @@ object PageNav {
                 detailType = "playlist",
                 declaredCount = declaredCount,
                 numericListId = numericListId,
+                coverUrl = coverUrl,
             ),
         )
     }
@@ -261,6 +282,11 @@ object PageNav {
         go(KugouLiteTab.History)
     }
 
+    /** 打开历史播放歌单独立页面（支持站内搜索筛选）。 */
+    fun openRecentPlaylists() {
+        pushDetail(Frame(KugouLiteTab.RecentPlaylists, title = "历史播放歌单"))
+    }
+
     /**
      * 打开 MV 播放页。
      *
@@ -301,6 +327,16 @@ object PageNav {
     /** 打开发现页编辑面板。 */
     fun openDiscoverEditor() {
         pushDetail(Frame(KugouLiteTab.DiscoverEditor))
+    }
+
+    /** 打开听歌识曲页。 */
+    fun openRecognize() {
+        pushDetail(Frame(KugouLiteTab.Recognize))
+    }
+
+    /** 打开 Folia Lattice 无限队列拼接墙（满屏二维无限漫游海报墙）。 */
+    fun openQueueLattice() {
+        pushDetail(Frame(KugouLiteTab.QueueLattice))
     }
 
     /** push 并保留来源帧（与 push 等价；帧字段由调用方填好）。 */
@@ -377,4 +413,13 @@ enum class KugouLiteTab {
 
     /** 听歌数据（等级/排行/偏好/月度 VIP 记录/已购/动态）。MD3 适配 T-G。 */
     UserStats,
+
+    /** 听歌识曲（PCM 指纹匹配，纯 JVM 麦克风采集）。 */
+    Recognize,
+
+    /** Folia Lattice 无限队列拼接墙（二维无限漫游 + 块内 6×6 原地展开）。 */
+    QueueLattice,
+
+    /** 历史播放歌单（长期持久化 + 本地实时搜索筛选）。 */
+    RecentPlaylists,
 }

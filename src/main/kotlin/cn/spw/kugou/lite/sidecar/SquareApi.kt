@@ -183,6 +183,53 @@ object PlaylistManage {
     }
 
     /**
+     * 收藏他人的公开歌单（`/playlist/detail` 补齐创建者信息后调 `/playlist/add` `type=1`）。
+     *
+     * @return 新收藏副本的 `listid`（可能为空串但非 null 表示受理成功）；失败返回 null。
+     */
+    fun collect(name: String, gid: String): String? {
+        if (!AuthStore.isLoggedIn) {
+            KugouApi.markNeedsLogin()
+            return null
+        }
+        if (gid.isBlank()) return null
+        var createUserId = "0"
+        var createListId = "0"
+        var createGid = gid
+        var resolvedName = name
+        runCatching {
+            val detailRoot = KugouApi.getRaw("/playlist/detail", mapOf("ids" to gid), noCache = true)
+            val info = JsonLite.asArray(JsonLite.dig(detailRoot, "data")).orEmpty().firstOrNull()
+                ?: JsonLite.dig(detailRoot, "data")
+            if (info != null) {
+                JsonLite.asString(JsonLite.dig(info, "list_create_userid"))?.takeIf { it.isNotBlank() }?.let { createUserId = it }
+                JsonLite.asString(JsonLite.dig(info, "list_create_listid"))?.takeIf { it.isNotBlank() }?.let { createListId = it }
+                JsonLite.asString(JsonLite.dig(info, "list_create_gid"))?.takeIf { it.isNotBlank() }?.let { createGid = it }
+                if (resolvedName.isBlank()) {
+                    JsonLite.asString(JsonLite.dig(info, "name"))?.takeIf { it.isNotBlank() }?.let { resolvedName = it }
+                }
+            }
+        }
+        val params = mapOf(
+            "name" to resolvedName.ifBlank { "收藏歌单" },
+            "type" to "1",
+            "source" to "1",
+            "list_create_userid" to createUserId,
+            "list_create_listid" to createListId,
+            "list_create_gid" to createGid,
+        )
+        val root = KugouApi.getRaw("/playlist/add", params, noCache = true) ?: return null
+        if (JsonLite.asInt(JsonLite.dig(root, "status")) != 1) {
+            Diag.warn(TAG, "收藏歌单失败 gid=$gid：${JsonLite.asString(JsonLite.dig(root, "error_msg"))}")
+            return null
+        }
+        val listid = JsonLite.asString(JsonLite.dig(root, "data", "info", "listid")).orEmpty()
+        KugouApi.markUserPlaylistsDirty()
+        Diag.info(TAG, "收藏歌单成功「$resolvedName」gid=$createGid -> listid=$listid")
+        return listid
+    }
+
+    /**
      * 删除歌单（自建或收藏均可；上游受理后读缓存有延迟）。
      *
      * ## N15：为什么 type 必须由调用方传

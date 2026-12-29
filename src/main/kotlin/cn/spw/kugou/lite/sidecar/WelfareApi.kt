@@ -401,20 +401,20 @@ internal fun classifyClaim(resp: YouthResp): ClaimVerdict = when {
     else -> ClaimVerdict.FAILURE
 }
 
-/** upgrade（升级概念版）判定。msg 提示兜底是 MD3 `_containsUpgradeDoneHint` 的移植。 */
+/** upgrade（升级概念版）判定。297002 为真机实测的「已经领取过升级vip奖励」。 */
 internal fun classifyUpgrade(resp: YouthResp): ClaimVerdict = when {
     resp.status == 1 || (resp.hasErrorCode && resp.errorCode == 0) -> ClaimVerdict.UPGRADE_OK
-    resp.errorCode == 20030 || resp.errorCode == 131001 || containsUpgradeDoneHint(resp.errorMsg) ->
-        ClaimVerdict.UPGRADE_ALREADY
+    resp.errorCode == 20030 || resp.errorCode == 131001 || resp.errorCode == 297002 ||
+        containsUpgradeDoneHint(resp.errorMsg) -> ClaimVerdict.UPGRADE_ALREADY
     resp.errorCode == 20028 && resp.ssaCode.isNotEmpty() -> ClaimVerdict.NEED_VERIFY
     else -> ClaimVerdict.FAILURE
 }
 
-/** MD3 `_containsUpgradeDoneHint`：识别上游「已升级/已领取过」类中文/英文提示。 */
+/** MD3 `_containsUpgradeDoneHint`：识别上游「已升级/已经领取过」类中文/英文提示。 */
 internal fun containsUpgradeDoneHint(msg: String): Boolean =
-    msg.contains("已升级") || msg.contains("已领取") || msg.contains("已签到") ||
-        msg.contains("升级过") || msg.contains("已领取过") || msg.contains("已是") ||
-        msg.lowercase().contains("already")
+    msg.contains("已升级") || msg.contains("已领取") || msg.contains("已经领取") ||
+        msg.contains("已签到") || msg.contains("升级过") || msg.contains("已领取过") ||
+        msg.contains("已是") || msg.lowercase().contains("already")
 
 /**
  * MD3 `_ensureChineseOrFallback`：上游给的中文 error_msg 优先展示（上游最懂
