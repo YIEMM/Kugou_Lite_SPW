@@ -111,6 +111,9 @@ fun SaltText(
 /** 控制 [SaltCard] 是否自动撑满父容器高度（仅在发现页二维 Bento 网格槽位内启用，保持其他页面原有包裹高度）。 */
 val LocalSaltCardFillHeight = compositionLocalOf { false }
 
+/** 控制发现页 Bento 网格内 [SaltCard] 的自定义圆角（单位 dp；null 时沿用宿主原生 SaltCard 圆角）。 */
+val LocalSaltCardCornerDp = compositionLocalOf<Int?> { null }
+
 @Composable
 fun SaltCard(
     modifier: Modifier = Modifier,
@@ -121,7 +124,16 @@ fun SaltCard(
     } else {
         modifier
     }
-    SaltCardImpl(modifier = finalModifier, content = content)
+    val customCornerDp = LocalSaltCardCornerDp.current
+    if (customCornerDp == null) {
+        SaltCardImpl(modifier = finalModifier, content = content)
+    } else {
+        SaltCardImpl(
+            modifier = finalModifier,
+            shape = RoundedCornerShape(customCornerDp.coerceIn(0, 28).dp),
+            content = content,
+        )
+    }
 }
 
 /**

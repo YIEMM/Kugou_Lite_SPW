@@ -13,7 +13,7 @@ plugins {
 }
 
 group = "cn.spw.kugou"
-version = "0.4.0"
+version = "0.4.1"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25

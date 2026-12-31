@@ -113,9 +113,16 @@ fun PlaylistPage() {
     var filter by remember { mutableStateOf(0) }              // 0全部 1我喜欢 2自建 3收藏
     var searchQuery by remember { mutableStateOf("") }
     var creating by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    if (importing) {
+        ImportPlaylistSheet(
+            onClose = { importing = false },
+            onRefreshPlaylists = { reload++ },
+        )
+    }
     /** 等待二次确认删除的歌单 listid（null = 无待确认）。 */
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
     val locallyRemoved = PlaylistLocalRemovalStore.locallyRemoved
@@ -187,6 +194,11 @@ fun PlaylistPage() {
                                             onClick = { filter = 3 },
                                         ),
                                         HubRailItem(
+                                            label = "云盘",
+                                            selected = filter == 4,
+                                            onClick = { filter = 4 },
+                                        ),
+                                        HubRailItem(
                                             label = "新建",
                                             icon = HubAddIcon,
                                             isAction = true,
@@ -218,10 +230,11 @@ fun PlaylistPage() {
                                 1 -> "我喜欢"
                                 2 -> "自建歌单"
                                 3 -> "收藏歌单"
+                                4 -> "酷狗云盘"
                                 else -> "全部歌单"
                             }
 
-                            // 顶部工具栏：分类统计 + 新建入口 + 页内搜索框
+                            // 顶部工具栏：分类统计 + 新建入口 + 导入 + 云盘 + 页内搜索框
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -230,11 +243,11 @@ fun PlaylistPage() {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     BasicText(
-                                        text = if (trimmedQuery.isEmpty()) "$filterLabel · ${shownBase.size}" else "匹配 ${shown.size} / ${shownBase.size}",
+                                        text = if (filter == 4) "酷狗云盘" else if (trimmedQuery.isEmpty()) "$filterLabel · ${shownBase.size}" else "匹配 ${shown.size} / ${shownBase.size}",
                                         style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
                                     )
                                     Row(
@@ -259,6 +272,46 @@ fun PlaylistPage() {
                                         KugouIcon(HubAddIcon, size = 13.dp, tint = c.text)
                                         BasicText(
                                             text = "新建",
+                                            style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(if (importing) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.07f))
+                                            .border(
+                                                1.dp,
+                                                if (importing) c.accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.10f),
+                                                RoundedCornerShape(15.dp),
+                                            )
+                                            .clickable { importing = true }
+                                            .padding(horizontal = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        BasicText(
+                                            text = "导入",
+                                            style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(if (filter == 4) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.07f))
+                                            .border(
+                                                1.dp,
+                                                if (filter == 4) c.accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.10f),
+                                                RoundedCornerShape(15.dp),
+                                            )
+                                            .clickable { filter = if (filter == 4) 0 else 4 }
+                                            .padding(horizontal = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        BasicText(
+                                            text = "云盘",
                                             style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                                         )
                                     }
@@ -393,8 +446,10 @@ fun PlaylistPage() {
                                 }
                             }
 
-                            // 分组封面网格
-                            if (shown.isEmpty()) {
+                            // 分组封面网格（filter == 4 时切换为酷狗云盘列表）
+                            if (filter == 4) {
+                                CloudDrivePanel(searchQuery = searchQuery)
+                            } else if (shown.isEmpty()) {
                                 StatusBlock(
                                     if (trimmedQuery.isNotEmpty()) "未找到与「$trimmedQuery」匹配的歌单"
                                     else "这里还没有歌单",
@@ -616,7 +671,7 @@ private fun AccountShortcutCard(
 /** 行内单行输入框（新建歌单名；失焦/回车不额外处理，由「确定」提交）。 */
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun InlineField(
+internal fun InlineField(
     value: String,
     placeholder: String,
     onValueChange: (String) -> Unit,

@@ -313,6 +313,19 @@ internal fun MvPlayerPage(song: Song) {
         ?: "${song.title} MV"
     val primaryArtist = song.artists.firstOrNull { it.clickable }
     val coverBmp = rememberCover(song.coverUrl(160), label = song.title)
+    var danmakuOn by remember { mutableStateOf(cn.spw.kugou.lite.sidecar.Settings.danmakuEnabled) }
+    var danmakuInputOpen by remember(song.hash) { mutableStateOf(false) }
+    val activeMvHash = mvInfo?.sources?.getOrNull(qualityIndex)?.hash
+        ?: mvInfo?.sources?.firstOrNull()?.hash.orEmpty()
+    val activeMvDurationMs = ((playerState.durationSeconds.takeIf { it > 0.0 }
+        ?: (ready?.detail?.durationSec?.takeIf { it > 0 }?.toDouble())
+        ?: (mvInfo?.durationSec?.toDouble() ?: 0.0)) * 1000.0).toLong()
+    val mvDanmaku = rememberMvDanmakuState(
+        mvHash = activeMvHash,
+        durationMs = activeMvDurationMs,
+        title = title,
+        enabled = danmakuOn && engineStatus == MvPlayerEngine.Status.Ready,
+    )
 
     val videoCanvas: @Composable (Modifier) -> Unit = { canvasMod ->
         Box(
@@ -340,6 +353,14 @@ internal fun MvPlayerPage(song: Song) {
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
+                        if (danmakuOn && mvDanmaku.items.isNotEmpty()) {
+                            DanmakuOverlay(
+                                items = mvDanmaku.items,
+                                positionMs = { (playerState.positionSeconds * 1000.0).toLong().coerceAtLeast(0L) },
+                                enabled = danmakuOn,
+                                modifier = Modifier.fillMaxSize().padding(top = 14.dp, bottom = 40.dp),
+                            )
+                        }
                         if (playerState.paused) {
                             Box(
                                 modifier = Modifier
@@ -503,8 +524,87 @@ internal fun MvPlayerPage(song: Song) {
 
                     Spacer(Modifier.weight(1f))
 
+                    // MV 弹幕开关与发送入口（仅 MV 生效，同步写入 Settings.danmakuEnabled）
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val dmLabel = when {
+                            !danmakuOn -> "弹幕 关"
+                            mvDanmaku.loading -> "弹幕…"
+                            mvDanmaku.items.isNotEmpty() -> "弹幕 ${mvDanmaku.items.size}"
+                            else -> "弹幕 开"
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(if (danmakuOn) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                .border(
+                                    1.dp,
+                                    if (danmakuOn) c.accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.10f),
+                                    RoundedCornerShape(15.dp),
+                                )
+                                .clickable {
+                                    val next = !danmakuOn
+                                    danmakuOn = next
+                                    cn.spw.kugou.lite.sidecar.Settings.setDanmakuEnabled(next)
+                                    if (!next) danmakuInputOpen = false
+                                }
+                                .padding(horizontal = 11.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = dmLabel,
+                                style = TextStyle(
+                                    color = if (danmakuOn) c.text else c.muted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                            )
+                        }
+                        if (danmakuOn && activeMvHash.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(if (danmakuInputOpen) c.accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                    .border(
+                                        1.dp,
+                                        if (danmakuInputOpen) c.accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.10f),
+                                        RoundedCornerShape(15.dp),
+                                    )
+                                    .clickable { danmakuInputOpen = !danmakuInputOpen }
+                                    .padding(horizontal = 11.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                BasicText(
+                                    text = if (danmakuInputOpen) "收起" else "发弹幕",
+                                    style = TextStyle(color = c.text, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                )
+                            }
+                        }
+                    }
+
                     if (mvInfo != null && mvInfo.sources.size > 1) {
                         QualityChip(mvInfo, qualityIndex, c) { idx -> qualityIndex = idx }
+                    }
+                }
+                if (danmakuOn && danmakuInputOpen && activeMvHash.isNotBlank()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DanmakuInputBar(
+                            onSend = { text ->
+                                mvDanmaku.send(text, (playerState.positionSeconds * 1000.0).toLong())
+                            },
+                            enabled = !mvDanmaku.sending,
+                        )
+                        mvDanmaku.notice?.let { msg ->
+                            BasicText(
+                                text = msg,
+                                style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

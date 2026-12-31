@@ -149,6 +149,98 @@ internal object HostQueueReader {
         null
     }
 
+    @Volatile
+    private var lastLoggedMode: String? = null
+
+    /**
+     * 读取宿主当前播放模式并映射为 AMLL ExternalPlayback v1 的规范字符串：
+     * `sequential` / `repeatAll` / `repeatOne` / `shuffle`。
+     */
+    fun readPlaybackMode(): String? = try {
+        val (ctrl, getter) = controllerCache.resolve()
+        val flow = getter.invoke(ctrl) ?: return null
+        val state = TrackWatcher.stateFlowValueMethod(flow).invoke(flow) ?: return null
+        val enumVal = TrackWatcher.queueStateFields(state).firstNotNullOfOrNull { f ->
+            f.isAccessible = true
+            runCatching { f.get(state) as? Enum<*> }.getOrNull()
+        } ?: return null
+        val mapped = when (enumVal.name) {
+            "CircleEnd" -> "sequential"
+            "Circle" -> "repeatAll"
+            "RepeatOne" -> "repeatOne"
+            "Random" -> "shuffle"
+            else -> {
+                val n = enumVal.name.uppercase()
+                when {
+                    "RANDOM" in n || "SHUFFLE" in n -> "shuffle"
+                    "ONE" in n || "SINGLE" in n -> "repeatOne"
+                    "END" in n || "SEQ" in n || "ORDER" in n || "ONCE" in n -> "sequential"
+                    "CIRCLE" in n || "ALL" in n || "LOOP" in n || "REPEAT" in n -> "repeatAll"
+                    else -> null
+                }
+            }
+        }
+        val sig = "${enumVal.name}->$mapped"
+        if (lastLoggedMode != sig) {
+            lastLoggedMode = sig
+            Diag.info(TAG, "播放模式同步读取：$sig")
+        }
+        mapped
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * 切换宿主播放模式。入参为 AMLL ExternalPlayback v1 的模式下标：
+     * `0` = `sequential` (CircleEnd)、`1` = `repeatAll` (Circle)、
+     * `2` = `repeatOne` (RepeatOne)、`3` = `shuffle` (Random)。
+     */
+    fun setPlaybackMode(amllModeIndex: Int): Boolean {
+        val targetName = when (amllModeIndex) {
+            0 -> "CircleEnd"
+            1 -> "Circle"
+            2 -> "RepeatOne"
+            3 -> "Random"
+            else -> return false
+        }
+        return try {
+            val (ctrl, getter) = controllerCache.resolve()
+            val flow = getter.invoke(ctrl) ?: return false
+            val state = TrackWatcher.stateFlowValueMethod(flow).invoke(flow) ?: return false
+            val currentEnum = TrackWatcher.queueStateFields(state).firstNotNullOfOrNull { f ->
+                f.isAccessible = true
+                runCatching { f.get(state) as? Enum<*> }.getOrNull()
+            } ?: run {
+                Diag.warn(TAG, "切换播放模式失败（$targetName）：队列状态中未找到枚举字段")
+                return false
+            }
+            val enumClass = currentEnum.declaringJavaClass
+            val targetEnum = enumClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == targetName }
+                ?: run {
+                    val names = enumClass.enumConstants?.joinToString(",") { (it as? Enum<*>)?.name ?: "?" }
+                    Diag.warn(TAG, "切换播放模式失败（$targetName）：枚举 ${enumClass.name} 中不存在，候选=[$names]")
+                    return false
+                }
+            val candidates = (ctrl.javaClass.methods.asSequence() + ctrl.javaClass.declaredMethods.asSequence())
+                .distinct()
+                .filter { m -> !m.isSynthetic && !m.isBridge && m.parameterCount == 1 && m.parameterTypes[0] == enumClass }
+                .toList()
+            val setter = candidates.firstOrNull { it.name.contains("Mode", ignoreCase = true) || it.name.contains("Repeat", ignoreCase = true) }
+                ?: candidates.firstOrNull()
+                ?: run {
+                    Diag.warn(TAG, "切换播放模式失败（$targetName）：PlaybackController 上未找到接收 ${enumClass.simpleName} 的单参方法")
+                    return false
+                }
+            setter.isAccessible = true
+            setter.invoke(ctrl, targetEnum)
+            Diag.info(TAG, "已切换宿主播放模式：${currentEnum.name} → $targetName（via ${setter.name}）")
+            true
+        } catch (t: Throwable) {
+            Diag.warn(TAG, "切换宿主播放模式失败（$targetName）：${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
     /** 从队列条目里挖出 `PiscesMediaItem` 的 id：先看自己的 toString 模板，再按字段类型往里找。 */
     private fun itemIdOf(entry: Any, depth: Int = 0): String? {
         if (depth > 3) return null

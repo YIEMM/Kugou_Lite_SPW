@@ -316,6 +316,8 @@ internal object AmllExternalPlayback {
         // 每次进度更新都抬会让它把同一首歌当成新歌反复重载歌词。
         if (previous?.uri != trackId) {
             trackRevision.incrementAndGet()
+            // 换歌时立刻清空上一首的 TTML 缓存，避免切到无歌词曲目时残留旧词。
+            pendingLyrics = null
             // S6（审查，顺手）：换曲清进度采样——旧歌的 positionMs 会随新歌 Snapshot
             // 泄漏一个轮询周期（≤700ms），清掉更干净。
             synchronized(this) {
@@ -498,7 +500,7 @@ internal object AmllExternalPlayback {
         "uri", "title", "artist", "album", "coverUrl",
         "durationMs", "positionMs", "sampledAtNanos", "playing",
         "activatedAtNanos", "updatedAtNanos", "volumePercent", "playbackSpeed",
-        "queueAvailable", "spectrumAvailable",
+        "playbackMode", "queueAvailable", "spectrumAvailable",
     )
 
     private val SNAPSHOT_TYPES: Array<OpenType<*>> = arrayOf(
@@ -506,7 +508,7 @@ internal object AmllExternalPlayback {
         SimpleType.STRING, SimpleType.STRING, SimpleType.STRING, SimpleType.STRING, SimpleType.STRING,
         SimpleType.LONG, SimpleType.LONG, SimpleType.LONG, SimpleType.BOOLEAN,
         SimpleType.LONG, SimpleType.LONG, SimpleType.INTEGER, SimpleType.DOUBLE,
-        SimpleType.BOOLEAN, SimpleType.BOOLEAN,
+        SimpleType.STRING, SimpleType.BOOLEAN, SimpleType.BOOLEAN,
     )
 
     private val snapshotType: CompositeType by lazy {
@@ -561,6 +563,7 @@ internal object AmllExternalPlayback {
             // 失败降级 100（R22：中文日志一次性诊断，绝不抛出拖垮 Snapshot）。
             hostVolumePercent(),            // volumePercent
             lastProgressSpeed,              // playbackSpeed（④：PlaybackController.getPlaybackSpeed 采样）
+            runCatching { HostQueueReader.readPlaybackMode() }.getOrNull().orEmpty(), // playbackMode
             runCatching { TrackWatcher.snapshot().isNotEmpty() }.getOrDefault(false), // queueAvailable
             runCatching { AmllPlayerExtensions.isSpectrumAvailable() }.getOrDefault(false), // spectrumAvailable
         )
@@ -750,6 +753,9 @@ internal object AmllExternalPlayback {
                 "next" -> forwardTransport("next")
                 "seek" -> seekTo(uri, value)
                 "volume" -> setVolume(value.toInt())
+                "mode" -> HostQueueReader.setPlaybackMode(value.toInt()).also { ok ->
+                    if (ok) revision.incrementAndGet()
+                }
                 "queue" -> runCatching {
                     val idx = (value - 1L).toInt()
                     val snap = TrackWatcher.snapshot()
@@ -770,10 +776,41 @@ internal object AmllExternalPlayback {
         override fun queue(sessionId: String, trackRevision: Long, uri: String): Array<Array<String>> {
             if (!matchesIdentity(sessionId, trackRevision, uri)) return emptyArray()
             return runCatching {
-                val snap = TrackWatcher.snapshot().take(500)
-                Array(snap.size) { i ->
-                    val s = snap[i]
-                    arrayOf((i + 1).toString(), s.title, s.singer)
+                val snap = TrackWatcher.snapshot()
+                if (snap.isEmpty()) return emptyArray()
+                // AMLL ExternalPlaybackClient.queue() 会自动把 Snapshot 中的当前曲目置顶为第 1 条
+                // （PlayerQueueEntry("current", track.title, track.artist) + rows）。
+                // 若此处仍返回含当前曲目的完整列表，AMLL 列表会多出 1 首且当前曲目重复出现。
+                // 因此排除当前曲目，并从当前曲目的下一首起环形排列（紧跟「接下来播放」语义），
+                // 同时保留每首在 snap 中的真实 1-based 下标作为令牌，点击切歌仍精准对应原队列。
+                val rawId = uri.removePrefix("kugou-")
+                val curTrack = current
+                val curIdx = snap.indexOfFirst { s ->
+                    cn.spw.kugou.lite.sidecar.trackIdOf(s).equals(uri, ignoreCase = true)
+                }.takeIf { it >= 0 }
+                    ?: snap.indexOfFirst { s ->
+                        (s.hash.isNotBlank() && s.hash.equals(rawId, ignoreCase = true)) ||
+                            (s.albumAudioId.isNotBlank() && s.albumAudioId.equals(rawId, ignoreCase = true))
+                    }.takeIf { it >= 0 }
+                    ?: snap.indexOfFirst { s ->
+                        curTrack != null && curTrack.title.isNotBlank() &&
+                            s.title == curTrack.title && s.singer == curTrack.artist
+                    }
+                if (curIdx < 0) {
+                    val sample = snap.take(3).joinToString(",") { cn.spw.kugou.lite.sidecar.trackIdOf(it) }
+                    Diag.info(TAG, "AMLL queue 未定位到当前曲目：uri=$uri title=${curTrack?.title} size=${snap.size} sample=[$sample]")
+                }
+                val orderedIndices = if (curIdx >= 0) {
+                    val after = (curIdx + 1 until snap.size)
+                    val before = (0 until curIdx)
+                    (after + before).take(500)
+                } else {
+                    snap.indices.take(500)
+                }
+                Array(orderedIndices.size) { pos ->
+                    val origIdx = orderedIndices[pos]
+                    val s = snap[origIdx]
+                    arrayOf((origIdx + 1).toString(), s.title, s.singer)
                 }
             }.getOrDefault(emptyArray())
         }

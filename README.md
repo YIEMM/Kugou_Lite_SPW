@@ -8,8 +8,8 @@
 [![](https://img.shields.io/badge/powered_by-Gemini-8E75B2?style=flat&logo=googlegemini&logoColor=white)](gemini是小猫娘/Gemini小猫娘手册.md)  
 ![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat&logo=deepseek&logoColor=white)
 
-把**酷狗音乐**的曲库接入 [Salt Player for Windows](https://github.com/Moriafly/SaltPlayerSource)：
-在宿主**导航内**用**原生 Salt 控件**渲染二维 Bento 网格发现页（私人 FM / 每日推荐 / 最近播放 / 热插拔自定义小组件），以及搜索、歌单、榜单、歌手、专辑、MV 播放与听歌识曲，点歌即在 SPW 里播放。
+将**酷狗音乐**完整曲库无缝接入 [Salt Player for Windows](https://github.com/Moriafly/SaltPlayerSource)：
+以**原生 Salt UI** 深度融入宿主导航与明暗主题，提供可自由排布的**二维 Bento 网格发现页**、**热插拔自定义小组件引擎**（`.json` / `.jsonc` / Kotlin Compose `.zip`）、私人 FM、每日推荐、可持久化搜索的历史播放歌单、歌单广场、排行榜、听歌识曲、Folia Lattice 无限队列拼接墙与内置 MV 播放，点歌即在 Salt Player 内原生播放。
 
 > 非官方第三方插件，与酷狗音乐、Salt Player 官方均无关联。仅供学习研究，请支持正版。
 
@@ -22,17 +22,18 @@
 | *(图例：✅ 已真机验证 ／ 🧪 代码完成待真机验证)* |  |
 | 标题栏入口（原生 caption 按钮） | ✅ |
 | 导航内页面（原生 Salt 组件） | ✅ |
-| **二维 Bento 网格发现页** | ✅ 1~4 栏独立持久化坐标 + 自由拖拽落位 + 按格缩放 + 默认二栏精简一屏 |
-| **自定义小组件热插拔引擎** | ✅ 支持 `.json` / `.jsonc` 声明式与 Kotlin/Compose `.zip` 代码包，多栏自动适配 |
-| **历史播放歌单（长期持久化 + 独立搜索页）** | ✅ 同步原子落盘（最多 100 条）+ 站内实时模糊搜索 + 悬停一键播 |
-| 私人 FM（4 档位 / 游标 / 去重 / 补货） | ✅ |
-| 搜索（热搜 / 联想建议 / 综合 Tab） | ✅ |
-| 歌单广场 / 排行榜 / 每日推荐（今日/风格/历史） | ✅ |
+| **二维 Bento 网格发现页** | ✅ 1~4 栏独立持久化布局、自由拖拽落位、按格缩放吸附，默认二栏精简一屏 |
+| **热插拔自定义小组件引擎** | ✅ 支持 `.json` / `.jsonc` 声明式与 Kotlin/Compose `.zip` 代码包，自动多栏适配 |
+| **历史播放歌单（长期持久化 + 独立搜索页）** | ✅ 本地原子持久化（上限 100 条）、独立实时搜索页、歌单原封面与悬停一键播 |
+| **本地缓存封面 Skia 快车道** | ✅ 磁盘缓存直走独立 IO + Skia 原生解码，重启后秒出图 |
+| 私人 FM / 正在播放卡片（4 档位 / FFT 频谱 / 补货） | ✅ |
+| 搜索（热搜 / 联想建议 / 单曲·歌单·歌手·专辑） | ✅ |
+| 歌单广场 / 排行榜 / 每日推荐（今日·风格·历史） | ✅ |
 | 播放历史（按日期分组） / 听歌数据 / 有声书 | ✅ |
 | 无限队列拼接墙（Folia Lattice） / 听歌识曲 | ✅ |
 | 内置 MV 播放（`MvPlayerEngine`，零外部运行时依赖） | ✅ |
 | 歌手页（热门 / 专辑 / 信息 + 关注） | 🧪 关注按钮待真机（API 已按契约实现） |
-| 歌单管理（新建 / 删除） | 🧪 新建/删除已实现待真机；重命名上游 30203 不支持 |
+| 歌单管理（新建 / 删除 / 收藏） | 🧪 新建/删除已实现待真机；重命名上游 30203 不支持 |
 | 收藏到「我喜欢」（♡ 一键切换） | ✅ |
 | 扫码登录 / 手机号验证码登录（token 持久化） | ✅ |
 | 取流（音质降级链 + 收藏页解锁） | ✅ |
@@ -83,8 +84,7 @@
 两部分通过**动态库 + 稳定 C ABI** 交互。详见 [`NOTICE.md`](NOTICE.md) 与
 [`sidecar/NOTICE.md`](sidecar/NOTICE.md)。
 
-> `sidecar/rust/` 派生自 [zzyoxml/md3Music](https://github.com/zzyoxml/md3Music)（AGPL-3.0），
-> 源码零修改，保留上游许可。
+> `sidecar/rust/` 派生自 [zzyoxml/md3Music](https://github.com/zzyoxml/md3Music)，完整保留 **AGPL-3.0** 许可与对应源码。
 
 ---
 
@@ -145,10 +145,10 @@ Copy-Item build\libs\*.spmod $dst -Force
 
 ## 使用
 
-1. 点击标题栏频谱图标进入 Kugou Lite 页面
-2. 首次使用需在「账户」分组扫码登录（token 会持久化，之后免扫码）
-3. 「搜索歌曲」输入歌名/歌手回车
-4. 点击结果即可试听（P4 接入播放队列）
+1. 安装 `.spmod` 插件并重启 Salt Player，点击左侧导航「酷狗音乐」或标题栏入口进入插件主页。
+2. 首次使用可在右上角头像或「设置 → 账户」中通过**扫码**或**手机号验证码**登录（登录态自动持久化）。
+3. 在**发现页**点击右上角编辑按钮即可自由拖拽、按格缩放或从抽屉添加/隐藏小组件；也可将自定义 `.json` / `.jsonc` / `.zip` 小组件放入数据目录的 `widgets/` 文件夹实现热插拔（开发指南见 [`docs/skills/kugou-widget-builder/references/API参考.md`](docs/skills/kugou-widget-builder/references/API参考.md)）。
+4. 任意歌曲、歌单、榜单或私人 FM 点击即可直接接入 Salt Player 原生队列播放，自动续拉并同步歌词与封面。
 
 ---
 
@@ -197,22 +197,23 @@ Kugou_Lite_SPW/
 ├── LICENSE                    MIT（主仓）
 ├── NOTICE.md                  第三方组件与许可合规
 ├── build.gradle.kts
-├── docs/                      设计规格、实现计划、验收记录
+├── docs/                      设计文档与自定义小组件开发指南（`docs/skills/kugou-widget-builder/`）
 ├── sidecar/                   AGPL-3.0 子目录
 │   ├── LICENSE                AGPL-3.0 全文
 │   ├── NOTICE.md              上游来源与修改记录
-│   ├── build_native.ps1       构建两个 dll
-│   ├── bridge/                JNI 桥接层（MIT）
-│   ├── rust/                  上游 Rust 服务（AGPL-3.0，零修改）
+│   ├── build_native.ps1       构建原生 dll
+│   ├── bridge/                JNI 桥接层（MIT，含频谱捕获、离屏模糊、MV 播放）
+│   ├── rust/                  Rust 酷狗 API 边车服务（AGPL-3.0）
 │   └── webview_helper/        WebView2 验证窗口 helper（verify_helper.exe，best-effort 构建）
 ├── src/
 │   ├── main/kotlin/cn/spw/kugou/lite/
-│   │   ├── host/              宿主 ABI、页面注入、导航桥
-│   │   ├── sidecar/           原生库加载、API 客户端、登录态
-│   │   ├── ui/                原生控件封装与页面
-│   │   ├── mv/                内置 MV 播放引擎（MvPlayerEngine）
+│   │   ├── host/              宿主 ABI、页面注入、队列与导航桥
+│   │   ├── sidecar/           原生库加载、API 客户端、登录态与配置存储
+│   │   ├── ui/                原生 Salt UI 封装、Bento 发现页与各功能页面
+│   │   ├── widget/            自定义小组件开放 SDK（`KugouWidgetApi` / `LocalKugouWidgetLayout`）
+│   │   ├── mv/                内置 MV 播放引擎（`MvPlayerEngine`）
 │   │   └── diag/              诊断日志
-│   └── test/kotlin/           单元测试（200+ 测试类，支持 smokeTest 快速回归）
+│   └── test/kotlin/           单元测试（200+ 测试类，支持 `smokeTest` 快速回归）
 ├── gemini是小猫娘/            Gemini 小猫娘手册、配图与本地 SVG 徽标
 └── tools/                     宿主字节码探测脚本
 ```

@@ -117,21 +117,114 @@ fun DanmakuOverlay(
             val x = widthPx - (widthPx + 200f) * progress
             Text3(
                 text = d.item.text,
-                color = c.text.copy(alpha = 0.85f),
+                color = Color.White.copy(alpha = 0.94f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .graphicsLayer { translationX = x; translationY = laneTop(d.lane) }
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color.Black.copy(alpha = 0.25f))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black.copy(alpha = 0.44f))
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
             )
         }
     }
 }
 
 /** 第 [lane] 条轨道的纵向偏移（px）。轨道数超过 [LANES] 时循环复用，避免溢出容器。 */
-private fun laneTop(lane: Int): Float = ((lane % LANES) * 22).toFloat()
+private fun laneTop(lane: Int): Float = ((lane % LANES) * 26).toFloat()
+
+/**
+ * MV 弹幕状态控制器（仅用于 MV 播放器与队列拼接墙 MV 舞台，不含歌曲弹幕）。
+ */
+class MvDanmakuState(
+    val items: List<DanmakuApi.DanmakuItem>,
+    val specialId: String,
+    val loading: Boolean,
+    val sending: Boolean,
+    val notice: String?,
+    val send: (text: String, currentPosMs: Long) -> Unit,
+)
+
+/**
+ * 拉取并管理当前 MV 的弹幕时间轴与发送状态。
+ *
+ * 仅在 [enabled] 为 true 且 [mvHash] 非空、[durationMs] > 0 时触发 `/video/barrage` 拉取；
+ * 发送走 `/video/barrage/send` 并在成功后立即将新弹幕插入当前时间点，立即可见。
+ */
+@Composable
+fun rememberMvDanmakuState(
+    mvHash: String,
+    durationMs: Long,
+    title: String,
+    enabled: Boolean,
+): MvDanmakuState {
+    var items by remember(mvHash) { mutableStateOf<List<DanmakuApi.DanmakuItem>>(emptyList()) }
+    var specialId by remember(mvHash) { mutableStateOf("") }
+    var fetched by remember(mvHash) { mutableStateOf(false) }
+    var loading by remember(mvHash) { mutableStateOf(false) }
+    var sending by remember(mvHash) { mutableStateOf(false) }
+    var notice by remember(mvHash) { mutableStateOf<String?>(null) }
+    val latestHash by rememberUpdatedState(mvHash)
+    val latestTitle by rememberUpdatedState(title)
+    val latestSpecialId by rememberUpdatedState(specialId)
+
+    LaunchedEffect(mvHash, durationMs, enabled) {
+        if (!enabled || mvHash.isBlank() || durationMs <= 0L || fetched) return@LaunchedEffect
+        loading = true
+        ApiExec.runScoped(scope = "page:mv-danmaku", onResult = { r ->
+            if (latestHash != mvHash) return@runScoped
+            loading = false
+            fetched = true
+            val list = r.getOrNull()
+            if (list != null) {
+                items = list.items
+                specialId = list.specialId
+            }
+        }) { DanmakuApi.fetchVideo(mvHash, durationMs) }
+    }
+
+    val sendFn: (String, Long) -> Unit = { rawText, currentPosMs ->
+        val clean = rawText.trim()
+        if (clean.isNotEmpty() && latestHash.isNotBlank() && !sending) {
+            sending = true
+            notice = null
+            val targetHash = latestHash
+            ApiExec.runInteractive(scope = "user:mv-danmaku", onResult = { r ->
+                if (latestHash != targetHash) return@runInteractive
+                sending = false
+                r.fold(
+                    onSuccess = { res ->
+                        if (res.ok) {
+                            notice = "弹幕已发送"
+                            val injected = DanmakuApi.DanmakuItem(
+                                timeMs = (currentPosMs + 120L).coerceAtLeast(0L),
+                                text = clean,
+                                user = "我",
+                                likes = 999_999,
+                                id = "local-${System.currentTimeMillis()}",
+                            )
+                            items = (items + injected).sortedBy { it.timeMs }
+                        } else {
+                            notice = res.message.ifBlank { "发送失败" }
+                        }
+                    },
+                    onFailure = { e ->
+                        notice = "发送失败：" + (e.message ?: "")
+                    },
+                )
+            }) { DanmakuApi.sendVideo(targetHash, clean, name = latestTitle, pid = latestSpecialId) }
+        }
+    }
+
+    return MvDanmakuState(
+        items = items,
+        specialId = specialId,
+        loading = loading,
+        sending = sending,
+        notice = notice,
+        send = sendFn,
+    )
+}
 
 /**
  * 弹幕输入条：输入框 + 发送按钮，回车也可发送。发送后清空输入。

@@ -107,17 +107,27 @@ fun SettingsPage() {
     var logDebug by remember { mutableStateOf(Settings.logDebug) }
     // 「AMLL适配」总开关：镜像 Settings.amllBridge（默认 false）
     var amllBridge by remember { mutableStateOf(Settings.amllBridge) }
+    // 实验功能：直接向宿主 1.21.0+ 传输原始 KRC 歌词（默认 true）
+    var directKrcLyrics by remember { mutableStateOf(Settings.directKrcLyrics) }
     // 标题栏按钮（默认隐藏，用户要求 2026-12-05）
     var titleButton by remember { mutableStateOf(Settings.titleButton) }
     // G10 预载：开关 + 向后预载数（即时生效，切歌时读 Settings）
     var preloadAhead by remember { mutableStateOf(Settings.preloadAhead) }
     var preloadCount by remember { mutableStateOf(Settings.preloadAheadCount) }
     var preloadText by remember { mutableStateOf<String?>(null) }
-    // 弹幕开关（T-F，默认关）：镜像 Settings.danmakuEnabled。
+    // MV 弹幕开关（默认关）：镜像 Settings.danmakuEnabled。
     var danmakuOn by remember { mutableStateOf(Settings.danmakuEnabled) }
+    var blacklistOpen by remember { mutableStateOf(false) }
+    var prefOpen by remember { mutableStateOf(false) }
     var autoSign by remember { mutableStateOf(WelfareApi.autoSignIn) }
     // 待二次确认的缓存目录变更（null = 无；存储层文档要求迁移/删除二选一后才落盘）
     var dirConfirm by remember { mutableStateOf<DirChange?>(null) }
+    if (blacklistOpen) {
+        BlacklistSheet(onClose = { blacklistOpen = false })
+    }
+    if (prefOpen) {
+        UserPreferenceSheet(onClose = { prefOpen = false })
+    }
 
     // 首次进入或 30s 快照过期时在 Dispatchers.IO 走单飞 NIO 扫描，同时预热缓存管理页条目快照
     LaunchedEffect(Unit) {
@@ -226,6 +236,15 @@ fun SettingsPage() {
                     Diag.info("[settings] AMLL适配已${if (next) "开启" else "关闭"}")
                 },
             )
+            SaltSwitchRow(
+                title = "直接传输 KRC 歌词（实验）",
+                subtitle = "默认开启：直接向 Salt Player 1.21.0+ 传输原始 KRC 逐字歌词与译文；旧版宿主或异常时关闭即可回退增强 LRC",
+                checked = directKrcLyrics,
+                onCheckedChange = { next ->
+                    Settings.setDirectKrcLyrics(next)
+                    directKrcLyrics = next
+                },
+            )
             // 标题栏按钮开关（默认隐藏）。
             //
             // ## 为什么默认关
@@ -284,19 +303,31 @@ fun SettingsPage() {
             }
 
 
-            // 弹幕（T-F，MD3 适配）：歌曲弹幕的拉取、时间轴、叠加层与发送已实现（DanmakuApi /
-            // DanmakuTimeline / DanmakuOverlay），但**叠加位置尚未接入**——本插件没有自己的
-            // 全屏歌词页（歌词经 LyricsRegistry 投喂给宿主 / AMLL），叠加要挂宿主歌词区，待定。
-            // 默认关闭（R23 保守默认：改变宿主界面观感的增强，用户主动打开才生效）。
-            // 文案如实说明"暂未生效"，避免用户开了以为坏了。
+            // MV 弹幕总开关（默认关闭；仅作用于内置 MV 播放器与队列拼接墙 MV 舞台，不含歌曲弹幕）
             SaltSwitchRow(
-                title = "弹幕（接入中）",
-                subtitle = "歌曲弹幕功能已实现但显示位置尚未接入，当前打开不会有可见效果",
+                title = "MV 弹幕",
+                subtitle = "在内置 MV 播放器与队列拼接墙观看 MV 时叠加滚动弹幕，支持发送弹幕",
                 checked = danmakuOn,
                 onCheckedChange = { next ->
                     Settings.setDanmakuEnabled(next)
                     danmakuOn = next
                 },
+            )
+
+            // 黑名单管理：查看并移出已屏蔽的歌曲与歌手
+            SaltSettingRow(
+                "黑名单管理",
+                subtitle = "查看并移出已屏蔽的歌曲与歌手",
+                onClick = { blacklistOpen = true },
+                trailing = { KugouIcon(GameIcons.ChevronRight, size = 16.dp, tint = c.faint) },
+            )
+
+            // 听歌偏好设置：同步到酷狗账号，影响每日推荐与私人 FM 口味
+            SaltSettingRow(
+                "听歌偏好",
+                subtitle = "设置偏爱语种与音乐风格，同步优化推荐算法",
+                onClick = { prefOpen = true },
+                trailing = { KugouIcon(GameIcons.ChevronRight, size = 16.dp, tint = c.faint) },
             )
 
             // 发现页编辑入口：直接跳转到发现页并开启就地编辑态与隐藏组件抽屉

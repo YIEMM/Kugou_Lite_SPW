@@ -433,6 +433,8 @@ fun QueueLatticePage(onBack: () -> Unit) {
     val mvSessionGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
     var mvBgFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     var mvBgStatus by remember { mutableStateOf<String?>(null) }
+    var mvActiveHash by remember { mutableStateOf("") }
+    var latticeDanmakuOn by remember { mutableStateOf(cn.spw.kugou.lite.sidecar.Settings.danmakuEnabled) }
     var mvTakeoverActive by remember { mutableStateOf(false) }
     var mvTakeoverPaused by remember { mutableStateOf(false) }
     var mvPositionMs by remember { mutableLongStateOf(0L) }
@@ -495,6 +497,7 @@ fun QueueLatticePage(onBack: () -> Unit) {
         val myGen = mvSessionGen.incrementAndGet()
         fun isCurrentSession(): Boolean = mvSessionGen.get() == myGen
         mvBgFrame = null
+        mvActiveHash = ""
         mvTakeoverActive = false
         mvTakeoverPaused = false
         mvPositionMs = 0L
@@ -520,16 +523,18 @@ fun QueueLatticePage(onBack: () -> Unit) {
             return@LaunchedEffect
         }
         mvBgStatus = "正在检索官方 MV…"
-        val officialUrls: List<String> = withContext(Dispatchers.IO) {
+        val (resolvedHash, officialUrls) = withContext(Dispatchers.IO) {
             mvBgEngine.closePlayer()
             val info = runCatching { MvApi.info(song) }.getOrNull()
             if (info == null || !info.isOfficial) {
-                emptyList()
+                "" to emptyList()
             } else {
-                when (val loaded = runCatching { MvApi.load(song, qualityIndex = 0) }.getOrNull()) {
+                val h = info.sources.firstOrNull()?.hash.orEmpty()
+                val urls = when (val loaded = runCatching { MvApi.load(song, qualityIndex = 0) }.getOrNull()) {
                     is MvLoad.Ready -> loaded.urls.filter { it.isNotBlank() }
                     else -> emptyList()
                 }
+                h to urls
             }
         }
         if (!isCurrentSession()) return@LaunchedEffect
@@ -541,6 +546,7 @@ fun QueueLatticePage(onBack: () -> Unit) {
             }
             return@LaunchedEffect
         }
+        mvActiveHash = resolvedHash
         val initialTakeover = latestMvAudioTakeover
         val startSec = if (initialTakeover) 0.0 else (latestPositionMs.coerceAtLeast(0L) / 1000.0)
         var urlIdx = 0
@@ -1073,6 +1079,13 @@ fun QueueLatticePage(onBack: () -> Unit) {
                         val isCurrent = inst.queueIndex == playingQueueIdx
                         androidx.compose.runtime.key(inst.key.id) {
                             val tileTakeover = isCurrent && inst.isExpanded && mvTakeoverActive
+                            val tileMvActive = isCurrent && inst.isExpanded && mvBgFrame != null && mvActiveHash.isNotBlank()
+                            val tileDanmaku = rememberMvDanmakuState(
+                                mvHash = if (tileMvActive) mvActiveHash else "",
+                                durationMs = if (mvDurationMs > 0L) mvDurationMs else (song.durationSec.toLong() * 1000L),
+                                title = song.title,
+                                enabled = tileMvActive && latticeDanmakuOn,
+                            )
                             LatticePosterTile(
                                 inst = inst,
                                 song = song,
@@ -1088,6 +1101,13 @@ fun QueueLatticePage(onBack: () -> Unit) {
                                 lightsOut = lightsOut,
                                 blurCoverBg = blurCoverBg,
                                 mvFrame = if (isCurrent && inst.isExpanded) mvBgFrame else null,
+                                mvDanmakuItems = if (tileMvActive && latticeDanmakuOn) tileDanmaku.items else emptyList(),
+                                mvDanmakuOn = latticeDanmakuOn,
+                                onToggleMvDanmaku = {
+                                    val next = !latticeDanmakuOn
+                                    latticeDanmakuOn = next
+                                    cn.spw.kugou.lite.sidecar.Settings.setDanmakuEnabled(next)
+                                },
                                 isMvTakeover = tileTakeover,
                                 hideLyricsOnMv = hideLyricsOnMv,
                                 hideControls = hideControls,
@@ -1777,6 +1797,9 @@ private fun LatticePosterTile(
     lightsOut: Boolean,
     blurCoverBg: Boolean,
     mvFrame: ImageBitmap?,
+    mvDanmakuItems: List<cn.spw.kugou.lite.sidecar.DanmakuApi.DanmakuItem> = emptyList(),
+    mvDanmakuOn: Boolean = false,
+    onToggleMvDanmaku: (() -> Unit)? = null,
     isMvTakeover: Boolean = false,
     hideLyricsOnMv: Boolean,
     hideControls: Boolean,
@@ -1929,7 +1952,17 @@ private fun LatticePosterTile(
         }
 
         if (inst.isExpanded) {
-            // 右上角：收藏 + 收起
+            // 仅 MV 舞台叠加滚动弹幕（不含歌曲弹幕）
+            if (showingMv && mvDanmakuOn && mvDanmakuItems.isNotEmpty()) {
+                DanmakuOverlay(
+                    items = mvDanmakuItems,
+                    positionMs = { positionMs },
+                    enabled = true,
+                    modifier = Modifier.fillMaxSize().padding(top = 64.dp, bottom = 104.dp),
+                )
+            }
+
+            // 右上角：MV 弹幕开关 + 收藏 + 收起
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -1937,6 +1970,22 @@ private fun LatticePosterTile(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (showingMv && onToggleMvDanmaku != null) {
+                    Box(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .background(if (mvDanmakuOn) accent.copy(alpha = 0.78f) else Color.Black.copy(alpha = 0.50f))
+                            .border(1.dp, Color.White.copy(alpha = 0.25f))
+                            .clickable(onClick = onToggleMvDanmaku)
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = if (mvDanmakuOn) "弹" else "弹关",
+                            style = TextStyle(color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                        )
+                    }
+                }
                 FavoriteButton(song)
                 Box(
                     modifier = Modifier

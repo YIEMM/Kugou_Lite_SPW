@@ -212,6 +212,17 @@ object DiscoverEditState {
         apply(config.copy(columns = columns.coerceIn(0, 4)))
     }
 
+    fun setCardCornerDp(cornerDp: Int) {
+        apply(
+            config.copy(
+                cardCornerDp = cornerDp.coerceIn(
+                    DiscoverConfig.MIN_CARD_CORNER_DP,
+                    DiscoverConfig.MAX_CARD_CORNER_DP,
+                ),
+            ),
+        )
+    }
+
     /** 热重载本地 `widgets/` 目录下的自定义小组件并同步进当前布局配置。 */
     fun reloadCustomWidgets(): Int {
         val count = cn.spw.kugou.lite.sidecar.CustomWidgetStore.reload()
@@ -547,12 +558,90 @@ internal fun DiscoverHiddenComponentsDrawer(
             modifier = panelMod.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 1. 网格列数自由调节：自动 / 1栏 / 2栏 / 3栏 / 4栏
+            // 1. 网格列数自由调节 + 右侧圆角弧度自定义（步进 2dp，点击数值恢复默认 14dp）
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                BasicText(
-                    text = "网格列数",
-                    style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Bold),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicText(
+                        text = "网格列数",
+                        style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                    )
+                    val cornerDp = config.cardCornerDp.coerceIn(
+                        DiscoverConfig.MIN_CARD_CORNER_DP,
+                        DiscoverConfig.MAX_CARD_CORNER_DP,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        BasicText(
+                            text = "圆角",
+                            style = TextStyle(color = c.muted, fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(Color.White.copy(alpha = if (cornerDp > DiscoverConfig.MIN_CARD_CORNER_DP) 0.10f else 0.03f))
+                                .clickable(enabled = cornerDp > DiscoverConfig.MIN_CARD_CORNER_DP) {
+                                    DiscoverEditState.setCardCornerDp(cornerDp - 2)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = "−",
+                                style = TextStyle(
+                                    color = if (cornerDp > DiscoverConfig.MIN_CARD_CORNER_DP) c.text else c.faint,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .clickable { DiscoverEditState.setCardCornerDp(DiscoverConfig.DEFAULT_CARD_CORNER_DP) }
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = "${cornerDp}dp",
+                                style = TextStyle(
+                                    color = if (cornerDp == DiscoverConfig.DEFAULT_CARD_CORNER_DP) c.text else c.accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(Color.White.copy(alpha = if (cornerDp < DiscoverConfig.MAX_CARD_CORNER_DP) 0.10f else 0.03f))
+                                .clickable(enabled = cornerDp < DiscoverConfig.MAX_CARD_CORNER_DP) {
+                                    DiscoverEditState.setCardCornerDp(cornerDp + 2)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = "+",
+                                style = TextStyle(
+                                    color = if (cornerDp < DiscoverConfig.MAX_CARD_CORNER_DP) c.text else c.faint,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                            )
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),

@@ -439,8 +439,8 @@ fun DiscoverContent() {
     var activeGridCols by remember { mutableStateOf(8) }
     var activeCellWPx by remember { mutableStateOf(120f) }
     var activeCellHPx by remember { mutableStateOf(with(density) { 72.dp.toPx() }) }
-    var activeGapPx by remember { mutableStateOf(with(density) { 10.dp.toPx() }) }
-    var activeInsetPx by remember { mutableStateOf(with(density) { 16.dp.toPx() }) }
+    var activeGapPx by remember { mutableStateOf(with(density) { 12.dp.toPx() }) }
+    var activeInsetPx by remember { mutableStateOf(with(density) { 24.dp.toPx() }) }
     var dragPreviewPlacement by remember { mutableStateOf<DiscoverConfig.GridPlacement?>(null) }
 
     val editGestureMod = if (editing) {
@@ -609,8 +609,8 @@ fun DiscoverContent() {
     BoxWithConstraints(Modifier.fillMaxWidth().then(editGestureMod)) {
         val columns = discoverEffectiveColumnCount(maxWidth.value, config.columns)
         val gridCols = bentoGridColumns(columns)
-        val gapDp = 10f
-        val insetDp = 16f
+        val gapDp = 12f
+        val insetDp = 24f
         val contentWidthDp = (maxWidth.value - insetDp * 2f).coerceAtLeast(240f)
         val cellWDp = ((contentWidthDp - gapDp * (gridCols - 1)) / gridCols.toFloat()).coerceAtLeast(28f)
         val cellHDp = 74f
@@ -633,13 +633,17 @@ fun DiscoverContent() {
         val contentRows = placements.values.maxOfOrNull { it.row + it.h } ?: 2
         val totalRows = if (editing) contentRows + 2 else contentRows
         val canvasHeightDp = (totalRows * cellHDp + (totalRows - 1).coerceAtLeast(0) * gapDp).coerceAtLeast(cellHDp * 2f)
+        val cardCornerDp = config.cardCornerDp.coerceIn(
+            DiscoverConfig.MIN_CARD_CORNER_DP,
+            DiscoverConfig.MAX_CARD_CORNER_DP,
+        )
         val accentColor = KugouTheme.colors.accent
         val gridLineColor = KugouTheme.colors.line.copy(alpha = if (KugouTheme.colors.isDark) 0.45f else 0.65f)
 
         Box(
             Modifier
                 .fillMaxWidth()
-                .padding(top = if (editing) 6.dp else 0.dp, bottom = 88.dp)
+                .padding(top = 8.dp, bottom = 96.dp)
                 .padding(horizontal = insetDp.dp)
                 .height(canvasHeightDp.dp),
         ) {
@@ -650,7 +654,7 @@ fun DiscoverContent() {
                     val cH = activeCellHPx
                     val gap = activeGapPx
                     val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
-                    val corner = CornerRadius(10.dp.toPx(), 10.dp.toPx())
+                    val corner = CornerRadius(cardCornerDp.dp.toPx(), cardCornerDp.dp.toPx())
                     for (r in 0 until totalRows) {
                         for (c in 0 until gridCols) {
                             drawRoundRect(
@@ -723,7 +727,7 @@ fun DiscoverContent() {
                         isResizing = resizingId == id,
                         dragOffset = liveDragOffsetFor(id),
                         horizontalInset = 0.dp,
-                        cornerRadius = if (isFm) 20.dp else 8.dp,
+                        cornerRadius = cardCornerDp.dp,
                         cardSize = derivedSize,
                         resizable = !isFm,
                         onCoordsChanged = { toLocalRect(it)?.let { r -> slotBounds[id] = r } },
@@ -736,53 +740,57 @@ fun DiscoverContent() {
                             DiscoverEditState.hideSection(id)
                         },
                     ) {
-                        if (isFm) {
-                            FmHeroWaveCard(
-                                state = fm.value,
-                                stationIndex = fmStation,
-                                onPlay = { songs, startIdx ->
-                                    fmSession.markPlayed(songs)
-                                    val continuation = DiscoverSession.ensureFmContinuation(fmSession)
-                                    playSongsFromQueue(
-                                        queue = songs,
-                                        index = startIdx,
-                                        needMore = { continuation.extend(syncHostQueue = true) },
-                                        queueSource = ActiveQueueSource.PersonalFm,
-                                    )
-                                },
-                                onSwitchStation = { next ->
-                                    fmStation = next
-                                    val nextCfg = config.copy(fmStationIndex = next)
-                                    DiscoverEditState.apply(nextCfg)
-                                    val fresh = PersonalFm.Session(next)
-                                    fmSession = fresh
-                                    DiscoverSession.fmSession = fresh
-                                    DiscoverSession.fmContinuation = null
-                                    fm.load { loadFmBatch(fresh) }
-                                },
-                                onRetry = { reloadTick++ },
-                                onLoadMore = {
-                                    val continuation = DiscoverSession.ensureFmContinuation(fmSession)
-                                    cn.spw.kugou.lite.sidecar.ApiExec.run {
-                                        continuation.extend(syncHostQueue = false)
-                                    }
-                                },
-                            )
-                        } else {
-                            CompositionLocalProvider(
-                                LocalKugouWidgetLayout provides cardLayout,
-                                LocalSaltCardFillHeight provides true,
-                            ) {
-                                SectionContent(
-                                    id = id,
-                                    cardSize = derivedSize,
-                                    daily = daily.value,
-                                    discover = discover.value,
-                                    newSongs = newSongs.value,
-                                    newAlbums = newAlbums.value,
+                        CompositionLocalProvider(
+                            LocalSaltCardCornerDp provides cardCornerDp,
+                        ) {
+                            if (isFm) {
+                                FmHeroWaveCard(
+                                    state = fm.value,
+                                    stationIndex = fmStation,
+                                    onPlay = { songs, startIdx ->
+                                        fmSession.markPlayed(songs)
+                                        val continuation = DiscoverSession.ensureFmContinuation(fmSession)
+                                        playSongsFromQueue(
+                                            queue = songs,
+                                            index = startIdx,
+                                            needMore = { continuation.extend(syncHostQueue = true) },
+                                            queueSource = ActiveQueueSource.PersonalFm,
+                                        )
+                                    },
+                                    onSwitchStation = { next ->
+                                        fmStation = next
+                                        val nextCfg = config.copy(fmStationIndex = next)
+                                        DiscoverEditState.apply(nextCfg)
+                                        val fresh = PersonalFm.Session(next)
+                                        fmSession = fresh
+                                        DiscoverSession.fmSession = fresh
+                                        DiscoverSession.fmContinuation = null
+                                        fm.load { loadFmBatch(fresh) }
+                                    },
                                     onRetry = { reloadTick++ },
-                                    onRefreshDiscover = onRefreshDiscover,
+                                    onLoadMore = {
+                                        val continuation = DiscoverSession.ensureFmContinuation(fmSession)
+                                        cn.spw.kugou.lite.sidecar.ApiExec.run {
+                                            continuation.extend(syncHostQueue = false)
+                                        }
+                                    },
                                 )
+                            } else {
+                                CompositionLocalProvider(
+                                    LocalKugouWidgetLayout provides cardLayout,
+                                    LocalSaltCardFillHeight provides true,
+                                ) {
+                                    SectionContent(
+                                        id = id,
+                                        cardSize = derivedSize,
+                                        daily = daily.value,
+                                        discover = discover.value,
+                                        newSongs = newSongs.value,
+                                        newAlbums = newAlbums.value,
+                                        onRetry = { reloadTick++ },
+                                        onRefreshDiscover = onRefreshDiscover,
+                                    )
+                                }
                             }
                         }
                     }

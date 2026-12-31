@@ -944,30 +944,30 @@ object AudioCache {
     private fun writeLrcSidecarLocked(audioFile: File, lyrics: String): Boolean {
         return try {
             val isKrc = KrcLyrics.isKrc(lyrics)
-            val text = withGeneratorTag(if (isKrc) KrcLyrics.toEnhancedLrc(lyrics) else lyrics)
             val lrc = File(audioFile.parentFile, audioFile.nameWithoutExtension + ".lrc")
+            val krcFile = File(audioFile.parentFile, audioFile.nameWithoutExtension + ".krc")
 
-            // 已有歌词但版本过旧（或没有生成器戳）就重写；当前版本才跳过。
-            // 早期代码不会提取 [language:] 译文，写出的 .lrc 只有原文，
-            // 而「非空就跳过」让它们永远不会被新代码覆盖 —— 这就是
-            // 用户反馈「有些歌词没有翻译」的根因。
-            // 注意判据里曾带 `length() > 100`：短歌词（<100 字节）每次
-            // 都被当作不存在而重写（N06）。版本戳已经足够区分新旧，
-            // 长度这个启发式只会误伤正常短歌词。
+            // 实验模式：直接给宿主 1.21.0+ 吃原始 KRC（保留 [language:] 译文），
+            // 不再写同目录 .lrc（否则宿主默认优先级 LRC > other 会抢在 .krc 和 onAfterLoadLyrics 之前）。
+            if (isKrc && Settings.directKrcLyrics) {
+                val rawKrc = lyrics.trim()
+                if (!krcFile.isFile || krcFile.readText(Charsets.UTF_8) != rawKrc) {
+                    atomicWriteText(krcFile, rawKrc)
+                }
+                if (lrc.isFile) runCatching { lrc.delete() }
+                Diag.info(TAG, "实验直传 KRC：已写入原始 ${krcFile.name}（${rawKrc.length} 字符）")
+                return true
+            }
+
+            val text = withGeneratorTag(if (isKrc) KrcLyrics.toEnhancedLrc(lyrics) else lyrics)
+
             if (lrc.isFile && !needsLrcRewrite(lrc.readText(Charsets.UTF_8))) {
                 return true
             }
 
-            // 原子写：先写 .part 再 rename。
-            //
-            // 用户反馈「偶发无歌词，重新读取缓存就好」：宿主的歌词加载在另一条
-            // 协程上，若撞上 writeText 的写入过程，会读到半截内容（甚至空文件），
-            // 于是判为「无歌词」。音频下载早就用 .part + rename 的原子写法，
-            // 歌词却漏了 —— 这就是「有概率触发」的来源。
             atomicWriteText(lrc, text)
 
             if (isKrc) {
-                val krcFile = File(audioFile.parentFile, audioFile.nameWithoutExtension + ".krc")
                 // .krc 也随版本失效，保证排查用的原文与 .lrc 同源
                 if (!krcFile.isFile || needsLrcRewrite(krcFile.readText(Charsets.UTF_8))) {
                     runCatching { atomicWriteText(krcFile, withGeneratorTag(KrcLyrics.sanitize(lyrics))) }

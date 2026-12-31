@@ -98,6 +98,8 @@ fun ArtistPage() {
     var searchQuery by remember(artistId) { mutableStateOf("") }
     var following by remember { mutableStateOf(false) }
     var followBusy by remember { mutableStateOf(false) }
+    var blocked by remember(artistId) { mutableStateOf(cn.spw.kugou.lite.sidecar.BlacklistApi.isSingerBlocked(artistId)) }
+    var blockBusy by remember(artistId) { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     // 2026-12-17（P4/U2）：首屏失败的可点重试令牌——重跑详情 + 热门歌曲第一页 + 专辑第一页。
     var firstScreenRetry by remember(artistId) { mutableStateOf(0) }
@@ -473,6 +475,55 @@ fun ArtistPage() {
                                     }
                                 },
                             )
+                            Box(
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(17.dp))
+                                    .background(
+                                        when {
+                                            blocked -> Color(0xFFFF6B6B).copy(alpha = 0.22f)
+                                            heroImages != null -> Color.White.copy(alpha = 0.14f)
+                                            else -> Color.White.copy(alpha = 0.07f)
+                                        },
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (blocked) Color(0xFFFF6B6B).copy(alpha = 0.45f) else Color.White.copy(alpha = 0.18f),
+                                        RoundedCornerShape(17.dp),
+                                    )
+                                    .clickable(enabled = !blockBusy && artistId.isNotBlank()) {
+                                        if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+                                            notice = "黑名单操作需要先登录（设置 → 登录）"
+                                            return@clickable
+                                        }
+                                        blockBusy = true
+                                        val targetBlock = !blocked
+                                        ApiExec.runInteractive(scope = "user:blacklist", onResult = { res ->
+                                            blockBusy = false
+                                            val r = res.getOrNull()
+                                            if (r != null && r.ok) {
+                                                blocked = targetBlock
+                                                notice = if (targetBlock) "已将「$name」加入黑名单" else "已将「$name」移出黑名单"
+                                            } else {
+                                                notice = r?.message?.ifBlank { null } ?: "黑名单操作失败"
+                                            }
+                                        }) {
+                                            if (targetBlock) cn.spw.kugou.lite.sidecar.BlacklistApi.addSinger(artistId, name)
+                                            else cn.spw.kugou.lite.sidecar.BlacklistApi.removeSinger(artistId, name)
+                                        }
+                                    }
+                                    .padding(horizontal = 13.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                BasicText(
+                                    text = if (blocked) "已屏蔽" else "屏蔽",
+                                    style = TextStyle(
+                                        color = if (blocked) Color(0xFFFF8A8A) else if (heroImages != null) Color.White else c.text,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }

@@ -43,6 +43,7 @@ object Settings {
     private const val KEY_LISTEN_REPORT_ENABLED = "listenReportEnabled"
     private const val KEY_LISTEN_REPORT_THRESHOLD = "listenReportThresholdSec"
     private const val KEY_DANMAKU_ENABLED = "danmakuEnabled"
+    private const val KEY_DIRECT_KRC_LYRICS = "directKrcLyrics"
     private const val KEY_ROW_GESTURE_PREFIX = "rowGesture."
 
     /** 标题栏按钮开关的键名。**已发布，不可更改**（用户配置文件里已有此键）。 */
@@ -118,6 +119,14 @@ object Settings {
      */
     @Volatile
     var amllBridge: Boolean = false
+        private set
+
+    /**
+     * 实验功能：直接向宿主（Salt Player 1.21.0+）传输原始 KRC 歌词，不再转为增强 LRC。
+     * 默认 true（直传原始 KRC；关闭即回退增强 LRC 兼容模式）。
+     */
+    @Volatile
+    var directKrcLyrics: Boolean = true
         private set
 
     /**
@@ -335,6 +344,7 @@ object Settings {
         startupTab = DEFAULT_STARTUP_TAB
         logDebug = false
         amllBridge = false
+        directKrcLyrics = true
         preloadAhead = true
         preloadAheadCount = 7
         listenReportEnabled = true
@@ -366,6 +376,7 @@ object Settings {
             startupTab = startupTabFrom(props.getProperty(KEY_STARTUP_TAB))
             logDebug = logDebugFrom(props.getProperty(KEY_LOG_DEBUG))
             amllBridge = amllBridgeFrom(props.getProperty(KEY_AMLL_BRIDGE))
+            directKrcLyrics = directKrcLyricsFrom(props.getProperty(KEY_DIRECT_KRC_LYRICS))
         titleButton = titleButtonFrom(props.getProperty(KEY_TITLE_BUTTON))
             preloadAhead = preloadAheadFrom(props.getProperty(KEY_PRELOAD_AHEAD))
             preloadAheadCount = preloadAheadCountFrom(props.getProperty(KEY_PRELOAD_AHEAD_COUNT))
@@ -500,6 +511,17 @@ object Settings {
         Diag.info(TAG, "弹幕已${if (v) "开启" else "关闭"}")
     }
 
+    /** 直接传输原始 KRC 开关解析：null/非法回退默认开，显式写 false 才关闭。 */
+    fun directKrcLyricsFrom(raw: String?): Boolean =
+        raw?.trim()?.lowercase()?.toBooleanStrictOrNull() ?: true
+
+    /** 保存实验功能「直接传输 KRC 歌词」开关并落盘，下次切歌立即生效。 */
+    fun setDirectKrcLyrics(v: Boolean) {
+        directKrcLyrics = v
+        save()
+        Diag.info(TAG, "直接传输 KRC 歌词（实验）已${if (v) "开启" else "关闭"}")
+    }
+
     fun setPreload(ahead: Boolean, count: Int) {
         preloadAhead = ahead
         preloadAheadCount = count.coerceIn(0, 20)
@@ -522,6 +544,7 @@ object Settings {
                 setProperty(KEY_STARTUP_TAB, startupTab)
                 setProperty(KEY_LOG_DEBUG, logDebug.toString())
                 setProperty(KEY_AMLL_BRIDGE, amllBridge.toString())
+                setProperty(KEY_DIRECT_KRC_LYRICS, directKrcLyrics.toString())
                 setProperty(KEY_TITLE_BUTTON, titleButton.toString())
             setProperty(KEY_PRELOAD_AHEAD, preloadAhead.toString())
             setProperty(KEY_PRELOAD_AHEAD_COUNT, preloadAheadCount.toString())

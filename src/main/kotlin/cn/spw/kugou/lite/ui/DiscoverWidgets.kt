@@ -238,7 +238,7 @@ internal fun ListenTopWidgetCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .let { if (fillHeight) it.weight(1f) else it }
-                .padding(start = 10.dp, end = 10.dp, bottom = 8.dp),
+                .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
             verticalArrangement = if (fillHeight) Arrangement.SpaceEvenly else Arrangement.Top,
         ) {
             if (cols == 1) {
@@ -734,7 +734,7 @@ private fun WidgetHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 4.dp),
+            .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {

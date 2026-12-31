@@ -53,6 +53,7 @@ import cn.spw.kugou.lite.sidecar.rememberAsyncState
 fun SquarePage() {
     val tagsState = rememberAsyncState<SquareApi.TagsPage>()
     val listState = rememberAsyncState<SquareApi.SquarePage>()
+    var mode by remember { mutableStateOf(0) } // 0=歌单广场 1=场景音乐 2=主题歌单 3=IP专区
     var tab by remember { mutableStateOf(0) }
     var activeTag by remember { mutableStateOf("0") }
     var page by remember { mutableStateOf(1) }
@@ -125,6 +126,23 @@ fun SquarePage() {
             modifier = Modifier.fillMaxWidth().padding(bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // 顶层发现模式切换：歌单广场 / 场景音乐 / 主题歌单 / IP 专区
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AppleSegmentedPills(
+                    tabs = listOf("歌单广场", "场景音乐", "主题歌单", "IP 专区"),
+                    selected = mode,
+                    onSelect = { mode = it },
+                )
+            }
+
+            when (mode) {
+                1 -> SceneMusicPanel(cols = cols)
+                2 -> ThemePlaylistPanel(cols = cols)
+                3 -> IpZonePanel(cols = cols)
+                else -> {
             if (tabs.size > 1) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
@@ -237,6 +255,8 @@ fun SquarePage() {
                 StatusCardSimple("加载失败，点击重试", onRetry = { reload() })
             } else if (listState.value is Async.Success) {
                 StatusCardSimple("这个分类暂时没有歌单")
+            }
+                }
             }
         }
     }
@@ -510,7 +530,7 @@ private fun TagChip(label: String, selected: Boolean, onClick: () -> Unit) {
 
 /** 简单状态卡。 */
 @Composable
-private fun StatusCardSimple(text: String, onRetry: (() -> Unit)? = null) {
+internal fun StatusCardSimple(text: String, onRetry: (() -> Unit)? = null) {
     SaltCard(
         Modifier
             .fillMaxWidth()

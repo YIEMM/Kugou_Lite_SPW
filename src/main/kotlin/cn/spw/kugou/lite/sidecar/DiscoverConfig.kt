@@ -126,6 +126,7 @@ object DiscoverConfig {
         val cardSizes: Map<String, String> = emptyMap(),
         val columns: Int = 0,
         val gridLayouts: Map<Int, Map<String, GridPlacement>> = emptyMap(),
+        val cardCornerDp: Int = DEFAULT_CARD_CORNER_DP,
     ) {
         /** 实际要渲染、要发请求的区块，保持 [order] 的相对顺序。 */
         val visible: List<String> get() = order.filter { it !in hidden }
@@ -155,6 +156,9 @@ object DiscoverConfig {
             put(KEY_FM_STATION, fmStationIndex.toString())
             if (columns in 1..4) {
                 put(KEY_COLUMNS, columns.toString())
+            }
+            if (cardCornerDp != DEFAULT_CARD_CORNER_DP) {
+                put(KEY_CARD_CORNER, cardCornerDp.coerceIn(MIN_CARD_CORNER_DP, MAX_CARD_CORNER_DP).toString())
             }
             if (cardSizes.isNotEmpty()) {
                 put(
@@ -212,12 +216,17 @@ object DiscoverConfig {
         "cacheStatus",
     )
 
+    const val DEFAULT_CARD_CORNER_DP = 14
+    const val MIN_CARD_CORNER_DP = 0
+    const val MAX_CARD_CORNER_DP = 24
+
     private const val KEY_ORDER = "order"
     private const val KEY_HIDDEN = "hidden"
     private const val KEY_FM_STATION = "fmStationIndex"
     private const val KEY_SIZES = "sizes"
     private const val KEY_COLUMNS = "columns"
     private const val KEY_GRID_LAYOUTS = "gridLayouts"
+    private const val KEY_CARD_CORNER = "cardCornerDp"
 
     private var file: File? = null
 
@@ -313,6 +322,9 @@ object DiscoverConfig {
 
         val station = p[KEY_FM_STATION]?.toIntOrNull()?.takeIf { it in 0..3 } ?: 0
         val cols = p[KEY_COLUMNS]?.toIntOrNull()?.takeIf { it in 0..4 } ?: 0
+        val cornerDp = p[KEY_CARD_CORNER]?.toIntOrNull()
+            ?.coerceIn(MIN_CARD_CORNER_DP, MAX_CARD_CORNER_DP)
+            ?: DEFAULT_CARD_CORNER_DP
 
         val sizes = LinkedHashMap<String, String>()
         for (entry in (p[KEY_SIZES] ?: "").split(',')) {
@@ -357,6 +369,7 @@ object DiscoverConfig {
             cardSizes = sizes,
             columns = cols,
             gridLayouts = gridLayouts,
+            cardCornerDp = cornerDp,
         )
     } catch (e: Exception) {
         Diag.warn(TAG, "配置解析失败，使用默认值：${e.message}")

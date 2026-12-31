@@ -207,7 +207,10 @@ internal fun FmHeroWaveCard(
         return true
     }
 
-    val cardShape = RoundedCornerShape(20.dp)
+    val outerCornerDp = LocalSaltCardCornerDp.current ?: cn.spw.kugou.lite.sidecar.DiscoverConfig.DEFAULT_CARD_CORNER_DP
+    val cardShape = RoundedCornerShape(outerCornerDp.dp)
+    val mainCoverCornerDp = (outerCornerDp * 0.65f).toInt().coerceIn(4, 14)
+    val nextCoverCornerDp = (outerCornerDp * 0.45f).toInt().coerceIn(3, 10)
     val baseBg = if (c.isDark) Color(0xFF141720) else Color(0xFFF3F5F9)
     val ambientBrush = Brush.linearGradient(
         colors = listOf(
@@ -220,7 +223,6 @@ internal fun FmHeroWaveCard(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp)
             .shadow(
                 elevation = if (c.isDark) 14.dp else 6.dp,
                 shape = cardShape,
@@ -342,6 +344,18 @@ internal fun FmHeroWaveCard(
                         else if (hasActiveSong) showNowPlaying = true
                     },
                 )
+                if (displaySong.hash.isNotBlank()) {
+                    SaltPopupMenuItem(
+                        text = "屏蔽这首歌",
+                        icon = GameIcons.Trash,
+                        onClick = {
+                            menuExpanded = false
+                            cn.spw.kugou.lite.sidecar.ApiExec.runInteractive(scope = "user:blacklist", onResult = {}) {
+                                cn.spw.kugou.lite.sidecar.BlacklistApi.addSong(displaySong)
+                            }
+                        },
+                    )
+                }
             }
         }
 
@@ -682,13 +696,13 @@ internal fun FmHeroWaveCard(
                             .align(Alignment.Center)
                             .shadow(
                                 elevation = 14.dp,
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(mainCoverCornerDp.dp),
                                 ambientColor = accentPrimary.copy(alpha = 0.50f),
                                 spotColor = accentPrimary.copy(alpha = 0.50f),
                             )
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(mainCoverCornerDp.dp))
                             .background(c.subtle)
-                            .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
+                            .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(mainCoverCornerDp.dp))
                             .clickable {
                                 if (activeViewIsNowPlaying) {
                                     if (isHostPlaying) PlaybackBridge.pauseForMv() else PlaybackBridge.resumeAfterMv()
@@ -709,7 +723,7 @@ internal fun FmHeroWaveCard(
                             CoverBox(
                                 displaySong.coverUrl(240),
                                 116,
-                                16,
+                                mainCoverCornerDp,
                                 label = "${displaySong.title} - ${displaySong.singer}",
                             )
                         }
@@ -722,10 +736,10 @@ internal fun FmHeroWaveCard(
                                 .size(46.dp)
                                 .align(Alignment.BottomEnd)
                                 .offset(x = 2.dp, y = 2.dp)
-                                .shadow(10.dp, RoundedCornerShape(12.dp))
-                                .clip(RoundedCornerShape(12.dp))
+                                .shadow(10.dp, RoundedCornerShape(nextCoverCornerDp.dp))
+                                .clip(RoundedCornerShape(nextCoverCornerDp.dp))
                                 .background(c.subtle)
-                                .border(2.5.dp, baseBg, RoundedCornerShape(12.dp))
+                                .border(2.5.dp, baseBg, RoundedCornerShape(nextCoverCornerDp.dp))
                                 .clickable {
                                     if (activeViewIsNowPlaying && queueSnapshot.size > 1) {
                                         val nextIdx = (currentQueueIndex + 1).mod(queueSnapshot.size)

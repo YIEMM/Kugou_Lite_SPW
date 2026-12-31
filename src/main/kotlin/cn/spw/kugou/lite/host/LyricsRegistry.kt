@@ -226,7 +226,6 @@ object LyricsRegistry {
      * 打断宿主直投链路（R5/R6 的红线前提是「普通歌词必须照常」）。
      */
     private fun feedBridge(trackId: String) {
-        val raw = rawById[trackId] ?: return
         // A-4（审查）：AMLL 停用（R23 amllBridge=false 或外部源未注册）时不走桥。
         // 旧路径：publishExternal 被 enabled 门禁挡下返回 false → 走「未换曲」分支
         // 直接 offer → worker 被 offer 起来 → 但 Snapshot 从未推送，AMLL 侧 current
@@ -245,9 +244,11 @@ object LyricsRegistry {
         // 每一次 selectLyrics 都被拒（5 次点歌、真实 path 与空 path 两条变体全拒）。
         // 推 Snapshot 是唯一能绕开那条 null 路径的官方通道。
         //
-        // 只在这里推（而不是在 markCurrent 无条件推）：没有歌词的曲目不该占据
-        // AMLL 的「当前曲目」，否则它会把空白曲目当成正在播放的歌去重载歌词。
+        // 即使当前曲目没有歌词（纯音乐/清唱/歌词尚未返回），也必须先推送外部播放
+        // 快照更新 AMLL 的当前曲目（歌名、歌手、封面、时长、播放列表），否则 AMLL
+        // 会永久卡死在上一首有歌词的曲目上。无歌词时仅跳过下方 TTML 投喂。
         val fresh = publishExternal(trackId)
+        val raw = rawById[trackId] ?: return
         // 换到新曲目后必须让 AMLL 先「看见」它，再提交 TTML。
         //
         // 真机证据（19:18:28.933 切歌 → 29.227 提交被拒 → 下一轮才接受）：
@@ -332,9 +333,25 @@ object LyricsRegistry {
         }
     }
 
-    /** 供扩展点查询。 */
+    /** 供扩展点及测试查询增强 LRC。 */
     fun get(trackId: String): String? =
         if (trackId.isBlank()) null else byId[trackId]
+
+    /**
+     * 供宿主扩展点查询歌词：
+     * 当开启实验开关 [cn.spw.kugou.lite.sidecar.Settings.directKrcLyrics] 且原文为 KRC 时，
+     * 直接返回原始 KRC（保留毫秒逐字与 `[language:]` 译文）；否则返回增强 LRC。
+     */
+    fun getForHost(trackId: String): String? {
+        if (trackId.isBlank()) return null
+        if (cn.spw.kugou.lite.sidecar.Settings.directKrcLyrics) {
+            val raw = rawById[trackId]
+            if (!raw.isNullOrBlank() && cn.spw.kugou.lite.sidecar.KrcLyrics.isKrc(raw)) {
+                return raw
+            }
+        }
+        return byId[trackId]
+    }
 
     /**
      * G7 三件套①第三件：缓存淘汰时同步移除该曲的全部登记。
@@ -382,6 +399,14 @@ object LyricsRegistry {
                 runCatching { monitor.wait(remain) }
             }
         }
+    }
+
+    /** 等待并按当前设置（增强 LRC 或实验性原始 KRC）返回宿主所需歌词。 */
+    fun awaitLyricsForHost(trackId: String, timeoutMs: Long): String? {
+        if (trackId.isBlank()) return null
+        getForHost(trackId)?.let { return it }
+        val ready = awaitLyrics(trackId, timeoutMs) ?: return null
+        return getForHost(trackId) ?: ready
     }
 
     /** 唤醒所有等待者（登记/判定后调用）。 */

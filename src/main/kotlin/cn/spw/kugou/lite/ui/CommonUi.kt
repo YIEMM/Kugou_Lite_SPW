@@ -787,6 +787,21 @@ internal fun DataTableRow(
                 },
             )
         }
+        if (favorite != null && favorite.hash.isNotBlank()) {
+            SaltPopupMenuItem(
+                text = "屏蔽这首歌",
+                icon = GameIcons.Trash,
+                onClick = {
+                    menuOpen = false
+                    cn.spw.kugou.lite.sidecar.ApiExec.runInteractive(scope = "user:blacklist", onResult = { r ->
+                        val res = r.getOrNull()
+                        if (res != null && res.ok) {
+                            cn.spw.kugou.lite.diag.Diag.info("[blacklist] 已屏蔽歌曲：${favorite.title}")
+                        }
+                    }) { cn.spw.kugou.lite.sidecar.BlacklistApi.addSong(favorite) }
+                },
+            )
+        }
     }
     }
 }

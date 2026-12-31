@@ -127,12 +127,21 @@ if (Test-Path $CloseScript) {
 }
 
 Write-Host '=== 3/4 完整解压 .spmod 到 SPW 插件目录 ===' -ForegroundColor Cyan
-$Src = Join-Path $ProjectDir 'build\libs\plugin-cn.spw.kugou.lite-0.4.0.spmod'
+$BuildGradle = Get-Content (Join-Path $ProjectDir 'build.gradle.kts') -Raw
+if ($BuildGradle -match 'version\s*=\s*"([^"]+)"') {
+    $PluginVersion = $Matches[1]
+} else {
+    throw '无法从 build.gradle.kts 解析版本号'
+}
+$SpmodName = "plugin-cn.spw.kugou.lite-$PluginVersion.spmod"
+$UnpackedName = "plugin-cn.spw.kugou.lite-$PluginVersion"
+$Src = Join-Path $ProjectDir "build\libs\$SpmodName"
 if (-not (Test-Path $Src)) {
     throw "未找到构建产物: $Src"
 }
+Write-Host "部署版本: $PluginVersion ($SpmodName)" -ForegroundColor Green
 
-python -c "import glob, os, shutil, zipfile; src=r'$Src'; dst_dir=os.path.expandvars(r'%APPDATA%\Salt Player for Windows\workshop\plugins'); [shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p) for p in glob.glob(os.path.join(dst_dir, 'plugin-cn.spw.kugou.lite-*'))]; dst_zip=os.path.join(dst_dir, 'plugin-cn.spw.kugou.lite-0.4.0.spmod'); unpacked=os.path.join(dst_dir, 'plugin-cn.spw.kugou.lite-0.4.0'); shutil.copy2(src, dst_zip); os.makedirs(unpacked, exist_ok=True); z=zipfile.ZipFile(dst_zip); z.extractall(unpacked); print('extracted:', len(z.namelist())); z.close()"
+python -c "import glob, os, shutil, zipfile; src=r'$Src'; dst_dir=os.path.expandvars(r'%APPDATA%\Salt Player for Windows\workshop\plugins'); [shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p) for p in glob.glob(os.path.join(dst_dir, 'plugin-cn.spw.kugou.lite-*'))]; dst_zip=os.path.join(dst_dir, r'$SpmodName'); unpacked=os.path.join(dst_dir, r'$UnpackedName'); shutil.copy2(src, dst_zip); os.makedirs(unpacked, exist_ok=True); z=zipfile.ZipFile(dst_zip); z.extractall(unpacked); print('extracted:', len(z.namelist())); z.close()"
 if ($LASTEXITCODE -ne 0) {
     throw "Python 解压失败，退出码: $LASTEXITCODE"
 }

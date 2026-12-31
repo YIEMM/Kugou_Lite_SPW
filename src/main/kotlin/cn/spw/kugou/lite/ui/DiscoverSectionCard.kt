@@ -61,7 +61,7 @@ fun DiscoverSectionCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .let { if (fillHeight) it.weight(1f) else it }
-                .padding(start = 10.dp, end = 10.dp, bottom = 8.dp),
+                .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
             verticalArrangement = if (fillHeight) Arrangement.SpaceEvenly else Arrangement.Top,
         ) {
             if (cols == 1) {
@@ -156,7 +156,7 @@ fun AlbumSectionCard(
                                 CoverBox(
                                     url = album.coverAt(240),
                                     sizeDp = 72,
-                                    cornerDp = 6,
+                                    cornerDp = 8,
                                     label = album.name,
                                 )
                                 Text3(
@@ -299,7 +299,7 @@ private fun SectionSongRow(song: Song, onClick: () -> Unit, onMore: () -> Unit) 
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CoverBox(song.coverUrl(120), 40, 5, label = "${song.title} - ${song.singer}")
+            CoverBox(song.coverUrl(120), 40, 6, label = "${song.title} - ${song.singer}")
             Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Text3(
                     text = song.title,
