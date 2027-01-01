@@ -387,7 +387,7 @@ private fun GradeBlock() {
     val state = rememberAsyncState<ListenStatsApi.GradeInfo>()
     var retry by remember { mutableStateOf(0) }
     LaunchedEffect(retry) {
-        state.load { ListenStatsApi.fetchGrade() ?: throw IllegalStateException(KugouApi.lastError ?: "未知错误") }
+        state.load { ListenStatsApi.fetchGrade() ?: throw IllegalStateException(KugouApi.lastError?.takeIf { it.isNotBlank() } ?: "加载失败，请稍后重试") }
     }
     val uid = AuthStore.userId.orEmpty()
     var avatarUrl by remember(uid) { mutableStateOf(UserAvatarCache.url) }
@@ -614,7 +614,7 @@ private fun RankingBlock() {
             is Async.Failure -> Box(Modifier.padding(horizontal = 20.dp)) { SectionStatus("加载失败：${s.message}（点击重试）") { retry++ } }
             is Async.Success -> {
                 val r = s.value
-                val lastErr = KugouApi.lastError ?: "未知错误"
+                val lastErr = KugouApi.lastError?.takeIf { it.isNotBlank() } ?: "加载失败，请稍后重试"
                 when {
                     r.failed -> Box(Modifier.padding(horizontal = 20.dp)) { SectionStatus("加载失败：$lastErr（点击重试）") { retry++ } }
                     r.songs.isEmpty() -> {
@@ -701,7 +701,7 @@ private fun PreferenceBlock() {
     var retry by remember { mutableStateOf(0) }
     // 同 GradeBlock：null 转 Failure，Success 的 value 永不为 null
     LaunchedEffect(retry) {
-        state.load { ListenStatsApi.fetchPreference() ?: throw IllegalStateException(KugouApi.lastError ?: "未知错误") }
+        state.load { ListenStatsApi.fetchPreference() ?: throw IllegalStateException(KugouApi.lastError?.takeIf { it.isNotBlank() } ?: "加载失败，请稍后重试") }
     }
     // 可编辑状态（与 MD3 同款：服务端快照做 diff 基准）
     var server by remember { mutableStateOf<ListenStatsApi.UserPreference?>(null) }
@@ -805,7 +805,7 @@ private fun PreferenceBlock() {
                             saving = true
                             ApiExec.run(onResult = { res ->
                                 saving = false
-                                val r = res.getOrElse { ListenStatsApi.UpdateResult(false, "请求异常：${it.message}") }
+                                val r = res.getOrElse { e -> ListenStatsApi.UpdateResult(false, e.message?.takeIf { it.isNotBlank() }?.let { "保存失败：$it" } ?: "保存失败，请稍后重试") }
                                 notice = (if (r.ok) "✓ " else "✗ ") + r.message
                                 Diag.info("[stats] 偏好保存 → ${r.message}")
                                 if (r.ok) retry++
@@ -857,7 +857,7 @@ private fun MonthVipBlock() {
             is Async.Success -> {
                 val page = s.value
                 if (page.failed) {
-                    SectionStatus("加载失败：${KugouApi.lastError ?: "未知错误"}（点击重试）") { retry++ }
+                    SectionStatus(KugouApi.lastError?.takeIf { it.isNotBlank() }?.let { "加载失败：$it，点击重试" } ?: "加载失败，点击重试") { retry++ }
                 } else {
                     val received = receivedDaysOfMonth(page.entries, today.year, today.monthValue)
                     val days = today.lengthOfMonth()
@@ -978,7 +978,7 @@ private fun <T> PagedSection(
     val c = KugouTheme.colors
     val p = paging
     when {
-        p.firstScreenFailed -> SectionStatus("加载失败：${p.error ?: "未知错误"}（点击重试）") { paging = p.retryFirstScreen() }
+        p.firstScreenFailed -> SectionStatus(p.error?.takeIf { it.isNotBlank() }?.let { "加载失败：$it，点击重试" } ?: "加载失败，点击重试") { paging = p.retryFirstScreen() }
         p.phase == PurchasedPaging.Phase.LOADING_FIRST -> SectionStatus("正在加载…")
         p.isEmpty -> SectionStatus(emptyText)
         else -> {
@@ -1087,7 +1087,7 @@ private fun DynamicsBlock() {
             is Async.Success -> {
                 val d = s.value
                 if (d.failed) {
-                    SectionStatus("加载失败：${KugouApi.lastError ?: "未知错误"}（点击重试）") { retry++ }
+                    SectionStatus(KugouApi.lastError?.takeIf { it.isNotBlank() }?.let { "加载失败：$it，点击重试" } ?: "加载失败，点击重试") { retry++ }
                 } else if (d.entries.isEmpty()) {
                     SectionStatus("暂无动态")
                 } else {

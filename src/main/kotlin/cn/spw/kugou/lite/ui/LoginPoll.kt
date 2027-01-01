@@ -191,7 +191,7 @@ internal fun runQqQrPoll(
                 return false
             }
             "blocked" -> {
-                onText(res.message.ifBlank { "QQ 扫码接口暂时受限，请稍后重试或改用微信/酷狗扫码" })
+                onText(res.message.ifBlank { "QQ 扫码暂时不可用，请稍后重试或改用微信/酷狗扫码" })
                 return false
             }
             "error" -> {

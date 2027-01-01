@@ -75,7 +75,7 @@ internal fun searchHasMore(total: Int, loaded: Int): Boolean =
     loaded > 0 && total > 0 && loaded < total
 
 internal fun searchPageOrError(pageResult: SearchResult?): SearchResult =
-    pageResult ?: error("搜索接口无响应")
+    pageResult ?: error("搜索暂时不可用，请稍后重试")
 
 internal fun searchFooterReached(
     footerY: Float,
@@ -419,7 +419,7 @@ private fun SongResultList(
             when {
                 result == null -> StatusCard(
                     if (KugouApi.lastNeedsLogin) "需要先登录酷狗账号（设置 → 扫码登录）"
-                    else "搜索失败：${KugouApi.lastError ?: "未知错误"}",
+                    else KugouApi.lastError?.takeIf { it.isNotBlank() }?.let { "搜索失败：$it" } ?: "搜索失败，请稍后重试",
                 )
                 result.songs.isEmpty() -> StatusCard("没有找到「$query」相关的歌曲")
                 else -> {

@@ -77,6 +77,8 @@ internal fun parseUserPlaylists(root: Any?): List<Playlist> {
             listId = listId,
             type = type,
             listCreateGid = listCreateGid,
+            source = KugouApi.firstInt(obj, "source"),
+            listCreateListId = KugouApi.firstString(obj, "list_create_listid").orEmpty(),
             // 「我喜欢」= 固定 listid=2 的自建歌单（按 id 判断，不按名字：
             // 用户可能给歌单改名，但 listid 不会变）
             isFavorites = listId == KugouApi.MY_FAVORITES_LIST_ID && type == 0,

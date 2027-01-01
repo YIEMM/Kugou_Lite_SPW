@@ -286,7 +286,7 @@ object DiscoverApi {
      */
     fun homeDiscoverStrict(todayPlayNum: Int = 0, pageSize: String = AUTOLOAD_PAGE_SIZE): List<Song> {
         val json = KugouApi.getRaw("/home/discover", homeDiscoverParams(todayPlayNum, pageSize), true)
-            ?: error("刷歌推荐接口无响应")
+            ?: error("刷歌推荐加载失败，请稍后重试")
         return parseHomeDiscover(json)
     }
     /** 刷歌推荐请求参数（纯函数，供测试锁定 today_play_num 游标语义）。 */

@@ -111,13 +111,35 @@ internal const val TABLE_COVER_DP = 48
  */
 internal object NowPlayingUiState {
     var currentTrackId by mutableStateOf("")
+    var lastPlayedTrackId by mutableStateOf("")
+    var lastPlayedAlbumAudioId by mutableStateOf("")
+    var lastPlayedSinger by mutableStateOf("")
+
+    fun rememberPlayed(song: Song?) {
+        if (song == null || song.hash.isBlank()) return
+        lastPlayedTrackId = "kugou-${song.hash}"
+        lastPlayedAlbumAudioId = song.albumAudioId
+        lastPlayedSinger = song.singer
+    }
 
     fun matches(song: Song?): Boolean {
         if (song == null || song.hash.isBlank()) return false
         val tid = currentTrackId
         if (tid.isBlank()) return false
-        return tid.equals("kugou-${song.hash}", ignoreCase = true) ||
+        val hashMatched = tid.equals("kugou-${song.hash}", ignoreCase = true) ||
             tid.endsWith(song.hash, ignoreCase = true)
+        if (!hashMatched) return false
+        // 同一音频 hash 在搜索结果里可能对应多条不同歌手/album_audio_id 的记录，
+        // 若与最近点播的曲目同 hash，则优先按 albumAudioId / 歌手精确区分，避免同时高亮多行。
+        if (lastPlayedTrackId.equals(tid, ignoreCase = true)) {
+            if (lastPlayedAlbumAudioId.isNotBlank() && song.albumAudioId.isNotBlank()) {
+                return song.albumAudioId == lastPlayedAlbumAudioId
+            }
+            if (lastPlayedSinger.isNotBlank() && song.singer.isNotBlank()) {
+                return song.singer.equals(lastPlayedSinger, ignoreCase = true)
+            }
+        }
+        return true
     }
 }
 
@@ -480,14 +502,27 @@ internal fun DataTableRow(
     // probePlayability 回写 probed，effectiveBadge 自动升级/降级修正。
     // 右键菜单是否展开（只有传了 onMv / onComments 的行才会用到）
     var menuOpen by remember { mutableStateOf(false) }
-    // MV 可用性：只在右键展开菜单时按需异步查询（有缓存立即命中），确认有 MV 才显示菜单项
-    var mvAvailable by remember(favorite?.albumAudioId, favorite?.hash) {
+    // MV 可用性：列表项自带 mvHash 时立即可用；悬停 120ms 静默预取，右键展开时即时显示「播放 MV」
+    var mvAvailable by remember(favorite?.albumAudioId, favorite?.mvHash, favorite?.hash) {
         mutableStateOf(favorite?.let { MvApi.hasCachedMv(it) } == true)
     }
-    LaunchedEffect(menuOpen, favorite?.albumAudioId, favorite?.hash) {
-        if (menuOpen && onMv != null && favorite != null && MvApi.hasCachedMv(favorite) == null) {
+    LaunchedEffect(hovered, favorite?.albumAudioId, favorite?.mvHash, favorite?.hash) {
+        if (hovered && onMv != null && favorite != null && !mvAvailable && MvApi.hasCachedMv(favorite) == null) {
+            kotlinx.coroutines.delay(120)
             MvApi.prefetchInfo(favorite) { info ->
                 mvAvailable = info != null
+            }
+        }
+    }
+    LaunchedEffect(menuOpen, favorite?.albumAudioId, favorite?.mvHash, favorite?.hash) {
+        if (menuOpen && onMv != null && favorite != null) {
+            val cached = MvApi.hasCachedMv(favorite)
+            if (cached != null) {
+                mvAvailable = cached
+            } else {
+                MvApi.prefetchInfo(favorite) { info ->
+                    mvAvailable = info != null
+                }
             }
         }
     }
@@ -797,6 +832,15 @@ internal fun DataTableRow(
                         val res = r.getOrNull()
                         if (res != null && res.ok) {
                             cn.spw.kugou.lite.diag.Diag.info("[blacklist] 已屏蔽歌曲：${favorite.title}")
+                            cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                text = "已屏蔽「${favorite.title}」",
+                                tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                            )
+                        } else {
+                            cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                text = res?.message?.ifBlank { null } ?: "屏蔽失败，请稍后重试",
+                                tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                            )
                         }
                     }) { cn.spw.kugou.lite.sidecar.BlacklistApi.addSong(favorite) }
                 },
@@ -1174,7 +1218,7 @@ internal fun enqueueRowSong(target: Song, mode: RowEnqueueMode) {
                 }
                 PlayFailureKind.LoginExpired -> {
                     cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
-                        text = "登录态已失效或未登录，请重新登录",
+                        text = "登录已失效，请重新登录",
                         tone = cn.spw.kugou.lite.host.MiniNoticeTone.Accent,
                         actionLabel = "去登录",
                         onAction = { PageNav.go(KugouLiteTab.Login) },
@@ -1240,5 +1284,81 @@ private fun toggleRowFavorite(target: Song) {
         if (ok) !currentlyFav else null
     }
 }
+
+/**
+ * 专辑 / 歌单详情页共用的「收藏 / 取消收藏」异步流。
+ *
+ * 统一登录校验、12 秒超时、结果提示条与 busy 状态收尾，避免详情页各复制一份 70 行样板。
+ */
+internal fun launchToggleCollection(
+    scope: kotlinx.coroutines.CoroutineScope,
+    kindLabel: String,
+    itemTitle: String,
+    wantUncollect: Boolean,
+    onBusyChange: (Boolean) -> Unit,
+    onUncollect: () -> Boolean,
+    onCollect: () -> String?,
+    onStateChange: (collected: Boolean, listId: String) -> Unit,
+) {
+    if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+            text = "请先登录后再收藏$kindLabel",
+            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+        )
+        return
+    }
+    onBusyChange(true)
+    scope.launch {
+        try {
+            val outcome = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        if (wantUncollect) {
+                            if (onUncollect()) "OK" else null
+                        } else {
+                            onCollect()
+                        }
+                    }
+                }
+            }
+            when {
+                outcome == null -> cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                    text = if (wantUncollect) "取消收藏超时，请稍后重试" else "收藏${kindLabel}超时，请稍后重试",
+                    tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                )
+                wantUncollect -> if (outcome.getOrNull() == "OK") {
+                    onStateChange(false, "")
+                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                        text = "已取消收藏${kindLabel}「$itemTitle」",
+                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                    )
+                } else {
+                    cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                        text = "取消收藏失败，请稍后重试",
+                        tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                    )
+                }
+                else -> {
+                    val newListId = outcome.getOrNull()
+                    if (newListId != null) {
+                        onStateChange(true, newListId)
+                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                            text = "已收藏${kindLabel}「$itemTitle」",
+                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                        )
+                    } else {
+                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                            text = "收藏${kindLabel}失败，请稍后重试",
+                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                        )
+                    }
+                }
+            }
+        } finally {
+            onBusyChange(false)
+        }
+    }
+}
+
 
 

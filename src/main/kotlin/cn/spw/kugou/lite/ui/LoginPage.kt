@@ -414,7 +414,7 @@ private fun QrLoginSection(onLoginSuccess: (String) -> Unit) {
             }
             r.onFailure {
                 qqQuickAccounts = emptyList()
-                qqQuickHint = "检测本机 QQ 失败：${it.message}"
+                qqQuickHint = it.message?.takeIf { m -> m.isNotBlank() }?.let { m -> "检测本机 QQ 失败：$m" } ?: "检测本机 QQ 失败，请改用扫码登录"
             }
         }) {
             SidecarManager.ensureStarted() ?: return@runInteractive null
@@ -451,11 +451,12 @@ private fun QrLoginSection(onLoginSuccess: (String) -> Unit) {
                         statusText = targetChannel.hint
                     }
                     else -> {
-                        statusText = "获取${targetChannel.label}二维码失败：${KugouApi.lastError ?: "未知错误"}"
+                        statusText = KugouApi.lastError?.takeIf { it.isNotBlank() }?.let { "获取${targetChannel.label}二维码失败：$it" }
+                            ?: "获取${targetChannel.label}二维码失败，请稍后重试"
                     }
                 }
             }
-            r.onFailure { statusText = "获取${targetChannel.label}二维码失败：${it.message}" }
+            r.onFailure { e -> statusText = e.message?.takeIf { it.isNotBlank() }?.let { "获取${targetChannel.label}二维码失败：$it" } ?: "获取${targetChannel.label}二维码失败，请稍后重试" }
         }) {
             SidecarManager.ensureStarted() ?: return@runInteractive null
             when (targetChannel) {
@@ -655,7 +656,7 @@ private fun QrLoginSection(onLoginSuccess: (String) -> Unit) {
                                                 }
                                             }
                                             r.onFailure {
-                                                statusText = "QQ 快捷登录失败：${it.message}"
+                                                statusText = it.message?.takeIf { m -> m.isNotBlank() }?.let { m -> "QQ 快捷登录失败：$m" } ?: "QQ 快捷登录失败，请改用下方扫码"
                                             }
                                         }) {
                                             KugouApi.qqQuickLogin(acc.uin, tk, port)
@@ -733,7 +734,7 @@ private fun QrLoginSection(onLoginSuccess: (String) -> Unit) {
                             modifier = Modifier.size(188.dp),
                         )
                     } else {
-                        BasicText("二维码解码失败", style = TextStyle(color = Color(0xFF666666), fontSize = 13.sp))
+                        BasicText("二维码加载失败，请刷新重试", style = TextStyle(color = Color(0xFF666666), fontSize = 13.sp))
                     }
                 } else {
                     BasicText("加载中…", style = TextStyle(color = Color(0xFF888888), fontSize = 13.sp))
@@ -841,7 +842,7 @@ private fun PhoneLoginSection(onLoginSuccess: (String) -> Unit) {
                     }
                 }
             }
-            r.onFailure { statusText = "登录失败：${it.message}" }
+            r.onFailure { e -> statusText = e.message?.takeIf { it.isNotBlank() }?.let { "登录失败：$it" } ?: "登录失败，请稍后重试" }
         }) {
             PhoneLoginApi.login(m, v, selectedUserId)
         }
@@ -938,7 +939,7 @@ private fun PhoneLoginSection(onLoginSuccess: (String) -> Unit) {
                                         statusText = res.message
                                         if (res.ok) cooldown = PhoneLoginApi.CAPTCHA_COOLDOWN_SEC
                                     }
-                                    r.onFailure { statusText = "发送失败：${it.message}" }
+                                    r.onFailure { e -> statusText = e.message?.takeIf { it.isNotBlank() }?.let { "发送失败：$it" } ?: "发送失败，请稍后重试" }
                                 }) {
                                     PhoneLoginApi.sendCaptcha(target)
                                 }

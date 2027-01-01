@@ -269,7 +269,7 @@ object DanmakuApi {
         val msg = messageOf(obj["msg"]) ?: messageOf(obj["error_msg"]) ?: messageOf(obj["message"])
         if (msg != null) return SendResult(false, errorCode, msg)
         // transport 失败时 msg 是空对象且无错误码
-        if (errorCode == null || errorCode == 0) return SendResult(false, errorCode, "请求未送达或上游无响应，请稍后重试")
+        if (errorCode == null || errorCode == 0) return SendResult(false, errorCode, "请求未送达，请稍后重试")
         return SendResult(false, errorCode, "发布失败（错误码 $errorCode）")
     }
 

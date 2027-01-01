@@ -169,7 +169,7 @@ object BlacklistApi {
     }
 
     internal fun parsePage(root: Any?, label: Label, page: Int, pageSize: Int): PageResult {
-        val obj = JsonLite.asObject(root) ?: return PageResult(emptyList(), 0, false, failed = true, errorMessage = "响应格式异常")
+        val obj = JsonLite.asObject(root) ?: return PageResult(emptyList(), 0, false, failed = true, errorMessage = "加载黑名单失败，请稍后重试")
         val dataObj = JsonLite.asObject(obj["data"]) ?: obj
         val rawList = JsonLite.asArray(dataObj["list"])
             ?: JsonLite.asArray(dataObj["info"])

@@ -1833,10 +1833,11 @@ object TrackWatcher {
         }
         // 次优：官方 PlaybackExtensionPoint.onPositionUpdated / onSeekTo 回调。
         // 不依赖反射且无歌词曲目同样有真实进度，避免 Pisces 探测失败时退回 getLyricsTime() 卡在 0:00。
-        val callbackPos = readHostCallbackPosition()
-        if (callbackPos != null) {
+        val callbackSample = readHostCallbackPosition()
+        if (callbackSample != null) {
+            val (callbackPos, callbackAt) = callbackSample
             sampledPositionMs = callbackPos
-            AmllExternalPlayback.reportProgress(callbackPos, speed)
+            AmllExternalPlayback.reportProgress(callbackPos, speed, callbackAt)
             feedListenReporter(callbackPos)
             return callbackPos
         }
@@ -1865,17 +1866,17 @@ object TrackWatcher {
         hostCallbackAtNanos = System.nanoTime()
         if (isSeek && AmllExternalPlayback.currentUri() != null) {
             val speed = readPlaybackSpeed() ?: 1f
-            AmllExternalPlayback.reportProgress(clamped, speed)
+            AmllExternalPlayback.notifySeek(clamped, speed)
         }
     }
 
-    /** 读取 3 秒内有效的官方回调进度；过期或无回调返回 null。 */
-    private fun readHostCallbackPosition(): Long? {
+    /** 读取 3 秒内有效的官方回调进度（位置毫秒 + 真实打点时间）；过期或无回调返回 null。 */
+    private fun readHostCallbackPosition(): Pair<Long, Long>? {
         val at = hostCallbackAtNanos
         if (at <= 0L) return null
         val ageNanos = System.nanoTime() - at
         if (ageNanos < 0L || ageNanos > 3_000_000_000L) return null
-        return hostCallbackPositionMs
+        return hostCallbackPositionMs to at
     }
 
     /** 本轮采样到的播放位置（毫秒）；给缓冲条判定用（BufferIndicator），采不到为 null。 */

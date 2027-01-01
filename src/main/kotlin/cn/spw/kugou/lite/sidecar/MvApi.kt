@@ -51,8 +51,8 @@ object MvApi {
 
     private const val CACHE_TTL_MS = 10 * 60 * 1000L
 
-    /** 进行中的异步预取去重集合，避免列表滚动/菜单展开时对同一首歌重复请求。 */
-    private val inflight = HashSet<String>()
+    /** 进行中的异步预取等待队列：同一首歌并发预取只发一次请求，但所有监听者都会收到回调。 */
+    private val inflight = HashMap<String, MutableList<(MvInfo?) -> Unit>>()
 
     /** 上次失败原因（供界面与日志用）。 */
     @Volatile
@@ -60,11 +60,11 @@ object MvApi {
         private set
 
     /** 统一缓存键。 */
-    private fun cacheKey(song: Song): String = song.albumAudioId.ifBlank { song.hash }
+    private fun cacheKey(song: Song): String = song.albumAudioId.ifBlank { song.mvHash.ifBlank { song.hash } }
 
     /**
      * 非阻塞读取缓存状态：
-     * - `true`：已确认有 MV
+     * - `true`：已确认有 MV（缓存命中，或列表项自带非空 `mvHash`）
      * - `false`：已确认无 MV
      * - `null`：尚未查询或缓存已过期
      */
@@ -72,10 +72,12 @@ object MvApi {
         val key = cacheKey(song)
         if (key.isBlank()) return false
         synchronized(cache) {
-            val hit = cache[key] ?: return null
-            if (System.currentTimeMillis() - hit.first >= CACHE_TTL_MS) return null
-            return hit.second != null
+            val hit = cache[key]
+            if (hit != null && System.currentTimeMillis() - hit.first < CACHE_TTL_MS) {
+                return hit.second != null
+            }
         }
+        return if (song.mvHash.isNotBlank()) true else null
     }
 
     /** 非阻塞读取已缓存的 [MvInfo]；未命中或过期返回 null。 */
@@ -92,7 +94,8 @@ object MvApi {
     /**
      * 后台异步预取 MV 信息（带去重）；供右键菜单和 Hero 卡片决定是否显示「播放 MV」。
      *
-     * 如果缓存已命中，会直接同步回调 [onResult]，不新起线程。
+     * 如果缓存已命中，会直接同步回调 [onResult]，不新起线程；
+     * 若同一首歌已有在途请求，则把 [onResult] 挂入等待队列，避免丢失回调。
      */
     fun prefetchInfo(song: Song, onResult: ((MvInfo?) -> Unit)? = null) {
         val key = cacheKey(song)
@@ -107,15 +110,26 @@ object MvApi {
                 return
             }
         }
-        synchronized(inflight) {
-            if (!inflight.add(key)) return
+        val shouldStart = synchronized(inflight) {
+            val waiters = inflight[key]
+            if (waiters != null) {
+                if (onResult != null) waiters.add(onResult)
+                false
+            } else {
+                val list = mutableListOf<(MvInfo?) -> Unit>()
+                if (onResult != null) list.add(onResult)
+                inflight[key] = list
+                true
+            }
         }
+        if (!shouldStart) return
         Thread({
+            var fetched: MvInfo? = null
             try {
-                val fetched = info(song)
-                onResult?.invoke(fetched)
+                fetched = info(song)
             } finally {
-                synchronized(inflight) { inflight.remove(key) }
+                val waiters = synchronized(inflight) { inflight.remove(key).orEmpty() }
+                waiters.forEach { cb -> runCatching { cb(fetched) } }
             }
         }, "mv-prefetch-$key").apply { isDaemon = true }.start()
     }
@@ -162,8 +176,12 @@ object MvApi {
         val idx = qualityIndex.coerceIn(0, mv.sources.lastIndex.coerceAtLeast(0))
         val source = mv.sources.getOrNull(idx) ?: return MvLoad.NoMv
 
-        val detail = runCatching { fetchDetail(mv.videoId) }.getOrElse {
-            MvDetail(mv.videoId, null, mv.durationSec)
+        val detail = if (mv.videoId.isNotBlank()) {
+            runCatching { fetchDetail(mv.videoId) }.getOrElse {
+                MvDetail(mv.videoId, mv.title, mv.durationSec)
+            }
+        } else {
+            MvDetail("", mv.title, mv.durationSec)
         }
 
         val urls = runCatching { fetchUrls(source.hash) }.getOrElse { e ->
@@ -181,12 +199,27 @@ object MvApi {
 
     // ------------------------------------------------------------ 网络（经 sidecar）
 
+    private fun fallbackMvFromHash(song: Song): MvInfo? {
+        val hash = song.mvHash.trim()
+        if (hash.isBlank()) return null
+        return MvInfo(
+            videoId = "",
+            durationSec = song.durationSec,
+            sources = listOf(MvSource(hash = hash, label = "默认", codec = "H.264")),
+            isOfficial = true,
+            title = song.title,
+            author = song.singer,
+        )
+    }
+
     /**
      * @return 「请求是否成功」与查到的 MV 信息。请求失败时第一项为 false（第二项为 null），
-     *   由 [info] 决定不缓存；没有 album_audio_id 可查也算成功（结果就是「没有」）。
+     *   由 [info] 决定不缓存；没有 album_audio_id 但有 mvHash 时回退到直连片源。
      */
     private fun fetchInfo(song: Song): Pair<Boolean, MvInfo?> {
-        val albumAudioId = song.albumAudioId.ifBlank { return true to null }
+        val albumAudioId = song.albumAudioId.ifBlank {
+            return true to fallbackMvFromHash(song)
+        }
         val body = KugouApi.getJsonForMv(
             path = "/kmr/audio/mv",
             params = mapOf(
@@ -194,8 +227,12 @@ object MvApi {
                 // fields 必须带 h264/h265，否则响应里没有片源 hash，等于查不到 MV
                 "fields" to "mkv,tags,h264,h265,authors",
             ),
-        ) ?: return false to null
-        val picked = MvCatalog.pick(body)
+        )
+        if (body == null) {
+            val fallback = fallbackMvFromHash(song)
+            return if (fallback != null) false to fallback else false to null
+        }
+        val picked = MvCatalog.pick(body) ?: fallbackMvFromHash(song)
         Diag.info(TAG, "「${song.title}」MV 查询：albumAudioId=$albumAudioId → ${if (picked == null) "无" else "${picked.sources.size} 档片源"}")
         return true to picked
     }
@@ -218,8 +255,8 @@ object MvApi {
      * 只能靠这条判据回归保护，不能靠肉眼。
      */
     fun hasMvFor(song: Song): Boolean {
-        // 没有 album_audio_id 也没有 hash 时，接口根本无从查起 → 视为没有 MV
-        if (song.albumAudioId.isBlank() && song.hash.isBlank()) return false
+        // 没有 album_audio_id、mvHash 也没有 hash 时，接口根本无从查起 → 视为没有 MV
+        if (song.albumAudioId.isBlank() && song.mvHash.isBlank() && song.hash.isBlank()) return false
         return hasMv(song)
     }
 

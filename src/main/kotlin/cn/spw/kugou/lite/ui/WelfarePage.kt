@@ -96,7 +96,7 @@ fun WelfarePage() {
         if (busy != null) return
         busy = key
         ApiExec.run(onResult = { res ->
-            val (ok, msg) = res.getOrElse { false to "请求异常：${it.message}" }
+            val (ok, msg) = res.getOrElse { e -> false to (e.message?.takeIf { it.isNotBlank() }?.let { "操作失败：$it" } ?: "操作失败，请稍后重试") }
             message = (if (ok) "✓ " else "✗ ") + msg
             WelfareApi.lastResult = message
             verifyState = WelfareVerifyState.Idle
@@ -135,7 +135,7 @@ fun WelfarePage() {
                 onSuccess = { err ->
                     err ?: "验证页已在浏览器打开：完成滑块后，复制 KGCodeTX 开头的验证码粘贴到下方"
                 },
-                onFailure = { "打开验证页失败：${it.message}" },
+                onFailure = { e -> e.message?.takeIf { it.isNotBlank() }?.let { "打开验证页失败：$it" } ?: "打开验证页失败，请稍后重试" },
             )
         }, block = { openCaptchaPage(txappid) })
     }
@@ -292,8 +292,8 @@ fun WelfarePage() {
                     BasicText(
                         text = when {
                             message.isNotBlank() -> message
-                            !AuthStore.isLoggedIn -> "未登录：签到需要先登录酷狗账号"
-                            else -> "点击上方按钮领取；自动签到开启后每天仅自动尝试一次"
+                            !AuthStore.isLoggedIn -> "请先登录酷狗账号后再签到"
+                            else -> "点击上方按钮即可领取；开启自动签到后每天自动尝试一次"
                         },
                         style = TextStyle(color = bannerTextColor, fontSize = 12.sp, lineHeight = 18.sp),
                         maxLines = 3,
@@ -554,14 +554,14 @@ private fun WelfareVerifyCard(
             }
 
             is WelfareVerifyState.LoadingInfo -> BasicText(
-                text = "正在获取验证参数…（eventid=${state.eventid}）",
+                text = "正在获取验证参数…",
                 style = TextStyle(color = c.muted, fontSize = 12.sp),
                 maxLines = 2,
             )
 
             is WelfareVerifyState.AwaitTicket -> {
                 BasicText(
-                    text = "① 点「打开验证窗口」拖动滑块，完成后自动提交\n② 若自动验证不可用，点「浏览器验证」后复制验证码粘贴提交",
+                    text = "点击「打开验证窗口」完成滑块验证；若窗口无法打开，可改用「浏览器验证」并粘贴验证码",
                     style = TextStyle(color = c.muted, fontSize = 12.sp, lineHeight = 18.sp),
                 )
                 if (note.isNotBlank()) {
@@ -630,10 +630,10 @@ private fun WelfareVerifyCard(
 
             is WelfareVerifyState.Unsupported -> {
                 BasicText(
-                    text = "该账号要求短信验证（v_type=${state.vType}），桌面插件暂不支持；请在手机酷狗完成验证后回来重试签到。",
+                    text = "当前账号需要短信或其他验证（类型 ${state.vType}），插件暂不支持。请在手机酷狗完成验证后重试签到",
                     style = TextStyle(color = c.muted, fontSize = 12.sp, lineHeight = 18.sp),
                 )
-                WelfareButton("重新查询", loading = busy, c = c, modifier = Modifier.fillMaxWidth()) {
+                WelfareButton("重新验证", loading = busy, c = c, modifier = Modifier.fillMaxWidth()) {
                     onStart(state.eventid)
                 }
             }
@@ -644,7 +644,7 @@ private fun WelfareVerifyCard(
                     style = TextStyle(color = c.danger, fontSize = 12.sp),
                     maxLines = 2,
                 )
-                WelfareButton("重试查询", loading = busy, c = c, modifier = Modifier.fillMaxWidth()) {
+                WelfareButton("重新验证", loading = busy, c = c, modifier = Modifier.fillMaxWidth()) {
                     onStart(state.eventid)
                 }
             }

@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.text.TextStyle
@@ -121,11 +122,84 @@ internal fun executeCustomWidgetAction(action: String, fallbackTitle: String = "
         }
         "url" -> {
             if (arg.startsWith("http://", ignoreCase = true) || arg.startsWith("https://", ignoreCase = true)) {
-                runCatching {
-                    if (Desktop.isDesktopSupported()) {
-                        Desktop.getDesktop().browse(URI(arg))
-                    }
-                }
+                CustomWidgetExternalUrlGuard.request(arg, fallbackTitle.ifBlank { "自定义小组件" })
+            }
+        }
+    }
+}
+
+/** 自定义小组件外链二次确认状态（阻止第三方小组件静默唤起系统浏览器）。 */
+internal object CustomWidgetExternalUrlGuard {
+    data class PendingRequest(val url: String, val sourceTitle: String)
+
+    var pending by mutableStateOf<PendingRequest?>(null)
+        private set
+
+    fun request(url: String, sourceTitle: String) {
+        pending = PendingRequest(url = url, sourceTitle = sourceTitle)
+    }
+
+    fun dismiss() {
+        pending = null
+    }
+
+    fun confirmAndOpen() {
+        val req = pending ?: return
+        pending = null
+        runCatching {
+            if (Desktop.isDesktopSupported()) {
+                Desktop.getDesktop().browse(URI(req.url))
+            }
+        }.onFailure {
+            Diag.warn("custom-widgets", "打开外部链接失败：${it.message}")
+        }
+    }
+}
+
+/** 当自定义小组件请求打开外部链接时，在页面顶部展示的二次确认条。 */
+@Composable
+internal fun CustomWidgetExternalUrlConfirmBar(modifier: Modifier = Modifier) {
+    val req = CustomWidgetExternalUrlGuard.pending ?: return
+    val c = KugouTheme.colors
+    SaltCard(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                BasicText(
+                    text = "小组件「${req.sourceTitle}」请求打开外部链接",
+                    style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                BasicText(
+                    text = req.url,
+                    style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.subtle)
+                    .clickable { CustomWidgetExternalUrlGuard.dismiss() }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                BasicText("留在本页", style = TextStyle(color = c.muted, fontSize = 12.sp))
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.accent)
+                    .clickable { CustomWidgetExternalUrlGuard.confirmAndOpen() }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                BasicText("打开链接", style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold))
             }
         }
     }
@@ -451,6 +525,75 @@ private fun CustomKotlinWidgetCard(
     val colors = KugouTheme.colors
     val layout = LocalKugouWidgetLayout.current
     val reloadVer = CustomWidgetStore.reloadVersion
+    if (spec.requiresTrust) {
+        var confirmingTrust by remember(spec.id, spec.codeSha256) { mutableStateOf(false) }
+        SaltCard(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text3("「${spec.title}」包含可执行代码", color = colors.text)
+                BasicText(
+                    text = "来源：${spec.fileName} · 入口：${spec.entryClass.ifBlank { "未声明" }}",
+                    style = TextStyle(color = colors.muted, fontSize = 11.5.sp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                BasicText(
+                    text = "第三方代码小组件可访问本地文件与网络，仅在信任来源时运行（指纹 ${spec.codeSha256.take(12)}）",
+                    style = TextStyle(color = colors.danger.copy(alpha = 0.9f), fontSize = 11.5.sp, lineHeight = 16.sp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (confirmingTrust) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.danger)
+                                .clickable {
+                                    confirmingTrust = false
+                                    CustomWidgetStore.trustCodeWidget(spec.id, spec.codeSha256)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            BasicText("确认信任并运行", style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.subtle)
+                                .clickable { confirmingTrust = false }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            BasicText("暂不运行", style = TextStyle(color = colors.muted, fontSize = 12.sp))
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.danger.copy(alpha = 0.14f))
+                                .border(0.8.dp, colors.danger.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .clickable { confirmingTrust = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            BasicText("信任并运行", style = TextStyle(color = colors.danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.subtle)
+                                .clickable { DiscoverEditState.hideSection(spec.id) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            BasicText("隐藏组件", style = TextStyle(color = colors.muted, fontSize = 12.sp))
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     if (spec.loadError != null) {
         SaltCard(Modifier.fillMaxWidth()) {
             StateHint("「${spec.title}」${spec.loadError}") {

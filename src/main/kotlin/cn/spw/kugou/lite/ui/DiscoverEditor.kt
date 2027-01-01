@@ -758,21 +758,58 @@ internal fun DiscoverHiddenComponentsDrawer(
                     }
                 }
 
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(999.dp))
-                        .clickable { DiscoverEditState.resetDefault() }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    KugouIcon(GameIcons.Refresh, size = 11.dp, tint = c.muted)
-                    BasicText(
-                        text = "重置",
-                        style = TextStyle(color = c.muted, fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                    )
+                var confirmingReset by remember { mutableStateOf(false) }
+                if (confirmingReset) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(c.danger.copy(alpha = 0.18f))
+                                .border(0.8.dp, c.danger.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                                .clickable {
+                                    confirmingReset = false
+                                    DiscoverEditState.resetDefault()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            BasicText(
+                                text = "确认重置",
+                                style = TextStyle(color = c.danger, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { confirmingReset = false }
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
+                        ) {
+                            BasicText(
+                                text = "保留",
+                                style = TextStyle(color = c.muted, fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(999.dp))
+                            .clickable { confirmingReset = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KugouIcon(GameIcons.Refresh, size = 11.dp, tint = c.muted)
+                        BasicText(
+                            text = "重置",
+                            style = TextStyle(color = c.muted, fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
                 }
             }
 
@@ -988,26 +1025,64 @@ fun DiscoverEditorPage() {
                 }
             }
 
+            var confirmingPageReset by remember { mutableStateOf(false) }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.Center,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
-                        .clickable { apply(DiscoverConfig.firstRunDefault()) }
-                        .padding(horizontal = 18.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    KugouIcon(GameIcons.Refresh, size = 14.dp, tint = c.text)
-                    BasicText(
-                        text = "恢复默认排序与显示",
-                        style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                    )
+                if (confirmingPageReset) {
+                    Row(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(c.danger.copy(alpha = 0.18f))
+                            .border(1.dp, c.danger.copy(alpha = 0.40f), RoundedCornerShape(18.dp))
+                            .clickable {
+                                confirmingPageReset = false
+                                apply(DiscoverConfig.firstRunDefault())
+                            }
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText(
+                            text = "确认恢复默认",
+                            style = TextStyle(color = c.danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                            .clickable { confirmingPageReset = false }
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText(
+                            text = "保留当前",
+                            style = TextStyle(color = c.muted, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                            .clickable { confirmingPageReset = true }
+                            .padding(horizontal = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KugouIcon(GameIcons.Refresh, size = 14.dp, tint = c.text)
+                        BasicText(
+                            text = "恢复默认排序与显示",
+                            style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                        )
+                    }
                 }
             }
         }

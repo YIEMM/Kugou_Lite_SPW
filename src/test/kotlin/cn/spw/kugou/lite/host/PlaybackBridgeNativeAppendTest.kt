@@ -253,8 +253,9 @@ class PlaybackBridgeNativeAppendTest {
 
         assertEquals(listOf(d), fm.extend())
 
-        await("原生追加生效", filled)
-        assertEquals(listOf("add:AtQueueEnd:1"), ctrl.calls, "「已重建播放队列」那条路上的 set / play 都不该出现")
+        // FM 续播走 silent = true：跳过原生队尾弹窗，也绝不重建队列；宿主后面还有歌时登记为下次切歌同步
+        assertEquals(emptyList(), ctrl.calls, "静默续播不弹原生队尾提示，也不触发 set / play 队列重建")
+        assertTrue(PlaybackBridge.hasPendingQueueSyncForTest(), "宿主后面还有歌，应登记等下次切歌同步")
         assertEquals(listOf("A", "B", "C", "D"), TrackWatcher.snapshot().map { it.hash })
     }
 

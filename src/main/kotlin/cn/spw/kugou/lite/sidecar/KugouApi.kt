@@ -535,6 +535,10 @@ object KugouApi {
             ?: return null
         val obj = JsonLite.asObject(item) ?: return null
 
+        val firstAuthorId = JsonLite.asArray(obj["authors"])
+            ?.firstOrNull()
+            ?.let { JsonLite.asObject(it) }
+            ?.let { firstString(it, "author_id", "id") }
         return Album(
             id = albumId,
             name = firstString(obj, "album_name", "albumname", "name") ?: "未知专辑",
@@ -545,6 +549,14 @@ object KugouApi {
             publishDate = firstString(obj, "publish_date", "publishtime"),
             type = firstString(obj, "type"),
             songCount = firstInt(obj, "songcount", "song_count"),
+            intro = firstString(obj, "intro", "album_intro", "description")?.trim()?.takeIf { it.isNotBlank() },
+            publishCompany = firstString(obj, "publish_company", "company")?.trim()?.takeIf { it.isNotBlank() },
+            language = firstString(obj, "language", "lang")?.trim()?.takeIf { it.isNotBlank() },
+            artistId = firstString(obj, "author_id", "singerid", "singer_id") ?: firstAuthorId.orEmpty(),
+            gid = (
+                firstString(obj, "gid", "global_collection_id", "collection_id")
+                    ?: JsonLite.asObject(obj["trans_param"])?.let { firstString(it, "gid", "global_collection_id") }
+                )?.trim().orEmpty(),
         )
     }
 
@@ -562,9 +574,11 @@ object KugouApi {
     /** 同 [albumSongs]，额外返回服务端声明的曲目总数（分页判定用，别用「本页是否拉满」）。 */
     fun albumSongPage(albumId: String, page: Int = 1, pageSize: Int = 50): SongPage {
         if (albumId.isBlank()) return SongPage(emptyList(), 0)
+        // 酷狗 /v1/album_audio/lite 对 pagesize 有上限（>50 会被服务端拒绝返回空 data）
+        val safePageSize = pageSize.coerceIn(1, 50)
         val json = get(
             "/album/songs",
-            mapOf("id" to albumId, "page" to page.toString(), "pagesize" to pageSize.toString()),
+            mapOf("id" to albumId, "page" to page.toString(), "pagesize" to safePageSize.toString()),
         ) ?: return SongPage(emptyList(), 0, failed = true)
 
         val list = JsonLite.asArray(JsonLite.dig(json, "data", "songs"))
@@ -732,12 +746,12 @@ object KugouApi {
      */
     fun addToPlaylist(listId: String, song: Song): Boolean {
         if (listId.isBlank()) {
-            lastError = "歌单 id 为空"
+            lastError = "未找到对应歌单"
             return false
         }
         val hash = song.hash.ifBlank { song.albumAudioId }
         if (hash.isBlank()) {
-            lastError = "该歌曲缺少 hash，无法收藏"
+            lastError = "该歌曲缺少曲目信息，无法收藏"
             return false
         }
         if (!AuthStore.isLoggedIn) {
@@ -770,9 +784,8 @@ object KugouApi {
         } else {
             val err = JsonLite.asString(JsonLite.dig(json, "error"))
                 ?: JsonLite.asString(JsonLite.dig(json, "errmsg"))
-                ?: "status=$status"
-            lastError = "收藏失败：$err"
-            Diag.warn(TAG, "收藏失败「${song.title}」：$err")
+            lastError = if (err != null) "收藏失败：$err" else "收藏失败，请稍后重试"
+            Diag.warn(TAG, "收藏失败「${song.title}」：${err ?: "status=$status"}")
             false
         }
     }
@@ -797,7 +810,7 @@ object KugouApi {
      */
     fun removeFromPlaylist(listId: String, song: Song): Boolean {
         if (listId.isBlank() || !AuthStore.isLoggedIn) {
-            lastError = if (!AuthStore.isLoggedIn) "需要登录酷狗账号" else "歌单 id 为空"
+            lastError = if (!AuthStore.isLoggedIn) "需要登录酷狗账号" else "未找到对应歌单"
             return false
         }
 
@@ -831,7 +844,7 @@ object KugouApi {
             markPlaylistTracksDirty(listId)
             true
         } else {
-            lastError = "取消收藏失败：status=$status"
+            lastError = "取消收藏失败，请稍后重试"
             Diag.warn(TAG, "取消收藏失败「${song.title}」：status=$status")
             false
         }
@@ -1430,16 +1443,15 @@ object KugouApi {
             val err = JsonLite.asString(JsonLite.dig(json, "error"))
                 ?: JsonLite.asString(JsonLite.dig(json, "error_msg"))
                 ?: JsonLite.asString(JsonLite.dig(json, "errmsg"))
-                ?: "status=$status"
-            lastError = "新建歌单失败：$err"
-            Diag.warn(TAG, "新建歌单失败「$trimmed」：$err")
+            lastError = if (err != null) "新建歌单失败：$err" else "新建歌单失败，请稍后重试"
+            Diag.warn(TAG, "新建歌单失败「$trimmed」：${err ?: "status=$status"}")
             return null
         }
         val listid = JsonLite.asString(JsonLite.dig(json, "data", "info", "listid"))
         if (listid.isNullOrBlank()) {
             // 上游偶尔 status=1 却不给 listid：当作失败，否则调用方会往
             // 一个空 id 上发 add，白白多一次写请求。
-            lastError = "新建歌单成功但未返回歌单 id"
+            lastError = "歌单已创建，但未能同步编号，请刷新歌单列表"
             Diag.warn(TAG, "新建歌单「$trimmed」缺少 listid")
             return null
         }
@@ -1575,7 +1587,12 @@ object KugouApi {
         if (rawList.isEmpty()) return SongPage(emptyList(), JsonLite.asInt(data["count"]), 0)
 
         val rawCount = rawList.size
-        var songs = rawList.mapNotNull { parseOwnListSong(it) }
+        // 实测 /v4/get_list_all_file_v3 按「每页固定 300 首、页内倒序」返回
+        // （第 1 页返回 [300..1]，第 2 页返回 [315..301]；单页 <300 首同样倒序）。
+        // 必须按「单页内翻转」还原成官方客户端的 [1..300] + [301..315] 顺序，
+        // 不能在多页合并后再整表翻转（否则会把第 2 页 [301..315] 翻到第 1 页前面）。
+        // 同时先翻转再补封面，确保 maxLookups 优先补最靠前可见的曲目。
+        var songs = rawList.mapNotNull { parseOwnListSong(it) }.asReversed()
         // 补封面：/new 接口对部分歌返回空 cover（实测 122 首里 6 首）。
         // 用 hash 精确匹配搜索补图，限制次数避免拖慢首屏。
         songs = backfillCovers(songs, maxLookups = 12)
@@ -1689,6 +1706,7 @@ object KugouApi {
             fileId = firstLong(obj, "fileid", "file_id"),
             // FM 续流游标要用（见 Song.songId 文档）
             songId = firstString(obj, "songid", "song_id", "SongId", "SongID").orEmpty(),
+            mvHash = firstString(obj, "mvhash", "mv_hash", "MvHash", "MVHash").orEmpty(),
         )
     }
 
@@ -1921,13 +1939,7 @@ object KugouApi {
 
     data class QrKey(val key: String, val imageBase64: String)
 
-    fun qrKey(): QrKey? {
-        // 加随机参数绕过服务端 2 分钟缓存 —— 否则会反复拿到同一个已过期的 key。
-        val json = get("/login/qr/key", mapOf("_t" to System.nanoTime().toString())) ?: return null
-        val key = JsonLite.asString(JsonLite.dig(json, "data", "qrcode")) ?: return null
-        val img = JsonLite.asString(JsonLite.dig(json, "data", "qrcode_img")).orEmpty()
-        return QrKey(key, img)
-    }
+    fun qrKey(): QrKey? = KugouAuthLoginApi.qrKey()
 
     /**
      * 轮询扫码状态。
@@ -1942,40 +1954,19 @@ object KugouApi {
         val nickname: String?,
     )
 
-    fun qrCheck(key: String): QrStatus? {
-        val json = get("/login/qr/check", mapOf("key" to key)) ?: return null
-        val data = JsonLite.dig(json, "data")
-        return QrStatus(
-            status = JsonLite.asInt(JsonLite.dig(data, "status")),
-            token = JsonLite.asString(JsonLite.dig(data, "token")),
-            userId = JsonLite.asString(JsonLite.dig(data, "userid")),
-            nickname = JsonLite.asString(JsonLite.dig(data, "nickname")),
-        )
-    }
+    fun qrCheck(key: String): QrStatus? = KugouAuthLoginApi.qrCheck(key)
 
     // ------------------------------------------------- 第三方扫码登录（微信 / QQ）
 
     data class WxQrCreateResult(val uuid: String, val imageBase64: String)
 
     /** 调用 Rust 边车 `/login/wx/create` 生成微信开放平台（概念版）授权二维码。 */
-    fun wxQrCreate(): WxQrCreateResult? {
-        val json = get("/login/wx/create", mapOf("_t" to System.nanoTime().toString())) ?: return null
-        val uuid = JsonLite.asString(JsonLite.dig(json, "uuid"))?.takeIf { it.isNotBlank() } ?: return null
-        val img = JsonLite.asString(JsonLite.dig(json, "qrcode", "qrcodebase64"))
-            ?.takeIf { it.isNotBlank() }
-            ?: return null
-        return WxQrCreateResult(uuid = uuid, imageBase64 = img)
-    }
+    fun wxQrCreate(): WxQrCreateResult? = KugouAuthLoginApi.wxQrCreate()
 
     /** 微信扫码状态：408 等待、404 已扫待确认、403 拒绝、402 过期、405 成功（带 wxCode）。 */
     data class WxQrStatus(val errcode: Int, val wxCode: String?)
 
-    fun wxQrCheck(uuid: String): WxQrStatus? {
-        val json = get("/login/wx/check", mapOf("uuid" to uuid, "_t" to System.nanoTime().toString())) ?: return null
-        val code = JsonLite.asInt(JsonLite.dig(json, "wx_errcode"), -1)
-        val wxCode = JsonLite.asString(JsonLite.dig(json, "wx_code"))?.takeIf { it.isNotBlank() }
-        return WxQrStatus(errcode = code, wxCode = wxCode)
-    }
+    fun wxQrCheck(uuid: String): WxQrStatus? = KugouAuthLoginApi.wxQrCheck(uuid)
 
     data class OpenplatLoginResult(
         val token: String,
@@ -1985,16 +1976,7 @@ object KugouApi {
     )
 
     /** 用微信 `wx_code` 调用 `/login/openplat` 换取酷狗登录态。 */
-    fun wxOpenplatLogin(code: String): OpenplatLoginResult? {
-        val json = get("/login/openplat", mapOf("code" to code, "_t" to System.nanoTime().toString())) ?: return null
-        if (JsonLite.asInt(JsonLite.dig(json, "status")) != 1) return null
-        val data = JsonLite.dig(json, "data")
-        val token = JsonLite.asString(JsonLite.dig(data, "token"))?.takeIf { it.isNotBlank() } ?: return null
-        val userId = JsonLite.asString(JsonLite.dig(data, "userid"))?.takeIf { it.isNotBlank() } ?: return null
-        val nickname = JsonLite.asString(JsonLite.dig(data, "nickname"))?.takeIf { it.isNotBlank() }
-        val vipToken = JsonLite.asString(JsonLite.dig(data, "vip_token"))?.takeIf { it.isNotBlank() }
-        return OpenplatLoginResult(token = token, userId = userId, nickname = nickname, vipToken = vipToken)
-    }
+    fun wxOpenplatLogin(code: String): OpenplatLoginResult? = KugouAuthLoginApi.wxOpenplatLogin(code)
 
     /** QQ 扫码会话上下文（来自 `/login/qq/qr/create` 根级扁平字段）。 */
     data class QqQrSession(
@@ -2007,25 +1989,7 @@ object KugouApi {
         val cookie: String,
     )
 
-    fun qqQrCreate(): QqQrSession? {
-        val json = get("/login/qq/qr/create", mapOf("_t" to System.nanoTime().toString())) ?: return null
-        val img = JsonLite.asString(JsonLite.dig(json, "qrcode"))?.takeIf { it.isNotBlank() } ?: return null
-        val qrsig = JsonLite.asString(JsonLite.dig(json, "qrsig"))?.takeIf { it.isNotBlank() } ?: return null
-        val ptqrtoken = JsonLite.asString(JsonLite.dig(json, "ptqrtoken"))?.takeIf { it.isNotBlank() } ?: return null
-        val ptLoginSig = JsonLite.asString(JsonLite.dig(json, "pt_login_sig")).orEmpty()
-        val ptOpenloginData = JsonLite.asString(JsonLite.dig(json, "pt_openlogin_data")).orEmpty()
-        val xloginUrl = JsonLite.asString(JsonLite.dig(json, "xlogin_url")).orEmpty()
-        val cookie = JsonLite.asString(JsonLite.dig(json, "cookie")).orEmpty()
-        return QqQrSession(
-            imageBase64 = img,
-            qrsig = qrsig,
-            ptqrtoken = ptqrtoken,
-            ptLoginSig = ptLoginSig,
-            ptOpenloginData = ptOpenloginData,
-            xloginUrl = xloginUrl,
-            cookie = cookie,
-        )
-    }
+    fun qqQrCreate(): QqQrSession? = KugouAuthLoginApi.qqQrCreate()
 
     /** QQ 扫码轮询结果：进行中时为 wait / scanned / expired / blocked / error；成功时带登录凭据。 */
     data class QqQrCheckResult(
@@ -2034,38 +1998,7 @@ object KugouApi {
         val login: OpenplatLoginResult? = null,
     )
 
-    fun qqQrCheck(session: QqQrSession): QqQrCheckResult? {
-        val json = get(
-            "/login/qq/qr/check",
-            mapOf(
-                "qrsig" to session.qrsig,
-                "ptqrtoken" to session.ptqrtoken,
-                "pt_login_sig" to session.ptLoginSig,
-                "pt_openlogin_data" to session.ptOpenloginData,
-                "xlogin_url" to session.xloginUrl,
-                "cookie" to session.cookie,
-                "_t" to System.nanoTime().toString(),
-            ),
-        ) ?: return null
-        // 登录成功时 Rust 直接返回 openplat_login 的 { status: 1, data: { token, userid, ... } }
-        if (JsonLite.asInt(JsonLite.dig(json, "status")) == 1) {
-            val data = JsonLite.dig(json, "data")
-            val token = JsonLite.asString(JsonLite.dig(data, "token"))?.takeIf { it.isNotBlank() }
-            val userId = JsonLite.asString(JsonLite.dig(data, "userid"))?.takeIf { it.isNotBlank() }
-            if (token != null && userId != null) {
-                val nickname = JsonLite.asString(JsonLite.dig(data, "nickname"))?.takeIf { it.isNotBlank() }
-                val vipToken = JsonLite.asString(JsonLite.dig(data, "vip_token"))?.takeIf { it.isNotBlank() }
-                return QqQrCheckResult(
-                    state = "success",
-                    message = "登录成功",
-                    login = OpenplatLoginResult(token, userId, nickname, vipToken),
-                )
-            }
-        }
-        val state = JsonLite.asString(JsonLite.dig(json, "status")).orEmpty().ifBlank { "error" }
-        val msg = JsonLite.asString(JsonLite.dig(json, "msg")).orEmpty()
-        return QqQrCheckResult(state = state, message = msg)
-    }
+    fun qqQrCheck(session: QqQrSession): QqQrCheckResult? = KugouAuthLoginApi.qqQrCheck(session)
 
     /** 本机已登录的桌面版 QQ 账号条目。 */
     data class QqQuickAccount(val uin: String, val nickname: String)
@@ -2079,46 +2012,11 @@ object KugouApi {
     )
 
     /** 探测本机桌面版 QQ（4301 / 4300 端口）已登录的账号列表。 */
-    fun qqQuickUins(): QqQuickProbeResult? {
-        val json = get("/login/qq/quick/uins", mapOf("_t" to System.nanoTime().toString())) ?: return null
-        val tk = JsonLite.asString(JsonLite.dig(json, "pt_local_tk")).orEmpty()
-        val port = JsonLite.asInt(JsonLite.dig(json, "port"), 4301)
-        val msg = JsonLite.asString(JsonLite.dig(json, "msg")).orEmpty()
-        val rawAccounts = JsonLite.asArray(JsonLite.dig(json, "accounts")).orEmpty()
-        val accounts = rawAccounts.mapNotNull { item ->
-            val uin = JsonLite.asString(JsonLite.dig(item, "uin"))?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val nickname = JsonLite.asString(JsonLite.dig(item, "nickname"))?.takeIf { it.isNotBlank() } ?: uin
-            QqQuickAccount(uin = uin, nickname = nickname)
-        }
-        return QqQuickProbeResult(accounts = accounts, ptLocalTk = tk, port = port, message = msg)
-    }
+    fun qqQuickUins(): QqQuickProbeResult? = KugouAuthLoginApi.qqQuickUins()
 
     /** 发起本机桌面版 QQ 快捷登录（pt_get_st + ptlogin2 jump → 换取酷狗登录态）。 */
-    fun qqQuickLogin(uin: String, ptLocalTk: String, port: Int): Pair<OpenplatLoginResult?, String?> {
-        val json = get(
-            "/login/qq/quick/login",
-            mapOf(
-                "uin" to uin,
-                "pt_local_tk" to ptLocalTk,
-                "port" to port.toString(),
-                "_t" to System.nanoTime().toString(),
-            ),
-        ) ?: return null to (lastError ?: "请求本机 QQ 快捷登录失败")
-        if (JsonLite.asInt(JsonLite.dig(json, "status")) == 1) {
-            val data = JsonLite.dig(json, "data")
-            val token = JsonLite.asString(JsonLite.dig(data, "token"))?.takeIf { it.isNotBlank() }
-            val userId = JsonLite.asString(JsonLite.dig(data, "userid"))?.takeIf { it.isNotBlank() }
-            if (token != null && userId != null) {
-                val nickname = JsonLite.asString(JsonLite.dig(data, "nickname"))?.takeIf { it.isNotBlank() }
-                val vipToken = JsonLite.asString(JsonLite.dig(data, "vip_token"))?.takeIf { it.isNotBlank() }
-                return OpenplatLoginResult(token, userId, nickname, vipToken) to null
-            }
-        }
-        val msg = JsonLite.asString(JsonLite.dig(json, "msg"))
-            ?.takeIf { it.isNotBlank() }
-            ?: "QQ 快捷登录未返回有效凭据，请改用下方 QQ 扫码"
-        return null to msg
-    }
+    fun qqQuickLogin(uin: String, ptLocalTk: String, port: Int): Pair<OpenplatLoginResult?, String?> =
+        KugouAuthLoginApi.qqQuickLogin(uin, ptLocalTk, port)
 
     // ------------------------------------------------- 登录态维护（P0/P1）
 
@@ -2761,6 +2659,7 @@ object KugouApi {
             // 注意 songid 在 JSON 里常是**数字**（如 318.0），asString 会经
             // numberToPlainString 转成 "318"，不要改成只认字符串的写法。
             songId = firstString(obj, "songid", "song_id", "SongId", "SongID").orEmpty(),
+            mvHash = firstString(obj, "mvhash", "mv_hash", "MvHash", "MVHash").orEmpty(),
         )
     }
 
@@ -2929,58 +2828,97 @@ object KugouApi {
             get() = JsonLite.asString(JsonLite.dig(body, "ssaCode")).orEmpty()
     }
 
-    /** POST 版 [UpstreamBody]（福利签到两步全走它）。参数拼 query，与 [post] 同构。 */
-    internal fun postJsonAllowBizError(
-        path: String,
-        params: Map<String, String> = emptyMap(),
-    ): UpstreamBody? {
+    private fun requireSidecarUrl(path: String): String? {
         val http = SidecarManager.baseUrl
         if (http == null) {
             lastError = SIDECAR_DOWN_ERROR
             Diag.warn(TAG, "边车未就绪，跳过 $path")
-            return null
         }
+        return http
+    }
+
+    private fun buildBizErrorUrl(
+        http: String,
+        path: String,
+        params: Map<String, String>,
+        noCache: Boolean,
+    ): String {
         val query = buildString {
             append(params.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" })
             AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
             AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
-            // 写请求固定带时间戳（2026-12-13，N）：边车 apicache 的键是 host + url、不分方法，
-            // 而这个入口是福利模块四个写 POST 的唯一通道。同一天同一账号的两次签到 URL 完全
-            // 相同，不带戳的话 2 分钟内的第二次根本到不了上游。
-            append("&t=${System.currentTimeMillis()}")
+            if (noCache) append("&t=${System.currentTimeMillis()}")
         }
-        val full = "$http$path" + if (query.isBlank()) "" else "?$query"
+        return "$http$path" + if (query.isBlank()) "" else "?$query"
+    }
 
+    private fun HttpURLConnection.applyBizErrorCookie() {
+        val cookie = buildString {
+            AuthStore.token?.let { append("token=$it; ") }
+            AuthStore.userId?.let { append("userid=$it; ") }
+        }
+        if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+    }
+
+    private inline fun <T> runSidecarRequest(
+        path: String,
+        url: String,
+        method: String,
+        configure: HttpURLConnection.() -> Unit,
+        handle: (HttpURLConnection) -> T?,
+    ): T? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
+            conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = readTimeoutMsFor(path).toInt()
-                requestMethod = "POST"
-                doOutput = true
-                setRequestProperty("User-Agent", "KugouLite-SPW")
-                // 与 [post] 同一条纪律：写请求既不读缓存也不写缓存（2026-12-13 补，此前漏了）
-                setRequestProperty("x-apicache-bypass", "1")
-                setRequestProperty("Content-Length", "0")
-                val cookie = buildString {
-                    AuthStore.token?.let { append("token=$it; ") }
-                    AuthStore.userId?.let { append("userid=$it; ") }
-                }
-                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
+                requestMethod = method
+                configure()
             }
-            conn.outputStream.use { }
-            parseUpstreamBody(conn, path)
+            if (method == "POST") conn.outputStream.use { }
+            handle(conn)
         } catch (e: IOException) {
-            lastError = "网络错误：${e.message}"
+            lastError = "网络错误，请稍后重试"
             Diag.warn(TAG, "$path 网络错误：${e.message}")
             null
+        } catch (e: SecurityException) {
+            lastError = "网络权限被拒绝"
+            Diag.warn(TAG, "$path 权限错误：${e.message}")
+            null
+        } catch (e: JsonLite.Malformed) {
+            lastError = "服务返回数据异常，请稍后重试"
+            Diag.warn(TAG, "$path 响应解析失败：${e.message}")
+            null
         } catch (e: RuntimeException) {
-            lastError = "请求处理失败：${e.javaClass.simpleName}"
+            lastError = "请求处理失败，请稍后重试"
             Diag.warn(TAG, "$path 运行时异常：${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    /** POST 版 [UpstreamBody]（福利签到两步全走它）。参数拼 query，与 [post] 同构。 */
+    internal fun postJsonAllowBizError(
+        path: String,
+        params: Map<String, String> = emptyMap(),
+    ): UpstreamBody? {
+        val http = requireSidecarUrl(path) ?: return null
+        // 写请求固定带时间戳（2026-12-13，N）：边车 apicache 的键是 host + url、不分方法
+        val full = buildBizErrorUrl(http, path, params, noCache = true)
+        return runSidecarRequest(
+            path = path,
+            url = full,
+            method = "POST",
+            configure = {
+                doOutput = true
+                setRequestProperty("User-Agent", "KugouLite-SPW")
+                setRequestProperty("x-apicache-bypass", "1")
+                setRequestProperty("Content-Length", "0")
+                applyBizErrorCookie()
+            },
+            handle = { parseUpstreamBody(it, path) },
+        )
     }
 
     /**
@@ -2993,49 +2931,22 @@ object KugouApi {
         params: Map<String, String> = emptyMap(),
         noCache: Boolean = false,
     ): UpstreamBody? {
-        val http = SidecarManager.baseUrl
-        if (http == null) {
-            lastError = SIDECAR_DOWN_ERROR
-            Diag.warn(TAG, "边车未就绪，跳过 $path")
-            return null
-        }
-        val query = buildString {
-            append(params.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" })
-            AuthStore.token?.let { if (it.isNotBlank()) append("&token=${enc(it)}") }
-            AuthStore.userId?.let { if (it.isNotBlank()) append("&userid=${enc(it)}") }
-            if (noCache) append("&t=${System.currentTimeMillis()}")
-        }
-        val full = "$http$path" + if (query.isBlank()) "" else "?$query"
-
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = readTimeoutMsFor(path).toInt()
-                requestMethod = "GET"
+        val http = requireSidecarUrl(path) ?: return null
+        val full = buildBizErrorUrl(http, path, params, noCache = noCache)
+        return runSidecarRequest(
+            path = path,
+            url = full,
+            method = "GET",
+            configure = {
                 setRequestProperty("User-Agent", "KugouLite-SPW")
                 if (noCache) {
                     setRequestProperty("x-apicache-bypass", "1")
                     setRequestProperty("Cache-Control", "no-cache")
                 }
-                val cookie = buildString {
-                    AuthStore.token?.let { append("token=$it; ") }
-                    AuthStore.userId?.let { append("userid=$it; ") }
-                }
-                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie.trim())
-            }
-            parseUpstreamBody(conn, path)
-        } catch (e: IOException) {
-            lastError = "网络错误：${e.message}"
-            Diag.warn(TAG, "$path 网络错误：${e.message}")
-            null
-        } catch (e: RuntimeException) {
-            lastError = "请求处理失败：${e.javaClass.simpleName}"
-            Diag.warn(TAG, "$path 运行时异常：${e.javaClass.simpleName}: ${e.message}")
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+                applyBizErrorCookie()
+            },
+            handle = { parseUpstreamBody(it, path) },
+        )
     }
 
     /** 读取并解析响应体（2xx 用输入流，其余用错误流），非 2xx 不再丢弃。 */
@@ -3044,14 +2955,14 @@ object KugouApi {
         val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.use { it.readText() } ?: ""
         if (text.isBlank()) {
-            lastError = "空响应"
+            lastError = "服务暂未返回数据，请稍后重试"
             Diag.warn(TAG, "$path 返回 $code（空响应体）")
             return null
         }
         val json = try {
             JsonLite.parse(text)
         } catch (e: JsonLite.Malformed) {
-            lastError = "响应不是有效 JSON：${e.message}"
+            lastError = "服务返回数据异常，请稍后重试"
             Diag.warn(TAG, "$path 响应解析失败：${e.message}")
             return null
         }
@@ -3075,88 +2986,51 @@ object KugouApi {
         // 每条请求都清（含 5xx 重试、刷新后重发的递归）：上一条请求的结论不该留给下一条；
         // 公开入口（[withAuthOutcome]）收尾时才把结论同步给全局量。
         recordAuthFailure(needsLogin = false, riskControl = false)
-        val http = SidecarManager.baseUrl
-        if (http == null) {
-            lastError = SIDECAR_DOWN_ERROR
-            Diag.warn(TAG, "边车未就绪，跳过 $path")
-            return null
-        }
+        val http = requireSidecarUrl(path) ?: return null
         // 这条请求发出去时带的 token：回来若报登录失效，刷新逻辑据此认出「之后已被别人换过」
         val tokenSent = AuthStore.token
-
         val full = buildUrl(http, path, params, noCache)
+        val sentAtNanos = System.nanoTime()
 
-        var conn: HttpURLConnection? = null
-        return try {
-            val sentAtNanos = System.nanoTime()
-            conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = readTimeoutMsFor(path).toInt()
-                requestMethod = "GET"
+        return runSidecarRequest(
+            path = path,
+            url = full,
+            method = "GET",
+            configure = {
                 // 绕过 rust apicache（server.rs 按此头跳过缓存命中），配合 query 里的 t= 戳
                 if (noCache) setRequestProperty("x-apicache-bypass", "1")
                 applyAuth()
-            }
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() } ?: ""
+            },
+            handle = { conn ->
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
 
-            // 登录 / 验证失败的判定（分类与处置见 checkAuth）。
-            //
-            // - `20028`：本次请求需要验证。未登录时取流就是它；**已登录**时是风控
-            // - `20017` / `20018`：**登录态失效**（token 过期或被踢）。
-            //   实测 `/user/playlist` 与 `/user/detail` 在 token 过期时返回
-            //   `{"status":0,"error_code":20017}` 且 HTTP 502。
-            //
-            // 早期只判 20028，导致 token 过期时 UI 显示「暂无歌单」，
-            // 用户会以为账号里真的没有歌单。
-            when (val auth = checkAuth(body, code, path, allowRefresh, tokenSent) {
-                get(path, params, noCache, allowRefresh = false)
-            }) {
-                AuthCheck.Blocked -> return null
-                is AuthCheck.Refreshed -> return auth.retried
-                AuthCheck.Pass -> {}
-            }
-
-            if (code !in 200..299) {
-                lastError = "服务返回 $code"
-                // 上游回复脱敏后再记（2026-12-13）：读请求的非 2xx 此前只记状态码，
-                // 排查「边车空闲后第一个请求 502」时看不到边车到底回了什么。
-                Diag.warn(TAG, "$path 返回 $code：${redactForLog(body)}")
-                if (canRetry && isFastServerError(path, params, code, body, sentAtNanos)) {
-                    Diag.info(TAG, "$path 返回 $code（快速失败），原样重试一次")
-                    return get(path, params, noCache, allowRefresh, canRetry = false)
+                when (val auth = checkAuth(body, code, path, allowRefresh, tokenSent) {
+                    get(path, params, noCache, allowRefresh = false)
+                }) {
+                    AuthCheck.Blocked -> return@runSidecarRequest null
+                    is AuthCheck.Refreshed -> return@runSidecarRequest auth.retried
+                    AuthCheck.Pass -> {}
                 }
-                return null
-            }
 
-            if (body.isBlank()) {
-                lastError = "空响应"
-                return null
-            }
-            JsonLite.parse(body)
-        } catch (e: IOException) {
-            lastError = "网络错误：${e.message}"
-            Diag.warn(TAG, "$path 网络错误：${e.message}")
-            null
-        } catch (e: SecurityException) {
-            lastError = "网络权限被拒绝"
-            Diag.warn(TAG, "$path 权限错误：${e.message}")
-            null
-        } catch (e: JsonLite.Malformed) {
-            // 上游返回 HTML 错误页 / 截断 JSON 时不能把解析异常抛给调用方（N08）：
-            // 本模块契约是「失败返回 null 并写 lastError」。
-            lastError = "响应不是有效 JSON：${e.message}"
-            Diag.warn(TAG, "$path 响应解析失败：${e.message}")
-            null
-        } catch (e: RuntimeException) {
-            // 兜底：任何运行时异常都不许穿透 API 层
-            lastError = "请求处理失败：${e.javaClass.simpleName}"
-            Diag.warn(TAG, "$path 运行时异常：${e.javaClass.simpleName}: ${e.message}")
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+                if (code !in 200..299) {
+                    lastError = "服务返回 $code"
+                    Diag.warn(TAG, "$path 返回 $code：${redactForLog(body)}")
+                    if (canRetry && isFastServerError(path, params, code, body, sentAtNanos)) {
+                        Diag.info(TAG, "$path 返回 $code（快速失败），原样重试一次")
+                        return@runSidecarRequest get(path, params, noCache, allowRefresh, canRetry = false)
+                    }
+                    return@runSidecarRequest null
+                }
+
+                if (body.isBlank()) {
+                    lastError = "服务暂未返回数据，请稍后重试"
+                    return@runSidecarRequest null
+                }
+                JsonLite.parse(body)
+            },
+        )
     }
 
     /**
@@ -3213,75 +3087,47 @@ object KugouApi {
     ): Any? {
         // 与 get() 同口径（2026-12-17）：每次请求先清零上一条请求的登录/风控结论（见 get() 里的说明）。
         recordAuthFailure(needsLogin = false, riskControl = false)
-        val http = SidecarManager.baseUrl
-        if (http == null) {
-            lastError = SIDECAR_DOWN_ERROR
-            Diag.warn(TAG, "边车未就绪，跳过 $path")
-            return null
-        }
+        val http = requireSidecarUrl(path) ?: return null
         val full = buildUrl(http, path, body, noCache = true)
-
         // 与 get() 同理：记下发出时的 token，供登录失效时的刷新逻辑比对
         val tokenSent = AuthStore.token
 
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URI(full).toURL().openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = readTimeoutMsFor(path).toInt()
-                requestMethod = "POST"
+        return runSidecarRequest(
+            path = path,
+            url = full,
+            method = "POST",
+            configure = {
                 doOutput = true
                 // 绕过 rust apicache：写请求既不读缓存，也不写缓存
                 setRequestProperty("x-apicache-bypass", "1")
                 setRequestProperty("Content-Length", "0")
                 applyAuth()
-            }
-            // 显式写空 body，避免部分服务端拒绝无 body 的 POST
-            conn.outputStream.use { }
+            },
+            handle = { conn ->
+                val code = conn.responseCode
+                val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
 
-            val code = conn.responseCode
-            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() } ?: ""
+                when (val auth = checkAuth(text, code, path, allowRefresh, tokenSent) {
+                    post(path, body, allowRefresh = false)
+                }) {
+                    AuthCheck.Blocked -> return@runSidecarRequest null
+                    is AuthCheck.Refreshed -> return@runSidecarRequest auth.retried
+                    AuthCheck.Pass -> {}
+                }
 
-            when (val auth = checkAuth(text, code, path, allowRefresh, tokenSent) {
-                post(path, body, allowRefresh = false)
-            }) {
-                AuthCheck.Blocked -> return null
-                is AuthCheck.Refreshed -> return auth.retried
-                AuthCheck.Pass -> {}
-            }
-
-            if (code !in 200..299) {
-                lastError = "服务返回 $code"
-                // 上游的失败原因要留痕，但先抹掉可能出现的凭证
-                Diag.warn(TAG, "$path 返回 $code：${redactForLog(text)}")
-                return null
-            }
-            if (text.isBlank()) {
-                lastError = "空响应"
-                return null
-            }
-            JsonLite.parse(text)
-        } catch (e: IOException) {
-            lastError = "网络错误：${e.message}"
-            Diag.warn(TAG, "$path 网络错误：${e.message}")
-            null
-        } catch (e: SecurityException) {
-            lastError = "网络权限被拒绝"
-            Diag.warn(TAG, "$path 权限错误：${e.message}")
-            null
-        } catch (e: JsonLite.Malformed) {
-            // 同 get()：解析异常不得穿透 API 层（N08）
-            lastError = "响应不是有效 JSON：${e.message}"
-            Diag.warn(TAG, "$path 响应解析失败：${e.message}")
-            null
-        } catch (e: RuntimeException) {
-            lastError = "请求处理失败：${e.javaClass.simpleName}"
-            Diag.warn(TAG, "$path 运行时异常：${e.javaClass.simpleName}: ${e.message}")
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+                if (code !in 200..299) {
+                    lastError = "服务返回 $code"
+                    Diag.warn(TAG, "$path 返回 $code：${redactForLog(text)}")
+                    return@runSidecarRequest null
+                }
+                if (text.isBlank()) {
+                    lastError = "服务暂未返回数据，请稍后重试"
+                    return@runSidecarRequest null
+                }
+                JsonLite.parse(text)
+            },
+        )
     }
 
     private fun enc(value: String): String =

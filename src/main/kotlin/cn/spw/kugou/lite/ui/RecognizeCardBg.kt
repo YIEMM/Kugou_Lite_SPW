@@ -35,6 +35,12 @@ internal object RestoredCoverCache {
         },
     )
 
+    /** 同步读取已缓存的回补封面 URL（未命中或曾确认无封面时返回 null）。 */
+    fun getCached(song: cn.spw.kugou.lite.sidecar.Song): String? {
+        val key = song.hash.ifBlank { "${song.title}|${song.singer}" }
+        return cache[key]?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun resolve(song: cn.spw.kugou.lite.sidecar.Song): String? {
         val key = song.hash.ifBlank { "${song.title}|${song.singer}" }
         cache[key]?.let { return it.ifBlank { null } }
@@ -253,13 +259,19 @@ internal object RecognizeCardBgCache {
 
 @Composable
 internal fun rememberRecognizeCardImages(url: String?): RecognizeCardImages? {
-    var pair by remember(url) { mutableStateOf(url?.let { RecognizeCardBgCache.get(it) }) }
+    val cachedNow = url?.takeIf { it.isNotBlank() }?.let { RecognizeCardBgCache.get(it) }
+    var pair by remember { mutableStateOf(cachedNow) }
     LaunchedEffect(url) {
         if (url.isNullOrBlank()) {
             pair = null
         } else {
-            pair = RecognizeCardBgCache.loadPair(url)
+            val cached = RecognizeCardBgCache.get(url)
+            if (cached != null) {
+                pair = cached
+            } else {
+                pair = RecognizeCardBgCache.loadPair(url)
+            }
         }
     }
-    return pair
+    return cachedNow ?: pair
 }

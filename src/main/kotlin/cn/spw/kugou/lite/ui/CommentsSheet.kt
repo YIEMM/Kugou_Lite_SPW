@@ -128,7 +128,7 @@ private fun CommentsSheetImpl(
     fun load(reset: Boolean) {
         if (loading || (!reset && !hasMore)) return
         if (!canLoad) {
-            error = "这首歌没有可用的评论标识"
+            error = "暂不支持查看评论"
             return
         }
         loading = true

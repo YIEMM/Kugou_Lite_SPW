@@ -454,7 +454,7 @@ fun ArtistPage() {
                                 onClick = {
                                     if (followBusy) return@ArtistFollowPill
                                     if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
-                                        notice = "关注需要先登录（设置 → 登录）"
+                                        notice = "请先登录酷狗账号后再关注"
                                         return@ArtistFollowPill
                                     }
                                     followBusy = true
@@ -466,7 +466,7 @@ fun ArtistPage() {
                                         if (!ok) {
                                             following = !target
                                             FollowStore.setFollowing(artistId, !target)
-                                            notice = "关注操作失败，请稍后重试"
+                                            notice = if (target) "关注失败，请稍后重试" else "取消关注失败，请稍后重试"
                                             Diag.warn("[artist] 关注操作失败，已回滚")
                                         }
                                         followBusy = false
@@ -493,7 +493,7 @@ fun ArtistPage() {
                                     )
                                     .clickable(enabled = !blockBusy && artistId.isNotBlank()) {
                                         if (!cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
-                                            notice = "黑名单操作需要先登录（设置 → 登录）"
+                                            notice = "请先登录酷狗账号后再屏蔽歌手"
                                             return@clickable
                                         }
                                         blockBusy = true
@@ -505,7 +505,7 @@ fun ArtistPage() {
                                                 blocked = targetBlock
                                                 notice = if (targetBlock) "已将「$name」加入黑名单" else "已将「$name」移出黑名单"
                                             } else {
-                                                notice = r?.message?.ifBlank { null } ?: "黑名单操作失败"
+                                                notice = r?.message?.ifBlank { null } ?: if (targetBlock) "屏蔽失败，请稍后重试" else "移出黑名单失败，请稍后重试"
                                             }
                                         }) {
                                             if (targetBlock) cn.spw.kugou.lite.sidecar.BlacklistApi.addSinger(artistId, name)

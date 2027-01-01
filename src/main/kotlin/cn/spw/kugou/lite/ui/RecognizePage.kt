@@ -212,7 +212,7 @@ fun RecognizePage(
                         break
                     }
                     if (match.songs.isNotEmpty()) {
-                        statusText = "命中 ${match.songs.size} 首，正在补全封面与曲目信息…"
+                        statusText = "找到 ${match.songs.size} 首候选，正在加载信息…"
                         val enriched = RecognizeApi.enrichSongs(match.songs)
                         if (session.cancelled.get()) break
                         results = enriched
@@ -225,7 +225,7 @@ fun RecognizePage(
                 }
             } catch (e: Throwable) {
                 Diag.warn("recognize", "听歌识曲线程异常：${e.message}")
-                errorText = "识别异常：${e.message ?: e.javaClass.simpleName}"
+                errorText = e.message?.takeIf { it.isNotBlank() } ?: "识别过程中出现异常，请重试"
                 statusText = "识别中断"
             } finally {
                 if (sessionHolder.value === session) {

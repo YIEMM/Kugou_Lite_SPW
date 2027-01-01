@@ -334,8 +334,8 @@ fun DanmakuHost(
                     // 写操作：只发一次，不重试（见 DanmakuApi.sendSong）
                     ApiExec.runInteractive(scope = "user:danmaku", onResult = { r ->
                         note = r.fold(
-                            onSuccess = { res -> if (res.ok) "弹幕已发送" else res.message.ifBlank { "发送失败" } },
-                            onFailure = { e -> "发送失败：" + (e.message ?: "") },
+                            onSuccess = { res -> if (res.ok) "弹幕已发送" else res.message.ifBlank { "发送失败，请稍后重试" } },
+                            onFailure = { e -> e.message?.takeIf { it.isNotBlank() }?.let { "发送失败：$it" } ?: "发送失败，请稍后重试" },
                         )
                     }) { DanmakuApi.sendSong(songHash, positionMs(), text, title, mixsongid) }
                 })

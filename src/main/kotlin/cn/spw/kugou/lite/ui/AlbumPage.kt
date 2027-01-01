@@ -23,7 +23,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,20 +59,83 @@ fun AlbumPage() {
     val detailState = rememberAsyncState<Album?>()
     val songsState = rememberAsyncState<List<Song>?>()
     var searchQuery by remember(albumId) { mutableStateOf("") }
+    var reverseOrder by remember(albumId) { mutableStateOf(false) }
+    var introExpanded by remember(albumId) { mutableStateOf(false) }
+    var showAlbumComments by remember(albumId) { mutableStateOf(false) }
+    val showCommentsFor = remember(albumId) { DetailCommentsSheetState() }
+    val showRankingFor = remember(albumId) { DetailRankingSheetState() }
     var firstScreenRetry by remember { mutableStateOf(0) }
+    val collectScope = rememberCoroutineScope()
+    var isCollectedAlbum by remember(albumId) { mutableStateOf(false) }
+    var collectedAlbumListId by remember(albumId) { mutableStateOf("") }
+    var collectBusy by remember(albumId) { mutableStateOf(false) }
 
     LaunchedEffect(albumId, firstScreenRetry) {
         detailState.load { if (albumId.isBlank()) null else KugouApi.albumDetail(albumId) }
-        songsState.load { if (albumId.isBlank()) emptyList() else KugouApi.albumSongs(albumId) }
+        songsState.load {
+            if (albumId.isBlank()) {
+                emptyList()
+            } else {
+                val first = KugouApi.albumSongPage(albumId, page = 1, pageSize = 50)
+                if (first.failed) error(LOAD_FAILED_MESSAGE)
+                val merged = ArrayList<Song>(first.songs)
+                val seen = merged.map { s -> s.hash.ifBlank { s.albumAudioId } }.toHashSet()
+                var pageNo = 1
+                var lastRaw = first.rawCount
+                val serverTotal = first.total
+                while (pageNo < ALL_AT_ONCE_MAX_PAGES && lastRaw > 0 && hasMorePages(merged.size, serverTotal)) {
+                    pageNo += 1
+                    val next = KugouApi.albumSongPage(albumId, page = pageNo, pageSize = 50)
+                    if (next.failed || next.songs.isEmpty()) break
+                    lastRaw = next.rawCount
+                    var added = 0
+                    for (s in next.songs) {
+                        val key = s.hash.ifBlank { s.albumAudioId }
+                        if (key.isNotBlank() && seen.add(key)) {
+                            merged.add(s)
+                            added++
+                        }
+                    }
+                    if (added == 0) break
+                }
+                merged
+            }
+        }
     }
 
     val album = (detailState.value as? Async.Success)?.value
-    val songs = (songsState.value as? Async.Success)?.value.orEmpty()
-    val coverUrl = album?.coverUrl(480) ?: songs.firstOrNull()?.coverUrl(480)
+    val albumGid = album?.gid.orEmpty()
+    LaunchedEffect(albumId, albumGid) {
+        if (albumId.isBlank() || !cn.spw.kugou.lite.sidecar.AuthStore.isLoggedIn) {
+            isCollectedAlbum = false
+            collectedAlbumListId = ""
+            return@LaunchedEffect
+        }
+        val matched = withContext(Dispatchers.IO) {
+            runCatching {
+                KugouApi.userPlaylists(fresh = false).firstOrNull { p ->
+                    !p.isOwn && (
+                        p.listCreateListId == albumId ||
+                            (albumGid.isNotBlank() && (p.id == albumGid || p.listCreateGid == albumGid || p.fetchGid == albumGid)) ||
+                            p.id == albumId
+                        )
+                }
+            }.getOrNull()
+        }
+        isCollectedAlbum = matched != null
+        collectedAlbumListId = matched?.listId.orEmpty()
+    }
+    val rawSongs = (songsState.value as? Async.Success)?.value.orEmpty()
+    val songs = remember(rawSongs, reverseOrder) {
+        if (reverseOrder) rawSongs.asReversed() else rawSongs
+    }
+    val coverUrl = album?.coverUrl(480) ?: rawSongs.firstOrNull()?.coverUrl(480)
     val heroImages = rememberRecognizeCardImages(coverUrl)
     val albumTitle = album?.name?.takeIf { it.isNotBlank() } ?: PageNav.detailTitle.ifBlank { "专辑" }
-    val primaryArtist = songs.firstOrNull()?.artists?.firstOrNull { it.clickable }
-    val artistName = album?.artist?.takeIf { it.isNotBlank() } ?: songs.firstOrNull()?.singer.orEmpty()
+    val primaryArtist = rawSongs.firstOrNull()?.artists?.firstOrNull { it.clickable }
+    val artistName = album?.artist?.takeIf { it.isNotBlank() } ?: rawSongs.firstOrNull()?.singer.orEmpty()
+    val artistJumpId = album?.artistId?.takeIf { it.isNotBlank() } ?: primaryArtist?.id.orEmpty()
+    val artistJumpName = primaryArtist?.name?.takeIf { it.isNotBlank() } ?: artistName
     val totalMinutes = remember(songs) {
         val sec = songs.sumOf { it.durationSec.coerceAtLeast(0) }
         if (sec >= 60) sec / 60 else 0
@@ -178,8 +246,8 @@ fun AlbumPage() {
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = if (primaryArtist != null) {
-                                Modifier.clickable { PageNav.openArtist(primaryArtist.id, primaryArtist.name) }
+                            modifier = if (artistJumpId.isNotBlank()) {
+                                Modifier.clickable { PageNav.openArtist(artistJumpId, artistJumpName) }
                             } else {
                                 Modifier
                             },
@@ -235,7 +303,91 @@ fun AlbumPage() {
                                 }
                             },
                         )
+                        if (albumId.isNotBlank()) {
+                            AppleHeroActionButton(
+                                text = when {
+                                    collectBusy -> if (isCollectedAlbum) "取消中…" else "收藏中…"
+                                    isCollectedAlbum -> "已收藏"
+                                    else -> "收藏"
+                                },
+                                icon = GameIcons.Like,
+                                primary = isCollectedAlbum,
+                                onDark = heroImages != null,
+                                onClick = {
+                                    if (!collectBusy) {
+                                        val wantUncollect = isCollectedAlbum
+                                        val targetListId = collectedAlbumListId
+                                        launchToggleCollection(
+                                            scope = collectScope,
+                                            kindLabel = "专辑",
+                                            itemTitle = albumTitle,
+                                            wantUncollect = wantUncollect,
+                                            onBusyChange = { collectBusy = it },
+                                            onUncollect = {
+                                                val delId = targetListId.ifBlank {
+                                                    KugouApi.userPlaylists(fresh = true).firstOrNull { p ->
+                                                        !p.isOwn && (
+                                                            p.listCreateListId == albumId ||
+                                                                (albumGid.isNotBlank() && (p.id == albumGid || p.listCreateGid == albumGid || p.fetchGid == albumGid)) ||
+                                                                p.id == albumId
+                                                            )
+                                                    }?.listId.orEmpty()
+                                                }
+                                                delId.isNotBlank() && cn.spw.kugou.lite.sidecar.PlaylistManage.delete(delId, type = 1)
+                                            },
+                                            onCollect = {
+                                                cn.spw.kugou.lite.sidecar.PlaylistManage.collectAlbum(
+                                                    name = albumTitle,
+                                                    gid = albumGid,
+                                                    albumId = albumId,
+                                                )
+                                            },
+                                            onStateChange = { collected, listId ->
+                                                isCollectedAlbum = collected
+                                                collectedAlbumListId = listId
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                            AppleHeroActionButton(
+                                text = "评论",
+                                icon = GameIcons.Comment,
+                                primary = false,
+                                onDark = heroImages != null,
+                                onClick = { showAlbumComments = true },
+                            )
+                        }
                     }
+                }
+            }
+        }
+
+        // 专辑简介（可展开/收起）
+        val introText = album?.intro.orEmpty()
+        if (introText.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(c.cardBackground.copy(alpha = 0.65f))
+                    .border(1.dp, c.line, RoundedCornerShape(12.dp))
+                    .clickable { introExpanded = !introExpanded }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                BasicText(
+                    text = introText,
+                    style = TextStyle(color = c.muted, fontSize = 12.5.sp, lineHeight = 19.sp),
+                    maxLines = if (introExpanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (introText.length > 60) {
+                    BasicText(
+                        text = if (introExpanded) "收起简介" else "展开全部简介",
+                        style = TextStyle(color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    )
                 }
             }
         }
@@ -263,15 +415,40 @@ fun AlbumPage() {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicText(
-                text = if (trimmedQuery.isEmpty()) "曲目列表" else "匹配 ${filteredIndexed.size} / ${songs.size} 首",
+                text = if (trimmedQuery.isEmpty()) "曲目列表 · ${songs.size} 首" else "匹配 ${filteredIndexed.size} / ${songs.size} 首",
                 style = TextStyle(color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Bold),
             )
-            AppleInlineSearchBox(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                placeholder = "搜索专辑内曲目",
-                modifier = Modifier.widthIn(min = 160.dp, max = 230.dp),
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (songs.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(17.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(17.dp))
+                            .clickable { reverseOrder = !reverseOrder }
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        KugouIcon(GameIcons.Sort, size = 14.dp, tint = c.muted)
+                        BasicText(
+                            text = if (reverseOrder) "倒序" else "默认排序",
+                            style = TextStyle(color = c.text, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                        )
+                    }
+                }
+                AppleInlineSearchBox(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "搜索专辑内曲目",
+                    modifier = Modifier.widthIn(min = 160.dp, max = 230.dp),
+                )
+            }
         }
 
         Column(
@@ -285,8 +462,8 @@ fun AlbumPage() {
                     val list = s.value
                     when {
                         list == null -> ListRow(
-                            if (KugouApi.lastNeedsLogin) "需要登录酷狗账号（点击重试）"
-                            else "加载失败：${KugouApi.lastError ?: "未知错误"}（点击重试）",
+                            if (KugouApi.lastNeedsLogin) "请先登录酷狗账号，点击重试"
+                            else KugouApi.lastError?.takeIf { it.isNotBlank() }?.let { "加载失败：$it，点击重试" } ?: "加载失败，点击重试",
                             "",
                             onClick = { firstScreenRetry++ },
                         )
@@ -303,9 +480,18 @@ fun AlbumPage() {
                                 showAlbum = false,
                                 onRowClick = {
                                     val jump = if (albumId.isNotBlank()) ({ PageNav.openAlbum(albumId, albumTitle) }) else null
-                                    playSongsFromQueue(list, origIdx, sourceLabel = albumTitle, sourceAction = jump)
+                                    playSongsFromQueue(songs, origIdx, sourceLabel = albumTitle, sourceAction = jump)
                                 },
+                                cells = DataTableCells(
+                                    onArtist = if (song.artists.firstOrNull()?.id?.isNotBlank() == true) {
+                                        { PageNav.openArtist(song.artists.first().id, song.artists.first().name) }
+                                    } else null,
+                                    artists = song.artists,
+                                    onArtistRef = { ref -> PageNav.openArtist(ref.id, ref.name) },
+                                ),
                                 favorite = song,
+                                onRanking = rankingEntryFor(song)?.let { id -> { showRankingFor.open(id) } },
+                                onComments = { showCommentsFor.open(song) },
                                 onMv = { requestMv(song) },
                             )
                         }
@@ -315,16 +501,21 @@ fun AlbumPage() {
         }
 
         // Apple Music 风格底部发行注脚
-        if (songs.isNotEmpty() || album?.publishDate != null) {
+        if (songs.isNotEmpty() || album?.publishDate != null || album?.publishCompany != null || album?.language != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                album?.publishDate?.takeIf { it.isNotBlank() }?.let {
+                val metaLines = buildList {
+                    album?.publishDate?.takeIf { it.isNotBlank() }?.let { add("发行日期：$it") }
+                    album?.publishCompany?.takeIf { it.isNotBlank() }?.let { add("发行公司：$it") }
+                    album?.language?.takeIf { it.isNotBlank() }?.let { add("语种：$it") }
+                }
+                if (metaLines.isNotEmpty()) {
                     BasicText(
-                        text = "发行日期：$it",
+                        text = metaLines.joinToString(" · "),
                         style = TextStyle(color = c.faint, fontSize = 12.sp),
                     )
                 }
@@ -336,6 +527,24 @@ fun AlbumPage() {
                     )
                 }
             }
+        }
+
+        showRankingFor.current?.let { rankingId ->
+            SongRankingSheet(
+                visible = true,
+                albumAudioId = rankingId,
+                onDismiss = { showRankingFor.close() },
+            )
+        }
+        showCommentsFor.current?.let { song ->
+            CommentsSheet(song = song, onClose = { showCommentsFor.close() })
+        }
+        if (showAlbumComments && albumId.isNotBlank()) {
+            CommentsSheetForAlbum(
+                albumId = albumId,
+                title = albumTitle,
+                onClose = { showAlbumComments = false },
+            )
         }
     }
 }

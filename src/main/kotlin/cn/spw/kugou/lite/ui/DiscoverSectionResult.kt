@@ -3,7 +3,7 @@ package cn.spw.kugou.lite.ui
 import cn.spw.kugou.lite.sidecar.DiscoverApi
 
 /** 发现页区块「请求失败」交给界面的文案（界面会显示成「加载失败：<这句>」）。 */
-internal const val DISCOVER_SECTION_FAILED_MESSAGE = "接口无响应"
+internal const val DISCOVER_SECTION_FAILED_MESSAGE = "加载失败，请稍后重试"
 
 /**
  * 发现页区块的请求结果 → 交给界面的列表（纯函数，带单测）。

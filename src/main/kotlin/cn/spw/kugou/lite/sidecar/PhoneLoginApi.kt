@@ -71,10 +71,10 @@ object PhoneLoginApi {
      */
     internal fun parseCaptchaResponse(body: KugouApi.UpstreamBody?): CaptchaSendResult {
         if (body == null) {
-            return CaptchaSendResult(false, KugouApi.lastError ?: "发送失败：网络或边车异常")
+            return CaptchaSendResult(false, KugouApi.lastError ?: "发送失败，请检查网络后重试")
         }
         val obj = JsonLite.asObject(body.body)
-            ?: return CaptchaSendResult(false, "发送失败：响应格式异常（HTTP ${body.httpStatus}）")
+            ?: return CaptchaSendResult(false, "发送失败，服务返回异常，请稍后重试")
         val status = JsonLite.asInt(obj["status"])
         val errCode = JsonLite.asInt(obj["error_code"])
             .takeIf { it != 0 } ?: JsonLite.asInt(obj["errcode"])
@@ -93,10 +93,10 @@ object PhoneLoginApi {
      */
     internal fun parseLoginResponse(body: KugouApi.UpstreamBody?): LoginResult {
         if (body == null) {
-            return LoginResult.Failure(KugouApi.lastError ?: "登录失败：网络或边车异常")
+            return LoginResult.Failure(KugouApi.lastError ?: "登录失败，请检查网络后重试")
         }
         val obj = JsonLite.asObject(body.body)
-            ?: return LoginResult.Failure("登录失败：响应格式异常（HTTP ${body.httpStatus}）")
+            ?: return LoginResult.Failure("登录失败，服务返回异常，请稍后重试")
 
         val status = JsonLite.asInt(obj["status"])
         val errCode = JsonLite.asInt(obj["error_code"])
@@ -146,7 +146,7 @@ object PhoneLoginApi {
         if (!isValidMobile(cleaned)) {
             return CaptchaSendResult(false, "请输入正确的 11 位手机号")
         }
-        SidecarManager.ensureStarted() ?: return CaptchaSendResult(false, "边车未就绪，请稍后重试")
+        SidecarManager.ensureStarted() ?: return CaptchaSendResult(false, "在线服务尚未就绪，请稍后重试")
         val body = KugouApi.getJsonAllowBizError(
             path = "/captcha/sent",
             params = mapOf("mobile" to cleaned),
@@ -171,7 +171,7 @@ object PhoneLoginApi {
         if (!isValidCode(cleanedCode)) {
             return LoginResult.Failure("请输入 4~8 位数字验证码")
         }
-        SidecarManager.ensureStarted() ?: return LoginResult.Failure("边车未就绪，请稍后重试")
+        SidecarManager.ensureStarted() ?: return LoginResult.Failure("在线服务尚未就绪，请稍后重试")
         val params = buildMap {
             put("mobile", cleanedMobile)
             put("code", cleanedCode)

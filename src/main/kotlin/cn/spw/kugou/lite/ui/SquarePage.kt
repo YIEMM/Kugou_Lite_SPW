@@ -319,7 +319,7 @@ fun HistoryPage() {
             result.fold(
                 onSuccess = { page ->
                     if (page.failed) {
-                        moreError = "播放历史接口无响应"
+                        moreError = "加载播放历史失败，请稍后重试"
                         return@fold
                     }
                     val before = entries.size

@@ -18,12 +18,17 @@ internal const val PLAYLIST_PAGE_SIZE = 50
 /**
  * 歌单详情「一次拉全」时每页请求的条数。
  *
- * 实测 `/playlist/track/all` 与 `/playlist/track/all/new` 都接受 100–300，
- * 用 100 是折中：既能一趟拿完常见歌单（<100 首），又不至于单次响应过大。
+ * 实测 `/playlist/track/all/new`（`/v4/get_list_all_file_v3`）在服务端按 **300 首为一段**、
+ * 段内倒序组织（例如 315 首歌单为 `[300..1]` + `[315..301]`，123 首为 `[123..1]`）。
+ * 若用 `pagesize = 100` 逐页翻转会把 123 首拆成 `[24..123] + [1..23]`；
+ * 用 `pagesize = 300` 使每页边界与服务端 300 首分片 1:1 对齐，单页翻转后即可还原完整 `[1..N]` 顺序。
  */
+internal const val PLAYLIST_ALL_AT_ONCE_PAGE_SIZE = 300
+
+/** 专辑详情「一次拉全」时每页请求的条数。 */
 internal const val ALL_AT_ONCE_PAGE_SIZE = 100
 
-/** 一次拉全时最多翻多少页（防御性上限，100×20 = 2000 首）。 */
+/** 一次拉全时最多翻多少页（防御性上限）。 */
 internal const val ALL_AT_ONCE_MAX_PAGES = 20
 
 /**

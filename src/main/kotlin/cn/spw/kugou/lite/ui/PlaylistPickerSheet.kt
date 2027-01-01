@@ -256,7 +256,7 @@ internal fun PlaylistPickerSheet(
                     contentAlignment = Alignment.Center,
                 ) {
                     BasicText(
-                        text = if (state.submitting) "提交中…" else "确认",
+                        text = if (state.submitting) "保存中…" else "保存",
                         style = TextStyle(
                             color = if (state.canSubmit) Color.White else c.faint,
                             fontSize = 13.sp,
@@ -292,7 +292,7 @@ private fun submitPlaylistPlan(
                 }
             },
             onFailure = { e ->
-                state.onSubmitFailure("操作失败：${e.javaClass.simpleName}")
+                state.onSubmitFailure("保存失败，请稍后重试")
             },
         )
     }) {

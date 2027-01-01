@@ -282,8 +282,8 @@ fun CacheManagePage(onBack: () -> Unit = { PageNav.backHome() }) {
                                                                     SettingsCacheSnapshot.invalidate()
                                                                     entries = emptyList()
                                                                     notice = "已清空全部音频与歌词缓存"
-                                                                }.onFailure {
-                                                                    notice = "清理失败：${it.message}"
+                                                                }.onFailure { e ->
+                                                                    notice = e.message?.takeIf { it.isNotBlank() }?.let { "清理失败：$it" } ?: "清理失败，请稍后重试"
                                                                 }
                                                             }
                                                         }
@@ -296,7 +296,7 @@ fun CacheManagePage(onBack: () -> Unit = { PageNav.backHome() }) {
                                                 BasicText(
                                                     text = when {
                                                         busy -> "清理中…"
-                                                        confirmClearAll -> "确认清空？"
+                                                        confirmClearAll -> "清空 ${list.size} 首"
                                                         else -> "清空全部"
                                                     },
                                                     style = TextStyle(
@@ -348,7 +348,7 @@ fun CacheManagePage(onBack: () -> Unit = { PageNav.backHome() }) {
                                                                 .background(cacheFormatColor(idx, c)),
                                                         )
                                                         BasicText(
-                                                            text = "$ext ${group.size}首 · ${formatCacheSize(bytes)}",
+                                                            text = "$ext ${group.size} 首 · ${formatCacheSize(bytes)}",
                                                             style = TextStyle(color = c.muted, fontSize = 11.sp),
                                                         )
                                                     }
@@ -466,8 +466,8 @@ fun CacheManagePage(onBack: () -> Unit = { PageNav.backHome() }) {
                                                         } else {
                                                             notice = "删除失败"
                                                         }
-                                                    }.onFailure {
-                                                        notice = "删除失败：${it.message}"
+                                                    }.onFailure { e ->
+                                                        notice = e.message?.takeIf { it.isNotBlank() }?.let { "删除失败：$it" } ?: "删除失败，请稍后重试"
                                                     }
                                                 }
                                             } else {

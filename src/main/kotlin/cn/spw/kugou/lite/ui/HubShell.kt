@@ -99,16 +99,24 @@ data class HubRailItem(
  */
 object HubRailState {
     var items: List<HubRailItem> by mutableStateOf(emptyList())
+    /** 第二栏（自适应子栏）：随主栏当前分类动态变化，为空时自动隐藏不留空框。 */
+    var secondaryItems: List<HubRailItem> by mutableStateOf(emptyList())
     /** 区分不同页面的悬浮栏集合：同页切换选中项保持稳定，跨页切换触发新旧滑入滑出动画。 */
     var key: String by mutableStateOf("")
-    val visible: Boolean get() = items.isNotEmpty()
-    fun update(ownerKey: String, newItems: List<HubRailItem>) {
+    val visible: Boolean get() = items.isNotEmpty() || secondaryItems.isNotEmpty()
+    fun update(
+        ownerKey: String,
+        newItems: List<HubRailItem>,
+        newSecondaryItems: List<HubRailItem> = emptyList(),
+    ) {
         key = ownerKey
         items = newItems
+        secondaryItems = newSecondaryItems
     }
     fun clear() {
         key = ""
         items = emptyList()
+        secondaryItems = emptyList()
     }
 }
 
@@ -670,16 +678,19 @@ private fun HubNavPill(
 @Composable
 fun FloatingRightRail(
     items: List<HubRailItem>,
+    secondaryItems: List<HubRailItem> = emptyList(),
     ownerKey: String = "",
     glassSource: GlassSource? = null,
     modifier: Modifier = Modifier,
 ) {
     // 保留最后一次非空快照：退出动画期间内容保持完整滑出，不会先塌缩成空框。
     var cachedItems by remember { mutableStateOf(items) }
+    var cachedSecondary by remember { mutableStateOf(secondaryItems) }
     var cachedKey by remember { mutableStateOf(ownerKey) }
-    val show = items.isNotEmpty()
+    val show = items.isNotEmpty() || secondaryItems.isNotEmpty()
     if (show) {
         cachedItems = items
+        cachedSecondary = secondaryItems
         cachedKey = ownerKey.ifEmpty { items.joinToString("|") { it.label } }
     }
 
@@ -700,48 +711,67 @@ fun FloatingRightRail(
             return@AnimatedContent
         }
         val displayItems = if (activeKey == ownerKey && items.isNotEmpty()) items else cachedItems
-        if (displayItems.isEmpty()) return@AnimatedContent
-
-        val c = KugouTheme.colors
-        val tabs = displayItems.filterNot { it.isAction }
-        val actions = displayItems.filter { it.isAction }
-        val railShape = RoundedCornerShape(21.dp)
-        val resolvedGlass = glassSource ?: miniPlayerGlassSource()
-        val glassMod = if (resolvedGlass != null) {
-            Modifier
-                .width(42.dp)
-                .glass(source = resolvedGlass, shape = railShape, effect = SaltTheme.glassEffect)
-                .clip(railShape)
-                .border(1.dp, Color.White.copy(alpha = if (c.isDark) 0.16f else 0.36f), railShape)
-        } else {
-            val fallbackBg = if (c.isDark) Color(0x991A1C22) else Color(0xCCF6F7F9)
-            Modifier
-                .width(42.dp)
-                .clip(railShape)
-                .background(fallbackBg)
-                .border(1.dp, c.line, railShape)
-        }
+        val displaySecondary = if (activeKey == ownerKey) secondaryItems else cachedSecondary
+        if (displayItems.isEmpty() && displaySecondary.isEmpty()) return@AnimatedContent
 
         Column(
-            modifier = glassMod.padding(vertical = 6.dp, horizontal = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            tabs.forEach { item ->
-                RailEntry(item = item)
+            if (displayItems.isNotEmpty()) {
+                FloatingRailCapsule(items = displayItems, glassSource = glassSource)
             }
-            if (tabs.isNotEmpty() && actions.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .width(20.dp)
-                        .padding(vertical = 2.dp)
-                        .height(1.dp)
-                        .background(Color.White.copy(alpha = if (c.isDark) 0.16f else 0.25f)),
-                )
+            if (displaySecondary.isNotEmpty()) {
+                FloatingRailCapsule(items = displaySecondary, glassSource = glassSource)
             }
-            actions.forEach { item ->
-                RailEntry(item = item)
-            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingRailCapsule(
+    items: List<HubRailItem>,
+    glassSource: GlassSource?,
+) {
+    val c = KugouTheme.colors
+    val tabs = items.filterNot { it.isAction }
+    val actions = items.filter { it.isAction }
+    val railShape = RoundedCornerShape(21.dp)
+    val resolvedGlass = glassSource ?: miniPlayerGlassSource()
+    val glassMod = if (resolvedGlass != null) {
+        Modifier
+            .width(42.dp)
+            .glass(source = resolvedGlass, shape = railShape, effect = SaltTheme.glassEffect)
+            .clip(railShape)
+            .border(1.dp, Color.White.copy(alpha = if (c.isDark) 0.16f else 0.36f), railShape)
+    } else {
+        val fallbackBg = if (c.isDark) Color(0x991A1C22) else Color(0xCCF6F7F9)
+        Modifier
+            .width(42.dp)
+            .clip(railShape)
+            .background(fallbackBg)
+            .border(1.dp, c.line, railShape)
+    }
+
+    Column(
+        modifier = glassMod.padding(vertical = 6.dp, horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        tabs.forEach { item ->
+            RailEntry(item = item)
+        }
+        if (tabs.isNotEmpty() && actions.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .width(20.dp)
+                    .padding(vertical = 2.dp)
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = if (c.isDark) 0.16f else 0.25f)),
+            )
+        }
+        actions.forEach { item ->
+            RailEntry(item = item)
         }
     }
 }

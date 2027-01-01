@@ -16,6 +16,6 @@ import cn.spw.kugou.lite.sidecar.Async
  */
 internal fun <T> artistSectionState(state: Async<T>, failed: (T) -> Boolean): Async<T> =
     when (state) {
-        is Async.Success -> if (failed(state.value)) Async.Failure("接口未返回数据") else state
+        is Async.Success -> if (failed(state.value)) Async.Failure("加载失败，请稍后重试") else state
         else -> state
     }

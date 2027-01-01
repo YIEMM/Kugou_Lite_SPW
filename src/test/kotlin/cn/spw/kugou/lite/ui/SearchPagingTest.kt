@@ -144,7 +144,7 @@ class SearchPagingTest {
         // null = 登录失效/网络层失败，与「没有数据」是两回事：
         // 报错走 onFailure 让 footer 显示「点击重试」，分页记账不推进、可重试
         val e = assertFailsWith<IllegalStateException> { searchPageOrError(null) }
-        assertTrue(e.message!!.contains("无响应"))
+        assertTrue(e.message!!.contains("不可用"))
     }
 
     @Test

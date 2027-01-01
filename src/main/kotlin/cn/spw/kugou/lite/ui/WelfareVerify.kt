@@ -170,7 +170,7 @@ internal fun safeTxappid(txappid: String): String? =
 internal fun buildCaptchaHtml(txappid: String): String {
     val appId = safeTxappid(txappid)
         ?: return "<!DOCTYPE html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><body>" +
-            "<div style=\"padding:24px;font-size:15px\">验证参数异常（txappid 含非法字符），请回到插件重新发起验证。</div></body></html>"
+            "<div style=\"padding:24px;font-size:15px\">验证参数异常，请返回重新发起验证。</div></body></html>"
     val page = """
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -269,7 +269,7 @@ internal fun openCaptchaPage(txappid: String): String? {
         file.writeText(buildCaptchaHtml(txappid), Charsets.UTF_8)
         if (openFileInBrowser(file)) null
         else "无法自动打开浏览器，请手动用浏览器打开：${file.toURI()}"
-    }.getOrElse { "打开验证页失败：${it.message}" }
+    }.getOrElse { e -> e.message?.takeIf { it.isNotBlank() }?.let { "打开验证页失败：$it" } ?: "打开验证页失败，请稍后重试" }
 }
 
 /** 系统默认浏览器打开本地文件；Desktop 不可用/失败时退回命令行。 */

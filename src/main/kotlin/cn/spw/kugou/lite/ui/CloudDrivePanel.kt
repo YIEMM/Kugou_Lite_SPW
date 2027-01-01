@@ -43,6 +43,7 @@ fun CloudDrivePanel(searchQuery: String = "") {
     var reload by remember { mutableStateOf(0) }
     var removedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busyId by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteId by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(reload) {
@@ -166,33 +167,69 @@ fun CloudDrivePanel(searchQuery: String = "") {
                                             )
                                         }
                                         val isBusy = busyId == track.fileId
-                                        Box(
-                                            modifier = Modifier
-                                                .height(26.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(Color.White.copy(alpha = 0.06f))
-                                                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
-                                                .clickable(enabled = !isBusy) {
-                                                    busyId = track.fileId
-                                                    notice = null
-                                                    ApiExec.runInteractive(scope = "user:cloud-del", onResult = { r ->
-                                                        busyId = null
-                                                        val pair = r.getOrNull()
-                                                        if (pair != null && pair.first) {
-                                                            removedIds = removedIds + track.fileId
-                                                            notice = "已删除「${track.title}」"
-                                                        } else {
-                                                            notice = pair?.second ?: "删除失败"
-                                                        }
-                                                    }) { CloudDriveApi.delete(track) }
+                                        val isConfirming = pendingDeleteId == track.fileId
+                                        if (isConfirming && !isBusy) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .height(26.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(Color.White.copy(alpha = 0.06f))
+                                                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                                        .clickable { pendingDeleteId = null }
+                                                        .padding(horizontal = 8.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    BasicText(
+                                                        text = "保留",
+                                                        style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                                                    )
                                                 }
-                                                .padding(horizontal = 9.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            BasicText(
-                                                text = if (isBusy) "…" else "删除",
-                                                style = TextStyle(color = c.muted, fontSize = 11.5.sp),
-                                            )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .height(26.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(c.danger.copy(alpha = 0.85f))
+                                                        .clickable {
+                                                            pendingDeleteId = null
+                                                            busyId = track.fileId
+                                                            notice = null
+                                                            ApiExec.runInteractive(scope = "user:cloud-del", onResult = { r ->
+                                                                busyId = null
+                                                                val pair = r.getOrNull()
+                                                                if (pair != null && pair.first) {
+                                                                    removedIds = removedIds + track.fileId
+                                                                    notice = "已从云盘删除「${track.title}」"
+                                                                } else {
+                                                                    notice = pair?.second?.ifBlank { null } ?: "删除失败，请稍后重试"
+                                                                }
+                                                            }) { CloudDriveApi.delete(track) }
+                                                        }
+                                                        .padding(horizontal = 9.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    BasicText(
+                                                        text = "确认删除",
+                                                        style = TextStyle(color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .height(26.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(Color.White.copy(alpha = 0.06f))
+                                                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                                    .clickable(enabled = !isBusy) { pendingDeleteId = track.fileId }
+                                                    .padding(horizontal = 9.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                BasicText(
+                                                    text = if (isBusy) "删除中…" else "删除",
+                                                    style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                                                )
+                                            }
                                         }
                                     }
                                 }

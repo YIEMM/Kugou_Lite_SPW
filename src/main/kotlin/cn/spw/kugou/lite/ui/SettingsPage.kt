@@ -226,8 +226,8 @@ fun SettingsPage() {
             //
             // 依赖方向 ui → host / sidecar，两处都能直接 import，不需要中转。
             SaltSwitchRow(
-                title = "AMLL适配",
-                subtitle = "控制本插件与 AMLL 插件的全部互通（歌词投喂、底栏信息、外部播放源）。关闭后 AMLL 恢复原生界面",
+                title = "AMLL 适配",
+                subtitle = "同步歌词、播放信息与队列到 AMLL；关闭后立即恢复 AMLL 原生界面",
                 checked = amllBridge,
                 onCheckedChange = { next ->
                     Settings.setAmllBridge(next)
@@ -238,7 +238,7 @@ fun SettingsPage() {
             )
             SaltSwitchRow(
                 title = "直接传输 KRC 歌词（实验）",
-                subtitle = "默认开启：直接向 Salt Player 1.21.0+ 传输原始 KRC 逐字歌词与译文；旧版宿主或异常时关闭即可回退增强 LRC",
+                subtitle = "向 Salt Player 1.21.0+ 直传 KRC 逐字歌词与译文；旧版或异常时关闭可回退 LRC",
                 checked = directKrcLyrics,
                 onCheckedChange = { next ->
                     Settings.setDirectKrcLyrics(next)
@@ -259,7 +259,7 @@ fun SettingsPage() {
             // 只是画或不画 —— 下一次重组立即生效。
             SaltSwitchRow(
                 title = "标题栏按钮",
-                subtitle = "在宿主标题栏显示酷狗入口图标。默认关闭（左侧栏「酷狗音乐」已是主入口）",
+                subtitle = "在顶部标题栏额外显示酷狗入口图标",
                 checked = titleButton,
                 onCheckedChange = { next ->
                     Settings.setTitleButton(next)
@@ -271,7 +271,7 @@ fun SettingsPage() {
             // 数量行复用封面限流卡片的「选项 chips」交互（0/3/7/10/15/20）。0 = 关闭。
             SaltSwitchRow(
                 title = "切歌自动预载",
-                subtitle = "播放时提前缓存队列中前 ${PreloadPolicy.FORWARD_FIXED} 首与后 $preloadCount 首，切歌零等待。弱网可调小或关闭",
+                subtitle = "播放时提前缓存队列前后曲目（前 ${PreloadPolicy.FORWARD_FIXED} 首、后 $preloadCount 首），弱网可调小或关闭",
                 checked = preloadAhead,
                 onCheckedChange = { next ->
                     Settings.setPreload(next, preloadCount)
@@ -292,7 +292,7 @@ fun SettingsPage() {
                         onClick = {
                             Settings.setPreload(preloadAhead, v)
                             preloadCount = v
-                            preloadText = "已设为向后 $v 首" + if (v == 0) "（等效关闭）" else ""
+                            preloadText = if (v == 0) "已关闭向后预载" else "已设为向后 $v 首"
                             Diag.info("[settings] 预载数量已设为 $v")
                         },
                     )
@@ -306,7 +306,7 @@ fun SettingsPage() {
             // MV 弹幕总开关（默认关闭；仅作用于内置 MV 播放器与队列拼接墙 MV 舞台，不含歌曲弹幕）
             SaltSwitchRow(
                 title = "MV 弹幕",
-                subtitle = "在内置 MV 播放器与队列拼接墙观看 MV 时叠加滚动弹幕，支持发送弹幕",
+                subtitle = "观看 MV 时显示滚动弹幕并支持发送",
                 checked = danmakuOn,
                 onCheckedChange = { next ->
                     Settings.setDanmakuEnabled(next)
@@ -325,7 +325,7 @@ fun SettingsPage() {
             // 听歌偏好设置：同步到酷狗账号，影响每日推荐与私人 FM 口味
             SaltSettingRow(
                 "听歌偏好",
-                subtitle = "设置偏爱语种与音乐风格，同步优化推荐算法",
+                subtitle = "设置偏爱语种与风格，同步影响每日推荐和私人 FM",
                 onClick = { prefOpen = true },
                 trailing = { KugouIcon(GameIcons.ChevronRight, size = 16.dp, tint = c.faint) },
             )
@@ -333,7 +333,7 @@ fun SettingsPage() {
             // 发现页编辑入口：直接跳转到发现页并开启就地编辑态与隐藏组件抽屉
             SaltSettingRow(
                 "发现页编辑",
-                subtitle = "在发现页直接长按拖拽排序、隐藏或恢复组件",
+                subtitle = "长按拖拽排序、隐藏或恢复发现页组件",
                 onClick = {
                     Diag.info("[settings] 前往发现页内联编辑模式")
                     DiscoverEditState.enter(expandDrawer = true)
@@ -351,7 +351,7 @@ fun SettingsPage() {
         SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
                 "音质偏好",
-                subtitle = "优先请求目标档位，无权限时按降级链回退",
+                subtitle = "优先请求所选音质，无权限时自动降级",
                 trailing = {
                     SettingsPill(label = quality.label, selected = true, onClick = {})
                 },
@@ -473,74 +473,111 @@ fun SettingsPage() {
         SaltCard(Modifier.fillMaxWidth()) {
             SaltSettingRow(
                 "音频缓存",
-                subtitle = "已下载的歌曲与歌词 · 点按可逐条管理",
+                subtitle = "已缓存的歌曲与歌词，点击逐条管理",
                 onClick = {
                     Diag.info("[settings] 前往缓存管理")
                     PageNav.push(KugouLiteTab.CacheManage)
                 },
                 trailing = { Text3(cacheText, color = c.muted) },
             )
+            var confirmClearCover by remember { mutableStateOf(false) }
             SaltSettingRow(
                 "封面缓存",
-                subtitle = "专辑封面与离屏模糊背景 · 可独立清理",
+                subtitle = if (confirmClearCover) "将清空本地封面与模糊背景缓存" else "专辑封面与离屏模糊背景 · 可独立清理",
                 trailing = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text3(coverCacheText, color = c.muted)
-                        SettingsPill(
-                            label = if (clearingCover) "清理中…" else "清理封面",
-                            selected = false,
-                            onClick = {
-                                if (!clearingCover) {
-                                    clearingCover = true
-                                    coverCacheText = "清理中…"
-                                    scope.launch {
-                                        val res = runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                CoverLoader.clearDiskAndMemory()
-                                                CoverLoader.usageStats()
+                        if (!confirmClearCover) {
+                            Text3(coverCacheText, color = c.muted)
+                            SettingsPill(
+                                label = if (clearingCover) "清理中…" else "清理封面",
+                                selected = false,
+                                onClick = { if (!clearingCover) confirmClearCover = true },
+                            )
+                        } else {
+                            SettingsPill(
+                                label = "确认清理",
+                                selected = true,
+                                onClick = {
+                                    confirmClearCover = false
+                                    if (!clearingCover) {
+                                        clearingCover = true
+                                        coverCacheText = "清理中…"
+                                        scope.launch {
+                                            val res = runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    CoverLoader.clearDiskAndMemory()
+                                                    CoverLoader.usageStats()
+                                                }
+                                            }
+                                            clearingCover = false
+                                            res.onSuccess { (bytes, count) ->
+                                                SettingsCacheSnapshot.invalidate()
+                                                coverCacheText = formatCoverCacheSummary(bytes, count)
+                                            }.onFailure {
+                                                coverCacheText = "清理失败"
                                             }
                                         }
-                                        clearingCover = false
-                                        res.onSuccess { (bytes, count) ->
-                                            SettingsCacheSnapshot.invalidate()
-                                            coverCacheText = formatCoverCacheSummary(bytes, count)
-                                        }.onFailure {
-                                            coverCacheText = "清理失败"
-                                        }
                                     }
-                                }
-                            },
-                        )
-                    }
-                },
-            )
-            SaltSettingRow(
-                "清除音频缓存",
-                subtitle = "清空全部已缓存音频与随附歌词",
-                onClick = {
-                    if (!clearingAudio) {
-                        clearingAudio = true
-                        cacheText = "清理中…"
-                        scope.launch {
-                            val res = runCatching {
-                                withContext(Dispatchers.IO) {
-                                    AudioCache.clear()
-                                    AudioCache.usageStats()
-                                }
-                            }
-                            clearingAudio = false
-                            res.onSuccess { (bytes, count) ->
-                                SettingsCacheSnapshot.invalidate()
-                                cacheText = formatAudioCacheSummary(bytes, count)
-                            }.onFailure {
-                                cacheText = "清理失败"
-                            }
+                                },
+                            )
+                            SettingsPill(
+                                label = "保留",
+                                selected = false,
+                                onClick = { confirmClearCover = false },
+                            )
                         }
                     }
                 },
+            )
+            var confirmClearAudio by remember { mutableStateOf(false) }
+            SaltSettingRow(
+                "清除音频缓存",
+                subtitle = if (confirmClearAudio) "将永久删除全部已缓存音频与随附歌词" else "清空全部已缓存音频与随附歌词",
+                danger = confirmClearAudio,
+                onClick = if (confirmClearAudio) null else ({ if (!clearingAudio) confirmClearAudio = true }),
+                trailing = if (confirmClearAudio) {
+                    {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SettingsPill(
+                                label = if (clearingAudio) "清理中…" else "确认清空",
+                                selected = true,
+                                onClick = {
+                                    confirmClearAudio = false
+                                    if (!clearingAudio) {
+                                        clearingAudio = true
+                                        cacheText = "清理中…"
+                                        scope.launch {
+                                            val res = runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    AudioCache.clear()
+                                                    AudioCache.usageStats()
+                                                }
+                                            }
+                                            clearingAudio = false
+                                            res.onSuccess { (bytes, count) ->
+                                                SettingsCacheSnapshot.invalidate()
+                                                cacheText = formatAudioCacheSummary(bytes, count)
+                                            }.onFailure {
+                                                cacheText = "清理失败"
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            SettingsPill(
+                                label = "保留",
+                                selected = false,
+                                onClick = { confirmClearAudio = false },
+                            )
+                        }
+                    }
+                } else null,
             )
 
             // 容量上限（F36 R5 文案）：上限按目录分别 enforce（音频与封面各一份配额），
@@ -666,7 +703,7 @@ fun SettingsPage() {
                         maxLines = 2,
                     )
                     BasicText(
-                        text = "旧目录的缓存如何处理？（二选一，重启后生效）",
+                        text = "新目录重启后生效，旧缓存如何处理？",
                         style = TextStyle(color = c.muted, fontSize = 12.sp),
                     )
                     Row(
@@ -715,7 +752,7 @@ fun SettingsPage() {
                         }
                     }
                     BasicText(
-                        text = "迁移 = 旧缓存整体搬到新目录；删除 = 清空旧目录且不可恢复",
+                        text = "迁移会保留现有缓存；删除将永久清空旧目录",
                         style = TextStyle(color = c.faint, fontSize = 11.5.sp),
                     )
                 }
@@ -727,7 +764,7 @@ fun SettingsPage() {
             if (Settings.cacheDirOverride.isNotBlank()) {
                 SaltSettingRow(
                     "恢复默认目录",
-                    subtitle = "把缓存迁回插件默认数据目录（迁移或删除二选一）",
+                    subtitle = "切回插件默认缓存目录",
                     onClick = {
                         dirConfirm = DirChange(targetRoot = Diag.dataDir.absolutePath, restoringDefault = true)
                     },
@@ -741,8 +778,7 @@ fun SettingsPage() {
             var rateInputInv by remember { mutableStateOf("") }
             SaltSettingRow(
                 "封面限流",
-                subtitle = "封面请求节流，立即生效 · 当前视图内 " + Settings.coverRateVisible +
-                    " / 视图外 " + Settings.coverRateInvisible + " 每秒",
+                subtitle = "每秒请求上限（立即生效）：视图内 ${Settings.coverRateVisible} / 视图外 ${Settings.coverRateInvisible}",
             )
             FlowRow(
                 modifier = Modifier
@@ -757,7 +793,7 @@ fun SettingsPage() {
                         selected = Settings.coverRateVisible == v,
                         onClick = {
                             Settings.setCoverRate(v, Settings.coverRateInvisible)
-                            rateText = "已设为 视图内 " + v + " / 视图外 " + Settings.coverRateInvisible
+                            rateText = "已设为视图内 $v / 视图外 ${Settings.coverRateInvisible} 每秒"
                         },
                     )
                 }
@@ -834,7 +870,7 @@ fun SettingsPage() {
                                     rateText = "输入无效：请输入 1~20 的整数"
                                 } else {
                                     Settings.setCoverRate(vin, vinv)
-                                    rateText = "已设为 视图内 " + vin + " / 视图外 " + vinv
+                                    rateText = "已设为视图内 $vin / 视图外 $vinv 每秒"
                                 }
                             }
                             .padding(horizontal = 14.dp),
@@ -900,7 +936,7 @@ fun SettingsPage() {
                         maxLines = 1,
                     )
                     BasicText(
-                        text = if (AuthStore.isLoggedIn) "UID $uid · 已连接酷狗账号" else "登录后可取流播放、读取我的歌单",
+                        text = if (AuthStore.isLoggedIn) "UID $uid · 已连接酷狗账号" else "登录后可播放歌曲、同步我的歌单",
                         style = TextStyle(color = c.muted, fontSize = 12.sp),
                         maxLines = 1,
                     )
@@ -924,14 +960,36 @@ fun SettingsPage() {
             )
 
             if (AuthStore.isLoggedIn) {
+                var confirmLogout by remember { mutableStateOf(false) }
                 SaltSettingRow(
                     "退出登录",
+                    subtitle = if (confirmLogout) "退出后需重新登录酷狗账号" else null,
                     danger = true,
-                    onClick = {
-                        AuthStore.clear()
-                        Diag.info("[settings] 已退出登录")
-                        PageNav.go(KugouLiteTab.Home)
-                    },
+                    onClick = if (confirmLogout) null else ({ confirmLogout = true }),
+                    trailing = if (confirmLogout) {
+                        {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SettingsPill(
+                                    label = "确认退出",
+                                    selected = true,
+                                    onClick = {
+                                        confirmLogout = false
+                                        AuthStore.clear()
+                                        Diag.info("[settings] 已退出登录")
+                                        PageNav.go(KugouLiteTab.Home)
+                                    },
+                                )
+                                SettingsPill(
+                                    label = "保留",
+                                    selected = false,
+                                    onClick = { confirmLogout = false },
+                                )
+                            }
+                        }
+                    } else null,
                 )
             }
         }
@@ -978,7 +1036,7 @@ fun SettingsPage() {
                     modifier = Modifier.padding(top = 2.dp),
                 )
                 Text3(
-                    text = "音频由本地 Rust 边车取流；歌词与封面写入本地缓存",
+                    text = "本地 Rust 边车负责加载音频，歌词与封面缓存在本地",
                     color = c.muted,
                     modifier = Modifier.padding(top = 6.dp),
                 )
@@ -1079,7 +1137,7 @@ private fun runMigrate(dc: DirChange, onDone: (String?) -> Unit) {
             SettingsCacheSnapshot.invalidate()
             onDone(text)
         }
-        r.onFailure { onDone("迁移失败：${it.message}") }
+        r.onFailure { e -> onDone(e.message?.takeIf { it.isNotBlank() }?.let { "迁移失败：$it" } ?: "迁移失败，请稍后重试") }
     }) {
         val oldRoot = File(Settings.cacheDirOverride.ifBlank { Diag.dataDir.absolutePath })
         val newRoot = File(dc.targetRoot)
@@ -1104,7 +1162,7 @@ private fun runDeleteOld(dc: DirChange, onDone: (String?) -> Unit) {
             SettingsCacheSnapshot.invalidate()
             onDone(text)
         }
-        r.onFailure { onDone("删除失败：${it.message}") }
+        r.onFailure { e -> onDone(e.message?.takeIf { it.isNotBlank() }?.let { "删除失败：$it" } ?: "删除失败，请稍后重试") }
     }) {
         val oldRoot = File(Settings.cacheDirOverride.ifBlank { Diag.dataDir.absolutePath })
         StorageMover.deleteAll(File(oldRoot, "audio-cache")) +

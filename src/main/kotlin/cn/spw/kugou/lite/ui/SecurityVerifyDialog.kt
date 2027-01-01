@@ -138,7 +138,7 @@ internal fun SecurityVerifyDialogHost() {
                 onSuccess = { err ->
                     err ?: "验证页已在浏览器打开：完成滑块后复制 KGCodeTX 开头的验证码粘贴到下方"
                 },
-                onFailure = { "打开验证页失败：${it.message}" },
+                onFailure = { e -> e.message?.takeIf { it.isNotBlank() }?.let { "打开验证页失败：$it" } ?: "打开验证页失败，请稍后重试" },
             )
         }, block = { openCaptchaPage(txappid) })
     }
@@ -244,7 +244,7 @@ internal fun SecurityVerifyDialogHost() {
 
             if (req.eventId.isNullOrBlank()) {
                 BasicText(
-                    text = "本次酷狗风控响应未返回验证事件 ID（ssaCode），无法直接拉起滑块。你可以先在酷狗官方客户端完成一次验证后再回来重试，或切换其他账号登录。",
+                    text = "酷狗未返回验证参数，无法直接拉起滑块。请先在酷狗官方客户端完成一次验证再重试，或切换其他账号",
                     style = TextStyle(color = c.muted, fontSize = 13.sp, lineHeight = 19.sp),
                 )
                 Row(
@@ -274,7 +274,7 @@ internal fun SecurityVerifyDialogHost() {
 
                     is WelfareVerifyState.AwaitTicket -> {
                         BasicText(
-                            text = "① 点「打开验证窗口」拖动滑块，通过后自动提交并播放\n② 若内置窗口不可用，可点「浏览器验证」复制验证码粘贴提交",
+                            text = "点击「打开验证窗口」完成滑块验证；若窗口无法打开，可改用「浏览器验证」并粘贴验证码",
                             style = TextStyle(color = c.muted, fontSize = 12.5.sp, lineHeight = 19.sp),
                         )
                         if (note.isNotBlank()) {
@@ -351,7 +351,7 @@ internal fun SecurityVerifyDialogHost() {
 
                     is WelfareVerifyState.Unsupported -> {
                         BasicText(
-                            text = "酷狗对当前账号要求短信/非滑块验证（v_type=${s.vType}），桌面插件暂无法直接下发短信；请在手机酷狗完成一次验证后点下方重试。",
+                            text = "当前账号需要短信或其他验证（类型 ${s.vType}），插件暂不支持。请在手机酷狗完成验证后重试",
                             style = TextStyle(color = c.muted, fontSize = 13.sp, lineHeight = 19.sp),
                         )
                         Row(

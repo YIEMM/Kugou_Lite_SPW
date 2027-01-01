@@ -137,16 +137,86 @@ internal fun FmHeroWaveCard(
     } else {
         fmSongs.getOrNull(safeFmIndex)
     }
-    val nextSong: Song? = if (activeViewIsNowPlaying && queueSnapshot.size > 1) {
-        queueSnapshot.getOrNull((currentQueueIndex + 1).mod(queueSnapshot.size))
+    val nextSong: Song? = if (activeViewIsNowPlaying) {
+        if (queueSnapshot.size > 1) queueSnapshot.getOrNull((currentQueueIndex + 1).mod(queueSnapshot.size)) else null
     } else if (fmSongs.size > 1) {
         fmSongs.getOrNull(nextFmIndex)
     } else {
         null
     }
 
-    // 复用 C++ JNI 封面主色提取（零重复下载）
-    val cardImgs = rememberRecognizeCardImages(displaySong?.coverUrl(240))
+    // 当前曲目封面（优先同步读取 RestoredCoverCache 已预缓存的回补地址，切歌首帧 0ms 命中不闪白）
+    var displayFallbackUrl by remember(displaySong?.hash, displaySong?.title, displaySong?.singer) {
+        mutableStateOf(displaySong?.let { RestoredCoverCache.getCached(it) })
+    }
+    val displayDirectUrl = displaySong?.coverUrl(240)
+    LaunchedEffect(displaySong?.hash, displaySong?.title, displaySong?.singer, displayDirectUrl) {
+        if (displayDirectUrl.isNullOrBlank() && displaySong != null && displaySong.title.isNotBlank()) {
+            if (displayFallbackUrl.isNullOrBlank()) {
+                displayFallbackUrl = RestoredCoverCache.resolve(displaySong)
+            }
+        }
+    }
+    val displayCoverUrl = displayDirectUrl ?: displayFallbackUrl
+
+    // 下一首（+1）封面（统一 240px，直接走 RecognizeCardBgCache 供右下角缩略图复用，避免 CoverBox 二次拉取闪白）
+    var nextFallbackUrl by remember(nextSong?.hash, nextSong?.title, nextSong?.singer) {
+        mutableStateOf(nextSong?.let { RestoredCoverCache.getCached(it) })
+    }
+    val nextDirectUrl = nextSong?.coverUrl(240)
+    LaunchedEffect(nextSong?.hash, nextSong?.title, nextSong?.singer, nextDirectUrl) {
+        if (nextDirectUrl.isNullOrBlank() && nextSong != null && nextSong.title.isNotBlank()) {
+            if (nextFallbackUrl.isNullOrBlank()) {
+                nextFallbackUrl = RestoredCoverCache.resolve(nextSong)
+            }
+        }
+    }
+    val nextCoverUrl = nextDirectUrl ?: nextFallbackUrl
+
+    // 复用 C++ JNI 封面主色提取（零重复下载）；+1 同步走同一缓存供右下角缩略图直接渲染
+    val cardImgs = rememberRecognizeCardImages(displayCoverUrl)
+    val nextCardImgs = rememberRecognizeCardImages(nextCoverUrl)
+
+    // 后台顺序预缓存队列后续 +2/+3 首封面到 RestoredCoverCache + RecognizeCardBgCache（+1 已由 nextCardImgs 立即预热）
+    val aheadPrefetchSongs = remember(
+        activeViewIsNowPlaying,
+        currentQueueIndex,
+        queueSnapshot,
+        safeFmIndex,
+        fmSongs,
+    ) {
+        val sourceList = if (activeViewIsNowPlaying) queueSnapshot else fmSongs
+        val curIdx = if (activeViewIsNowPlaying) currentQueueIndex else safeFmIndex
+        if (sourceList.size <= 2 || curIdx !in sourceList.indices) {
+            emptyList()
+        } else {
+            val maxAhead = minOf(3, sourceList.size - 1)
+            (2..maxAhead)
+                .map { offset -> sourceList[(curIdx + offset).mod(sourceList.size)] }
+                .distinctBy { it.hash.ifBlank { "${it.title}|${it.singer}" } }
+        }
+    }
+    val aheadPrefetchKeys = remember(aheadPrefetchSongs) {
+        aheadPrefetchSongs.map { it.hash.ifBlank { "${it.title}|${it.singer}" } }
+    }
+    LaunchedEffect(aheadPrefetchKeys) {
+        if (aheadPrefetchSongs.isEmpty()) return@LaunchedEffect
+        // 轻微让路给当前曲目与 +1 下一首，避免抢占首屏解码/网络带宽
+        delay(120L)
+        for (song in aheadPrefetchSongs) {
+            val direct = song.coverUrl(240)
+            val url = if (!direct.isNullOrBlank()) {
+                direct
+            } else if (song.title.isNotBlank()) {
+                RestoredCoverCache.resolve(song)
+            } else {
+                null
+            }
+            if (!url.isNullOrBlank() && RecognizeCardBgCache.get(url) == null) {
+                withContext(Dispatchers.IO) { runCatching { RecognizeCardBgCache.loadPair(url) } }
+            }
+        }
+    }
     val accentPrimary by animateColorAsState(
         targetValue = cardImgs?.dominantColor?.takeIf { it != Color.Unspecified } ?: c.accent,
         animationSpec = tween(600),
@@ -335,23 +405,67 @@ internal fun FmHeroWaveCard(
                         },
                     )
                 }
-                SaltPopupMenuItem(
-                    text = if (activeViewIsNowPlaying) "切换到私人 FM" else "切换到正在播放",
-                    icon = GameIcons.Refresh,
-                    onClick = {
-                        menuExpanded = false
-                        if (activeViewIsNowPlaying) showNowPlaying = false
-                        else if (hasActiveSong) showNowPlaying = true
-                    },
-                )
-                if (displaySong.hash.isNotBlank()) {
+                if (activeViewIsNowPlaying || hasActiveSong) {
                     SaltPopupMenuItem(
-                        text = "屏蔽这首歌",
+                        text = if (activeViewIsNowPlaying) "切换到私人 FM" else "切换到正在播放",
+                        icon = GameIcons.Refresh,
+                        onClick = {
+                            menuExpanded = false
+                            showNowPlaying = !activeViewIsNowPlaying
+                        },
+                    )
+                }
+                if (displaySong.hash.isNotBlank()) {
+                    val targetSong = displaySong
+                    val canSkipNowPlaying = activeViewIsNowPlaying && queueSnapshot.size > 1
+                    val canSkipFm = !activeViewIsNowPlaying && fmSongs.size > 1
+                    SaltPopupMenuItem(
+                        text = if (nextSong != null) "屏蔽并切歌" else "屏蔽这首歌",
                         icon = GameIcons.Trash,
                         onClick = {
                             menuExpanded = false
-                            cn.spw.kugou.lite.sidecar.ApiExec.runInteractive(scope = "user:blacklist", onResult = {}) {
-                                cn.spw.kugou.lite.sidecar.BlacklistApi.addSong(displaySong)
+                            cn.spw.kugou.lite.sidecar.ApiExec.runInteractive(
+                                scope = "user:blacklist",
+                                onResult = { r ->
+                                    val res = r.getOrNull()
+                                    if (res != null && res.ok) {
+                                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                            text = "已屏蔽「${targetSong.title}」",
+                                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Neutral,
+                                        )
+                                        if (canSkipNowPlaying) {
+                                            val latestQueue = runCatching { TrackWatcher.snapshot() }.getOrDefault(queueSnapshot)
+                                            val latestTrackId = runCatching { TrackWatcher.currentTrackId() }.getOrDefault(playingTrackId)
+                                            val curIdx = latestQueue.indexOfTrackId(latestTrackId)
+                                            val stillSame = curIdx in latestQueue.indices &&
+                                                latestQueue[curIdx].hash.equals(targetSong.hash, ignoreCase = true)
+                                            if (stillSame && latestQueue.size > 1) {
+                                                playSongsFromQueue(
+                                                    latestQueue,
+                                                    (curIdx + 1).mod(latestQueue.size),
+                                                    queueSource = DiscoverSession.activeQueueSource,
+                                                    sourceLabel = DiscoverSession.activeQueueSourceLabel,
+                                                    sourceAction = DiscoverSession.activeQueueSourceAction,
+                                                )
+                                            }
+                                        } else if (canSkipFm) {
+                                            val stillSame = fmSongs.getOrNull(safeFmIndex)?.hash.equals(targetSong.hash, ignoreCase = true) == true
+                                            if (stillSame && fmSongs.size > 1) {
+                                                val next = (safeFmIndex + 1).mod(fmSongs.size)
+                                                if (fmSongs.size - next <= 5) onLoadMore()
+                                                fmCursor = next
+                                                onPlay(fmSongs, next)
+                                            }
+                                        }
+                                    } else {
+                                        cn.spw.kugou.lite.host.PlaybackNoticeBar.show(
+                                            text = res?.message?.ifBlank { null } ?: "屏蔽失败，请稍后重试",
+                                            tone = cn.spw.kugou.lite.host.MiniNoticeTone.Warning,
+                                        )
+                                    }
+                                },
+                            ) {
+                                cn.spw.kugou.lite.sidecar.BlacklistApi.addSong(targetSong)
                             }
                         },
                     )
@@ -646,7 +760,11 @@ internal fun FmHeroWaveCard(
                                             val fmIsCurrentTrack = hasActiveSong && listOf(first).indexOfTrackId(playingTrackId) >= 0
                                             val fmIsPlayingThis = fmIsCurrentTrack && isHostPlaying
                                             SaltButton(
-                                                text = if (fmIsPlayingThis) "暂停" else "开始播放",
+                                                text = when {
+                                                    fmIsPlayingThis -> "暂停"
+                                                    fmIsCurrentTrack -> "继续播放"
+                                                    else -> "开始播放"
+                                                },
                                                 icon = if (fmIsPlayingThis) GameIcons.Pause else GameIcons.Play,
                                                 primary = true,
                                                 onClick = {
@@ -721,7 +839,7 @@ internal fun FmHeroWaveCard(
                             )
                         } else {
                             CoverBox(
-                                displaySong.coverUrl(240),
+                                displayCoverUrl,
                                 116,
                                 mainCoverCornerDp,
                                 label = "${displaySong.title} - ${displaySong.singer}",
@@ -759,19 +877,22 @@ internal fun FmHeroWaveCard(
                                     }
                                 },
                         ) {
-                            var nextFallbackUrl by remember(nextSong.hash, nextSong.title) { mutableStateOf<String?>(null) }
-                            val nextDirectUrl = nextSong.coverUrl(120)
-                            LaunchedEffect(nextSong.hash, nextDirectUrl) {
-                                if (nextDirectUrl.isNullOrBlank() && nextSong.title.isNotBlank()) {
-                                    nextFallbackUrl = RestoredCoverCache.resolve(nextSong)
+                            val nextBmp = nextCardImgs?.sharp
+                            if (nextBmp != null) {
+                                Image(
+                                    bitmap = nextBmp,
+                                    contentDescription = "下一首：${nextSong.title}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(c.subtle),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    KugouIcon(vector = GameIcons.Music, size = 18.dp, tint = c.faint)
                                 }
                             }
-                            CoverBox(
-                                nextDirectUrl ?: nextFallbackUrl,
-                                46,
-                                10,
-                                label = "下一首：${nextSong.title}",
-                            )
                         }
                     }
                 }

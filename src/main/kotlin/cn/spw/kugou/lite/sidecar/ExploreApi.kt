@@ -155,6 +155,57 @@ object ExploreApi {
         return ok
     }
 
+    /** 已关注歌手条目（`/user/follow`）。 */
+    data class FollowedArtist(
+        val id: String,
+        val name: String,
+        val avatarTemplate: String?,
+        val fansCount: Long = 0L,
+    ) {
+        fun avatarUrl(px: Int = 240): String? {
+            val u = avatarTemplate?.trim()?.takeIf { it.isNotBlank() } ?: return null
+            return u.replace("{size}", px.toString())
+        }
+    }
+
+    /** 已关注歌手列表结果。 */
+    data class FollowedArtistsResult(
+        val artists: List<FollowedArtist>,
+        val failed: Boolean = false,
+    )
+
+    /** 获取当前登录用户关注的歌手列表（`/user/follow`）。 */
+    fun userFollowedArtists(page: Int = 1, pageSize: Int = 100): FollowedArtistsResult {
+        if (!AuthStore.isLoggedIn) {
+            KugouApi.markNeedsLogin()
+            return FollowedArtistsResult(emptyList(), failed = true)
+        }
+        val root = KugouApi.getRaw(
+            "/user/follow",
+            mapOf("page" to page.toString(), "pagesize" to pageSize.toString()),
+        ) ?: return FollowedArtistsResult(emptyList(), failed = true)
+        val arr = JsonLite.asArray(JsonLite.dig(root, "data", "lists"))
+            ?: JsonLite.asArray(JsonLite.dig(root, "data", "info"))
+            ?: JsonLite.asArray(JsonLite.dig(root, "data"))
+            ?: return FollowedArtistsResult(emptyList(), failed = false)
+        val seen = HashSet<String>()
+        val result = ArrayList<FollowedArtist>(arr.size)
+        for (raw in arr) {
+            val obj = JsonLite.asObject(raw) ?: continue
+            val singerId = KugouApi.firstString(obj, "singerid", "singer_id", "author_id")
+                ?.takeIf { it.isNotBlank() && it != "0" }
+                ?: continue
+            if (!seen.add(singerId)) continue
+            val name = KugouApi.firstString(obj, "nickname", "author_name", "singername", "name")
+                ?: continue
+            val avatar = KugouApi.firstString(obj, "pic", "k_pic", "avatar", "imgurl", "sizable_avatar")
+            val fans = KugouApi.firstLong(obj, "fans_count", "fanscount", "fans")
+            result.add(FollowedArtist(id = singerId, name = name, avatarTemplate = avatar, fansCount = fans))
+        }
+        Diag.info(TAG, "关注歌手第 $page 页 → ${result.size} 位")
+        return FollowedArtistsResult(result, failed = false)
+    }
+
     /** 每日推荐历史（按接口给定顺序，已是新→旧）。 */
     fun everydayHistory(): List<EverydayDay> =
         parseEverydayHistory(KugouApi.getRaw("/everyday/history"))

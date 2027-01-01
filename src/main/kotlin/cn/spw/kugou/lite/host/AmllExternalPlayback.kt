@@ -128,24 +128,73 @@ internal object AmllExternalPlayback {
     /** 连续停滞计数（S5 迟滞）：getLyricsTime 按歌词行更新时粒度可超 700ms， */
     private var stallCount: Int = 0
 
+    /** 最近一次显式 seek 目标（毫秒）与护栏截止时间：防止音频引擎尚未完成缓冲时旧位置把 AMLL 进度条拉回弹。 */
+    @Volatile
+    private var pendingSeekTargetMs: Long = -1L
+
+    @Volatile
+    private var pendingSeekUntilNanos: Long = 0L
+
     /**
-     * TrackWatcher 轮询采样回调：位置 + 速度。
+     * 显式跳转通知（来自 AMLL 拖动进度条或宿主 `onSeekTo`）：
+     * 立即锁定目标进度并在 [holdMs] 窗口内忽略引擎尚未跟上的旧位置采样，杜绝进度条回弹。
+     */
+    fun notifySeek(positionMs: Long, speed: Float = lastProgressSpeed.toFloat(), holdMs: Long = 1_500L) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        val now = System.nanoTime()
+        synchronized(this) {
+            previousProgressMs = clamped
+            lastProgressMs = clamped
+            lastProgressAtNanos = now
+            lastProgressSpeed = if (speed.isFinite() && speed in 0.1f..8.0f) speed.toDouble() else 1.0
+            stallCount = 0
+            pendingSeekTargetMs = clamped
+            pendingSeekUntilNanos = now + holdMs.coerceAtLeast(0L) * 1_000_000L
+        }
+        revision.incrementAndGet()
+    }
+
+    /**
+     * TrackWatcher 轮询采样回调：位置 + 速度 + 真实采样时刻。
      *
      * playing 判定用两次采样位置推进（任务书要求）：位置在动=在播。
      * 单次采样无法区分「暂停」与「刚 seek 回原位」，推进判定是可得的
      * 最稳信号；宿主 AMLL 端还有 sampledAtNanos 外推兜底，误差可控。
      */
-    fun reportProgress(positionMs: Long, speed: Float) {
+    fun reportProgress(positionMs: Long, speed: Float, sampledAtNanos: Long = System.nanoTime()) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        val safeAt = if (sampledAtNanos > 0L) sampledAtNanos else System.nanoTime()
         synchronized(this) {
+            if (pendingSeekTargetMs >= 0L) {
+                if (safeAt < pendingSeekUntilNanos) {
+                    if (kotlin.math.abs(clamped - pendingSeekTargetMs) <= 2_500L) {
+                        // 音频引擎已追上 seek 目标，解除护栏
+                        pendingSeekTargetMs = -1L
+                        pendingSeekUntilNanos = 0L
+                    } else {
+                        // 引擎仍在吐出 seek 前的旧位置：直接丢弃，防止 AMLL 进度条回弹
+                        return
+                    }
+                } else {
+                    pendingSeekTargetMs = -1L
+                    pendingSeekUntilNanos = 0L
+                }
+            }
+            // 乱序到达的过时样本（例如旧的回调打点）不得覆盖更新的样本
+            if (lastProgressAtNanos > 0L && safeAt < lastProgressAtNanos) return
+            // 连续播放期间的微小回退抖动（<=1.5s，多因不同进度源切换或缓冲抖动）不回拉进度条
+            if (lastProgressAtNanos > 0L && clamped < lastProgressMs && (lastProgressMs - clamped) <= 1_500L && effectivePlaying()) {
+                return
+            }
             previousProgressMs = lastProgressMs
-            lastProgressMs = positionMs.coerceAtLeast(0)
-            lastProgressAtNanos = System.nanoTime()
+            lastProgressMs = clamped
+            lastProgressAtNanos = safeAt
             lastProgressSpeed = if (speed.isFinite() && speed in 0.1f..8.0f) speed.toDouble() else 1.0
             // S5（审查）迟滞：位置推进立即判在播；位置相等只累计停滞，连续
             // STALL_THRESHOLD_FOR_PAUSE 次（≈2.1s @700ms 轮询）才判暂停。
             // 背景：getLyricsTime 可能按歌词行更新（行间隔可超一个轮询周期），
             // 无迟滞时播放中会反复翻转 playing。
-            stallCount = if (positionMs.coerceAtLeast(0) > previousProgressMs && previousProgressMs >= 0) 0 else stallCount + 1
+            stallCount = if (clamped > previousProgressMs && previousProgressMs >= 0) 0 else stallCount + 1
         }
     }
 
@@ -326,6 +375,8 @@ internal object AmllExternalPlayback {
                 lastProgressAtNanos = 0L
                 lastProgressSpeed = 1.0
                 stallCount = 0
+                pendingSeekTargetMs = -1L
+                pendingSeekUntilNanos = 0L
             }
             current = Track(
                 uri = trackId, title = title, artist = artist, album = album,
@@ -364,6 +415,8 @@ internal object AmllExternalPlayback {
             previousProgressMs = -1L
             lastProgressAtNanos = 0L
             lastProgressSpeed = 1.0
+            pendingSeekTargetMs = -1L
+            pendingSeekUntilNanos = 0L
         }
         revision.incrementAndGet()
     }
@@ -389,6 +442,8 @@ internal object AmllExternalPlayback {
             previousProgressMs = -1L
             lastProgressAtNanos = 0L
             lastProgressSpeed = 1.0
+            pendingSeekTargetMs = -1L
+            pendingSeekUntilNanos = 0L
         }
     }
 
@@ -852,7 +907,9 @@ internal object AmllExternalPlayback {
             // 只接受「当前正在推的那首」：AMLL 可能因为时序错位把上一首的跳转发过来，
             // 盲目跳到别的曲目位置会打断用户正在听的歌。
             if (uri != current?.uri) return false
-            WorkshopApi.playback.seekTo(positionMs.coerceAtLeast(0))
+            val target = positionMs.coerceAtLeast(0L)
+            notifySeek(target)
+            WorkshopApi.playback.seekTo(target)
             true
         }.getOrElse {
             Diag.debug(TAG, "转发跳转失败（忽略）：${it.message}")

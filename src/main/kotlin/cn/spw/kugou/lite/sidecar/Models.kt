@@ -134,6 +134,14 @@ data class Song(
      * 多数情况仍能续，但官方实现两个都带，缺一个会降低命中率。
      */
     val songId: String = "",
+    /**
+     * 列表接口自带的 MV 哈希（`mvhash` / `mv_hash` / `MvHash`）。
+     *
+     * 用于两件事：
+     * 1. 首帧即可确认该曲有 MV，无需等右键后才异步探测 `/kmr/audio/mv`；
+     * 2. 当 `/kmr/audio/mv` 无记录时兜底直传 `/video/url?hash=<mvHash>` 播放。
+     */
+    val mvHash: String = "",
 ) {
     /**
      * 时长格式化为 `m:ss`。
@@ -269,6 +277,10 @@ data class Playlist(
      * 原歌单 18 首）。取曲目时收藏歌单应优先用本字段。
      */
     val listCreateGid: String = "",
+    /** 收藏源类型：`2` 为收藏专辑，其它为歌单。 */
+    val source: Int = 0,
+    /** 原歌单/专辑的数字 id（`list_create_listid`；收藏专辑时对应 `album_id`）。 */
+    val listCreateListId: String = "",
 ) {
     /** 是否自建。 */
     val isOwn: Boolean get() = type == 0
@@ -357,6 +369,16 @@ data class Album(
     /** 专辑类型，如「单曲专辑」「录音室专辑」。 */
     val type: String? = null,
     val songCount: Int = 0,
+    /** 专辑简介（可选）。 */
+    val intro: String? = null,
+    /** 发行公司 / 厂牌（可选）。 */
+    val publishCompany: String? = null,
+    /** 语种（可选）。 */
+    val language: String? = null,
+    /** 主歌手 ID（用于 Hero 歌手名直接跳转歌手页）。 */
+    val artistId: String = "",
+    /** 专辑全局集合 ID（`/album/detail` 返回的 `gid`，用于收藏专辑）。 */
+    val gid: String = "",
 ) {
     /** 取指定尺寸的封面地址。 */
     fun coverUrl(px: Int = 500): String? =

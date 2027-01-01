@@ -102,7 +102,7 @@ fun ImportPlaylistSheet(
 
             if (!AuthStore.isLoggedIn) {
                 BasicText(
-                    text = "导入外部歌单需要先登录酷狗账号（设置 → 登录）",
+                    text = "请先登录酷狗账号后再导入外部歌单",
                     style = TextStyle(color = c.muted, fontSize = 13.sp),
                 )
             } else {

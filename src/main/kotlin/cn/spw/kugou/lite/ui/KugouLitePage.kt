@@ -115,6 +115,7 @@ internal fun startupTabFromRaw(raw: String): KugouLiteTab = when (raw.trim().low
     "userstats" -> KugouLiteTab.UserStats
     "recognize" -> KugouLiteTab.Recognize
     "queuelattice" -> KugouLiteTab.QueueLattice
+    "recentplaylists" -> KugouLiteTab.RecentPlaylists
     else -> KugouLiteTab.Home // home / discover 别名 / 未知值
 }
 
@@ -177,9 +178,15 @@ private fun KugouLiteBody() {
                     ) {
                         // 顶栏始终固定在统一的 1320dp 居中轨道上，切换任意页面（设置/搜索/听歌识曲等）都不再僵硬跳宽
                         ResponsivePageContainer(maxContentWidth = 1320.dp) {
-                            BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                val compactNav = maxWidth.value < 740f
-                                KugouHubTopBar(activeTab = tab, compact = compactNav)
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                    val compactNav = maxWidth.value < 740f
+                                    KugouHubTopBar(activeTab = tab, compact = compactNav)
+                                }
+                                CustomWidgetExternalUrlConfirmBar(modifier = Modifier.padding(horizontal = 24.dp))
                             }
                         }
                         ResponsivePageContainer(maxContentWidth = maxContentWidth) {
@@ -224,6 +231,7 @@ private fun KugouLiteBody() {
 
             FloatingRightRail(
                 items = HubRailState.items,
+                secondaryItems = HubRailState.secondaryItems,
                 ownerKey = HubRailState.key,
                 glassSource = railGlass,
                 modifier = Modifier

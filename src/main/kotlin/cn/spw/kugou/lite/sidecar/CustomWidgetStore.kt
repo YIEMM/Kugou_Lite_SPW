@@ -9,6 +9,7 @@ import cn.spw.kugou.lite.widget.KugouDataWidget
 import java.awt.Desktop
 import java.io.File
 import java.net.URLClassLoader
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /**
@@ -31,6 +32,7 @@ object CustomWidgetStore {
     const val ID_PREFIX = "custom:"
     private const val DIR_NAME = "widgets"
     private const val RUNTIME_DIR_NAME = ".runtime"
+    private const val TRUST_FILE_NAME = ".trusted_code_widgets.txt"
 
     data class ShortcutItem(
         val title: String,
@@ -60,6 +62,8 @@ object CustomWidgetStore {
         val kotlinWidget: KugouCustomWidget? = null,
         val dataWidget: KugouDataWidget? = null,
         val loadError: String? = null,
+        val requiresTrust: Boolean = false,
+        val codeSha256: String = "",
     )
 
     private val lock = Any()
@@ -96,6 +100,16 @@ object CustomWidgetStore {
             }
         }
         reload()
+    }
+
+    /** 仅测试用：释放已加载的类加载器并清空单例状态，避免污染同进程后续测试。 */
+    internal fun resetForTest() {
+        synchronized(lock) {
+            activeLoaders.forEach { runCatching { it.close() } }
+            activeLoaders.clear()
+            dir = null
+            widgets = emptyList()
+        }
     }
 
     /** 热重载 `widgets/` 目录下的 `.json` 与 `.zip` 小组件，释放旧 ClassLoader 并同步刷新。 */
@@ -148,6 +162,77 @@ object CustomWidgetStore {
         Diag.info(TAG, "已加载自定义小组件 ${loaded.size} 个（目录：${target.absolutePath}）")
         return loaded.size
     }
+
+    /** 信任指定代码小组件（按 jar 的 SHA-256 指纹绑定；jar 变更后需重新确认）并立即重载。 */
+    fun trustCodeWidget(id: String, sha256: String): Boolean {
+        val target = dir ?: return false
+        val cleanId = id.trim()
+        val cleanHash = sha256.trim().lowercase()
+        if (cleanId.isEmpty() || cleanHash.isEmpty()) return false
+        synchronized(lock) {
+            val trusted = readTrustedCodeWidgets(target).toMutableMap()
+            trusted[cleanId] = cleanHash
+            writeTrustedCodeWidgets(target, trusted)
+        }
+        Diag.info(TAG, "已信任代码小组件：$cleanId (${cleanHash.take(12)})")
+        reload()
+        return true
+    }
+
+    /** 判断指定代码小组件及其 jar SHA-256 是否已获用户明确信任。 */
+    internal fun isCodeWidgetTrusted(id: String, sha256: String): Boolean {
+        val target = dir ?: return false
+        val cleanHash = sha256.trim().lowercase()
+        if (cleanHash.isEmpty()) return false
+        return synchronized(lock) {
+            readTrustedCodeWidgets(target)[id.trim()] == cleanHash
+        }
+    }
+
+    private fun readTrustedCodeWidgets(widgetsDir: File): Map<String, String> {
+        val f = File(widgetsDir, TRUST_FILE_NAME)
+        if (!f.isFile) return emptyMap()
+        return runCatching {
+            val map = LinkedHashMap<String, String>()
+            f.readLines(Charsets.UTF_8).forEach { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) return@forEach
+                val eq = line.indexOf('=')
+                if (eq > 0 && eq < line.lastIndex) {
+                    val k = line.substring(0, eq).trim()
+                    val v = line.substring(eq + 1).trim().lowercase()
+                    if (k.isNotEmpty() && v.isNotEmpty()) map[k] = v
+                }
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun writeTrustedCodeWidgets(widgetsDir: File, trusted: Map<String, String>) {
+        runCatching {
+            if (!widgetsDir.exists()) widgetsDir.mkdirs()
+            val f = File(widgetsDir, TRUST_FILE_NAME)
+            val content = buildString {
+                appendLine("# Trusted Kotlin/Compose custom widget JAR SHA-256 fingerprints")
+                trusted.forEach { (k, v) -> append(k).append('=').appendLine(v) }
+            }
+            f.writeText(content, Charsets.UTF_8)
+        }.onFailure {
+            Diag.warn(TAG, "写入小组件信任列表失败：${it.message}")
+        }
+    }
+
+    internal fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            sb.append(HEX_CHARS[v ushr 4]).append(HEX_CHARS[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     /** 用系统资源管理器打开 `widgets/` 目录，方便用户直接放入 `.json` 或 `.zip` 小组件包。 */
     fun openWidgetsDir(): Boolean {
@@ -221,12 +306,17 @@ object CustomWidgetStore {
                     ?: zf.entries().asSequence().firstOrNull { !it.isDirectory && it.name.endsWith(".jar", ignoreCase = true) }
                     ?: return baseSpec.copy(loadError = "zip 包中未找到 $jarHint（请将编译后的 Kotlin 字节码打包为 .jar）")
 
+                val jarBytes = zf.getInputStream(jarEntry).use { it.readBytes() }
+                val jarSha256 = sha256Hex(jarBytes)
+                if (!isCodeWidgetTrusted(baseSpec.id, jarSha256)) {
+                    Diag.info(TAG, "代码小组件尚未获得信任，已拦截自动执行：${zipFile.name} (${jarSha256.take(12)})")
+                    return baseSpec.copy(requiresTrust = true, codeSha256 = jarSha256)
+                }
+
                 if (!runtimeDir.exists()) runtimeDir.mkdirs()
                 val safeSlug = baseSpec.id.removePrefix(ID_PREFIX).replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
                 val extractedJar = File(runtimeDir, "${safeSlug}_v${versionSeq}.jar")
-                zf.getInputStream(jarEntry).use { input ->
-                    extractedJar.outputStream().use { output -> input.copyTo(output) }
-                }
+                extractedJar.writeBytes(jarBytes)
 
                 val loader = URLClassLoader(
                     arrayOf(extractedJar.toURI().toURL()),

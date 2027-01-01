@@ -761,16 +761,51 @@ private fun WidgetHeader(
                 }
             }
             if (onClear != null) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onClear)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                ) {
-                    BasicText(
-                        text = "清空",
-                        style = TextStyle(color = c.muted, fontSize = 11.5.sp),
-                    )
+                var confirmingClear by remember(title) { mutableStateOf(false) }
+                if (confirmingClear) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(c.danger.copy(alpha = 0.16f))
+                                .clickable {
+                                    confirmingClear = false
+                                    onClear()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                        ) {
+                            BasicText(
+                                text = "确认清空",
+                                style = TextStyle(color = c.danger, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { confirmingClear = false }
+                                .padding(horizontal = 5.dp, vertical = 3.dp),
+                        ) {
+                            BasicText(
+                                text = "保留",
+                                style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                            )
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { confirmingClear = true }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    ) {
+                        BasicText(
+                            text = "清空",
+                            style = TextStyle(color = c.muted, fontSize = 11.5.sp),
+                        )
+                    }
                 }
             }
             if (onRefresh != null) {

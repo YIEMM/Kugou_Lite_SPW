@@ -85,7 +85,7 @@ internal fun SongRankingSheet(
             },
             onFailure = { e ->
                 Diag.warn("[ranking] 成绩单加载失败：${e.javaClass.simpleName}: ${e.message}")
-                Async.Failure("加载失败")
+                Async.Failure("加载失败，请稍后重试")
             },
         )
     }

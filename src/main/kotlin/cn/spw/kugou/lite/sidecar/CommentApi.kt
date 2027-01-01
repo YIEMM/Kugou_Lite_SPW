@@ -514,7 +514,7 @@ object CommentApi {
         return WriteResult(
             WriteKind.BUSINESS,
             errorCode = errorCode,
-            message = msg ?: if (errorCode != null) "发布失败（错误码 $errorCode）" else "请求未送达或上游无响应，请稍后重试",
+            message = msg ?: if (errorCode != null) "发布失败（错误码 $errorCode）" else "请求未送达，请稍后重试",
         )
     }
 

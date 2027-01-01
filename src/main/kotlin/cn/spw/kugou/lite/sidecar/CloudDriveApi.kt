@@ -69,7 +69,7 @@ object CloudDriveApi {
             failed = true,
             errorMessage = KugouApi.lastError ?: "加载云盘失败",
         )
-        val obj = JsonLite.asObject(root) ?: return CloudPage(emptyList(), 0, failed = true, errorMessage = "云盘响应格式异常")
+        val obj = JsonLite.asObject(root) ?: return CloudPage(emptyList(), 0, failed = true, errorMessage = "加载云盘失败，请稍后重试")
         val dataObj = JsonLite.asObject(obj["data"]) ?: obj
         val rawList = JsonLite.asArray(dataObj["list"])
             ?: JsonLite.asArray(dataObj["info"])

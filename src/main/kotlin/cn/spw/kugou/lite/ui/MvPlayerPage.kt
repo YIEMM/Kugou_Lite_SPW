@@ -168,7 +168,7 @@ internal fun MvConfirmDialogHost() {
             )
             val authorPart = if (!req.author.isNullOrBlank()) "（作者：${req.author}）" else ""
             BasicText(
-                text = "当前仅找到用户制作的「${req.displayTitle}」$authorPart，是否观看？",
+                text = "仅找到用户上传的「${req.displayTitle}」$authorPart",
                 style = TextStyle(color = c.muted, fontSize = 13.5.sp, lineHeight = 20.sp),
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
@@ -188,7 +188,7 @@ internal fun MvConfirmDialogHost() {
                     contentAlignment = Alignment.Center,
                 ) {
                     BasicText(
-                        text = "取消",
+                        text = "暂不观看",
                         style = TextStyle(color = c.text, fontSize = 13.sp, fontWeight = FontWeight.Medium),
                     )
                 }
@@ -202,7 +202,7 @@ internal fun MvConfirmDialogHost() {
                     contentAlignment = Alignment.Center,
                 ) {
                     BasicText(
-                        text = "观看",
+                        text = "观看此视频",
                         style = TextStyle(color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                     )
                 }
@@ -343,7 +343,7 @@ internal fun MvPlayerPage(song: Song) {
                 state is MvLoad.NoMv -> MvHint("这首歌没有可播放的 MV", c.muted)
                 state is MvLoad.Failed -> MvHint((state as MvLoad.Failed).reason, c.muted)
                 engineStatus == MvPlayerEngine.Status.Failed ->
-                    MvHint(engine.lastError ?: "启动内嵌播放器失败", c.muted)
+                    MvHint(engine.lastError ?: "MV 播放失败，请稍后重试", c.muted)
                 engineStatus == MvPlayerEngine.Status.Ready -> {
                     val bmp = videoFrame
                     if (bmp != null) {

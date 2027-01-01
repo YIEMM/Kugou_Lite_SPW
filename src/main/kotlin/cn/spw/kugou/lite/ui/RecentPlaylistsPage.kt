@@ -49,6 +49,7 @@ fun RecentPlaylistsPage() {
     val c = KugouTheme.colors
     val allEntries = RecentPlaylistStore.entries
     var query by remember { mutableStateOf("") }
+    var confirmClear by remember { mutableStateOf(false) }
     val trimmed = query.trim()
 
     val filtered = remember(allEntries, trimmed) {
@@ -137,10 +138,23 @@ fun RecentPlaylistsPage() {
                 )
 
                 if (allEntries.isNotEmpty()) {
+                    if (confirmClear) {
+                        SaltButton(
+                            text = "保留",
+                            onClick = { confirmClear = false },
+                        )
+                    }
                     SaltButton(
-                        text = "清空历史",
+                        text = if (confirmClear) "清空 ${allEntries.size} 个" else "清空历史",
                         danger = true,
-                        onClick = { RecentPlaylistStore.clear() },
+                        onClick = {
+                            if (!confirmClear) {
+                                confirmClear = true
+                            } else {
+                                confirmClear = false
+                                RecentPlaylistStore.clear()
+                            }
+                        },
                     )
                 }
             }

@@ -230,6 +230,42 @@ object PlaylistManage {
     }
 
     /**
+     * 收藏专辑（走 `/playlist/add` `type=1, source=2`，以专辑 `gid` 收藏到用户云列表）。
+     *
+     * @return 新收藏副本的 `listid`（可能为空串但非 null 表示受理成功）；失败返回 null。
+     */
+    fun collectAlbum(name: String, gid: String, albumId: String = ""): String? {
+        if (!AuthStore.isLoggedIn) {
+            KugouApi.markNeedsLogin()
+            return null
+        }
+        val cleanGid = gid.trim()
+        val cleanAlbumId = albumId.trim().takeIf { it.all(Char::isDigit) && it.isNotEmpty() }.orEmpty()
+        if (cleanGid.isBlank() && cleanAlbumId.isBlank()) return null
+        val resolvedName = name.trim().ifBlank { "收藏专辑" }
+        val params = mapOf(
+            "name" to resolvedName,
+            "type" to "1",
+            "source" to "2",
+            "list_create_userid" to "0",
+            "list_create_listid" to cleanAlbumId.ifBlank { "0" },
+            "list_create_gid" to cleanGid,
+        )
+        val root = KugouApi.getRaw("/playlist/add", params, noCache = true) ?: return null
+        if (JsonLite.asInt(JsonLite.dig(root, "status")) != 1) {
+            Diag.warn(
+                TAG,
+                "收藏专辑失败 albumId=$cleanAlbumId gid=$cleanGid：code=${JsonLite.asInt(JsonLite.dig(root, "error_code"))} msg=${JsonLite.asString(JsonLite.dig(root, "error_msg"))}",
+            )
+            return null
+        }
+        val listid = JsonLite.asString(JsonLite.dig(root, "data", "info", "listid")).orEmpty()
+        KugouApi.markUserPlaylistsDirty()
+        Diag.info(TAG, "收藏专辑成功「$resolvedName」albumId=$cleanAlbumId gid=$cleanGid -> listid=$listid")
+        return listid
+    }
+
+    /**
      * 删除歌单（自建或收藏均可；上游受理后读缓存有延迟）。
      *
      * ## N15：为什么 type 必须由调用方传

@@ -77,7 +77,7 @@ object Settings {
         "login", "artist", "album", "settings", "cachemanage",
         "square", "history", "welfare", "discoverdetail", "discovereditor",
         "audiobook", "audiobookalbum", "userstats", "recognize", "queuelattice",
-        "discover",
+        "recentplaylists", "discover",
     )
 
     private const val DEFAULT_STARTUP_TAB = "home"
